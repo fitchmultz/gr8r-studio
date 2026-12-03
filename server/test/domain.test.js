@@ -95,6 +95,25 @@ test('markdown <-> drawer HTML round-trips losslessly and escapes raw HTML', () 
   assert.equal(nonBoundary, '<p>foohttps://example.com</p>');
 });
 
+test('nested inline code round-trips through drawer HTML', async t => {
+  const examples = [
+    ['bold', '**`foo`**'],
+    ['italic', '*bar `baz`*'],
+    ['link', '[`code`](https://example.com)'],
+    ['bold and italic', '**bold *italic `foo`* text**'],
+    ['literal Unicode characters', '\uFDD0 **\uFDD00\uFDD1 `foo`** `\uFDD0`'],
+    ['literal HTML entities', '**&lt; `<tag> &lt;`**'],
+  ];
+  for (const [name, md] of examples) {
+    await t.test(name, () => assert.equal(htmlToMarkdown(markdownToHtml(md)), md));
+  }
+});
+
+test('drawer HTML preserves inline code across repeated nested emphasis tags', () => {
+  const html = '<p><strong>Outer <em>italic <b><a href="https://example.com"><code>foo</code></a></b> text</em> end</strong></p>';
+  assert.equal(htmlToMarkdown(html), '**Outer *italic **[`foo`](https://example.com)** text* end**');
+});
+
 test('task creation enforces sequential keys, date clamping, validation, and markdown descriptions', () => {
   const { data } = createDefaultState(FIXED_NOW);
   const p = createProject(data, { name: 'Pi Durable', key: 'PID', status: 'active' }, { now: FIXED_NOW });

@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
 
 const DEFAULT_URL = 'https://m1-mbp.tail854973.ts.net:8443';
 const TAILSCALE_PROXY = 'http://127.0.0.1:1055';
@@ -616,6 +617,121 @@ const COMMAND_FLAGS = {
   },
 };
 
+const COMMAND_HELP = {
+  status: ['', '--json'],
+  projects: ['', '--archived'],
+  labels: ['', '--json'],
+  tasks: ['', '-p PID --status open'],
+  attach: ['(<task-or-project-ref> <path> | <path> -t TASK | <path> -p PROJECT)', 'PID-201 ./screenshot.png'],
+  files: ['', '-t PID-201'],
+  docs: ['', '-p PID'],
+  'pr-sync': ['[<json-file> | --file <path-or-> | --repo <owner/name> --pr <number>]', '--repo owner/repo --pr 42 --state open'],
+  search: ['(<query> | --query <text>)', '"release notes"'],
+  activity: ['', '-p PID --limit 20'],
+  'config show': ['', '--json'],
+  'config set': ['', '--proxy direct'],
+  'project view': ['<project-ref>', 'PID'],
+  'project create': ['(<name> | --name <text>)', '"Release Planning" --key PID --status planning'],
+  'project update': ['<project-ref>', 'PID --status active'],
+  'project delete': ['<project-ref> --yes', 'PID --yes'],
+  'label create': ['(<name> | --name <text>)', '"Infrastructure" --color indigo'],
+  'label update': ['<label-ref>', 'infra --name "Platform"'],
+  'label delete': ['<label-ref> --yes', 'infra --yes'],
+  'task view': ['<task-ref>', 'PID-201'],
+  'task create': ['(<title> | --title <text>)', '"Write release notes" -p PID --priority high', '"Draft a runbook" -p PID --desc - < runbook.md'],
+  'task update': ['<task-ref>', 'PID-201 --status progress --due 2026-12-01'],
+  'task claim': ['(<task-ref> | --next)', 'PID-201 --agent worker-a', '--next -p PID --agent worker-a'],
+  'task release': ['<task-ref>', 'PID-201 --status todo'],
+  'task start': ['<task-ref>', 'PID-201 -a me'],
+  'task done': ['<task-ref>', 'PID-201 --comment "Verified the release."'],
+  'task cancel': ['<task-ref>', 'PID-201 --comment "Superseded by PID-202."'],
+  'task reopen': ['<task-ref>', 'PID-201 --status todo'],
+  'task delete': ['<task-ref> --yes', 'PID-201 --yes'],
+  'subtask add': ['<task-ref> (<title> | --title <text>)', 'PID-201 "Check the screenshots"'],
+  'subtask update': ['<task-ref> <subtask-id>', 'PID-201 s_01_1 --note "Ready for review."'],
+  'subtask done': ['<task-ref> <subtask-id>', 'PID-201 s_01_1 --note "Verified."'],
+  'subtask undone': ['<task-ref> <subtask-id>', 'PID-201 s_01_1'],
+  'subtask promote': ['<task-ref> <subtask-id>', 'PID-201 s_01_1'],
+  'subtask remove': ['<task-ref> <subtask-id>', 'PID-201 s_01_1'],
+  'comment list': ['<task-ref>', 'PID-201'],
+  'comment add': ['<task-ref> (<text> | --body <text-or-> | --body-file <path>)', 'PID-201 "Ready for review." --needs-owner'],
+  'comment delete': ['<task-ref> <comment-id>', 'PID-201 c_01_1'],
+  inbox: ['', '--unread -p PID'],
+  'inbox read': ['(<notification-id> | --all)', '--all -p PID'],
+  'inbox unread': ['<notification-id>', 'n_01_1'],
+  'file download': ['<file-id>', 'f_01_1 -o ./screenshot.png'],
+  'file delete': ['<file-id> --yes', 'f_01_1 --yes'],
+  'doc view': ['<id-or-slug>', 'release-runbook -p PID'],
+  'doc create': ['(<title> | --title <text>)', '"Release Runbook" -p PID --body-file runbook.md'],
+  'doc update': ['<id-or-slug>', 'release-runbook -p PID --append "Check the build logs."'],
+  'doc delete': ['<id-or-slug> --yes', 'release-runbook -p PID --yes'],
+};
+
+const HELP_ALIASES = {
+  workspace: 'status',
+  config: 'config show',
+  'project get': 'project view',
+  'project show': 'project view',
+  'label add': 'label create',
+  'label remove': 'label delete',
+  'task get': 'task view',
+  'task show': 'task view',
+  'subtask delete': 'subtask remove',
+  'comment remove': 'comment delete',
+  'inbox list': 'inbox',
+  'file remove': 'file delete',
+  'doc get': 'doc view',
+  'doc show': 'doc view',
+  'doc remove': 'doc delete',
+};
+
+function showCommandHelp([cmd, sub], options, { stdout, stderr }) {
+  if (!Object.hasOwn(COMMAND_FLAGS, cmd)) {
+    stderr(`Unknown command: ${cmd}. Run "gr8r --help" for usage.`);
+    return 1;
+  }
+
+  const entry = COMMAND_FLAGS[cmd];
+  const hasSubcommands = !Array.isArray(entry);
+  const label = hasSubcommands && sub ? `${cmd} ${sub}` : cmd;
+  if (hasSubcommands && sub && !Object.hasOwn(entry, sub)) {
+    stderr(`Unknown subcommand: ${label}. Run "gr8r ${cmd} --help" for subcommands or "gr8r --help" for all commands.`);
+    return 1;
+  }
+
+  const formatFlag = flag => {
+    const { short, type, multiple } = options[flag];
+    const name = `${short ? `-${short}, ` : ''}--${flag}`;
+    if (type === 'boolean') return name;
+    let value = 'value';
+    if (flag === 'status') {
+      const statuses = cmd === 'project' ? Object.keys(PSTAT) : STATUSES.map(({ id }) => id);
+      if (cmd === 'tasks') statuses.push('open');
+      value = (label === 'task claim' ? statuses.filter(id => !isClosedStatus(id)) : statuses).join('|');
+    } else if (flag === 'priority') value = PRIOS.map(({ id }) => id).join('|');
+    else if (flag === 'state') value = 'open|merged|closed';
+    return `${name} <${value}>${multiple ? ' (repeatable)' : ''}`;
+  };
+
+  const flags = hasSubcommands ? entry[sub || ''] : entry;
+  const commandFlags = flags?.filter(flag => !GLOBAL_FLAGS.has(flag)) ?? [];
+  const subcommands = hasSubcommands && !sub ? Object.keys(entry).filter(Boolean) : [];
+  const [syntax, ...examples] = flags ? COMMAND_HELP[HELP_ALIASES[label] ?? label] : ['<subcommand> [flags]', `${subcommands[0]} --help`];
+  const usage = [`Usage: gr8r ${label}`, syntax, commandFlags.length ? '[flags]' : ''].filter(Boolean).join(' ');
+  const lines = [usage];
+  if (subcommands.length) lines.push('', `Subcommands: ${subcommands.join(', ')}`, `Run "gr8r ${cmd} <subcommand> --help" for details.`);
+  if (commandFlags.length) lines.push('', 'Command flags:', ...commandFlags.map(flag => `  ${formatFlag(flag)}`));
+  lines.push(
+    '',
+    `Global flags: ${[...GLOBAL_FLAGS].map(formatFlag).join('; ')}`,
+    '',
+    examples.length === 1 ? 'Example:' : 'Examples:',
+    ...examples.map(example => `  gr8r ${label} ${example}`),
+  );
+  stdout(lines.join('\n'));
+  return 0;
+}
+
 function validateCommandFlags(cmd, sub, opts) {
   const entry = Object.hasOwn(COMMAND_FLAGS, cmd) ? COMMAND_FLAGS[cmd] : null;
   if (!entry) return;
@@ -643,7 +759,7 @@ export async function runCli(argv, io = {}) {
   const env = io.env || process.env;
   const readStdin = io.readStdin || readStdinText;
 
-  const { values: opts, positionals: pos } = parseArgs({
+  const parseConfig = {
     args: argv,
     allowPositionals: true,
     strict: true,
@@ -729,12 +845,14 @@ export async function runCli(argv, io = {}) {
       undone: { type: 'boolean' },
       yes: { type: 'boolean', short: 'y' },
     },
-  });
+  };
+  const { values: opts, positionals: pos } = parseArgs(parseConfig);
 
-  if (opts.help || !pos.length) {
+  if (!pos.length) {
     stdout(HELP.trimEnd());
     return 0;
   }
+  if (opts.help) return showCommandHelp(pos, parseConfig.options, { stdout, stderr });
 
   const outJson = data => {
     stdout(JSON.stringify(data, null, 2));

@@ -38,6 +38,12 @@ gr8r status
 
 All commands accept human keys (`PID`, `PID-201`, `me`, `none`) as well as internal IDs, and support `--json` for structured output.
 
+- List projects with `gr8r projects`, not `gr8r project list`.
+- For tasks, use `--status progress` for In Progress, not `--status in_progress`.
+- For multiline Markdown, use `--desc - <<'EOF'`. Quote `EOF` so the shell leaves backticks and `$` expressions intact.
+
+Run `gr8r task create --help` (or add `--help` to another command) for usage, flags, and examples.
+
 ### Inspect projects and tasks
 
 ```bash
@@ -76,7 +82,7 @@ Surface **UsageDoc** totals in `chat-projection.ts`.
 EOF
 ```
 
-Valid vocabulary values (verify with `gr8r status` if unsure):
+CLI vocabulary:
 
 - **Task status:** `backlog`, `todo`, `progress`, `review`, `done`, `canceled` (`open` is accepted as a filter on `gr8r tasks` and excludes both `done` and `canceled`)
 - **Priority:** `urgent`, `high`, `medium`, `low`, `none`
