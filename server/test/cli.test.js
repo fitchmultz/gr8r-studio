@@ -59,6 +59,64 @@ async function invoke(args, { env, stdin = '' } = {}) {
   return { code, stdout: out.join('\n'), stderr: err.join('\n') };
 }
 
+test('gr8r help shows command usage, supported flags, vocabulary, and examples', async () => {
+  const task = await invoke(['task', 'create', '--help']);
+  assert.equal(task.code, 0);
+  assert.equal(task.stderr, '');
+  assert.match(task.stdout, /^Usage: gr8r task create\b/);
+  assert.match(task.stdout, /-p, --project <[^>]+>/);
+  assert.match(task.stdout, /-s, --status <backlog\|todo\|progress\|review\|done\|canceled>/);
+  assert.match(task.stdout, /--priority <urgent\|high\|medium\|low\|none>/);
+  assert.match(task.stdout, /Global flags:.*--json/);
+  assert.match(task.stdout, /Examples?:\n {2}gr8r task create "/);
+  assert.doesNotMatch(task.stdout, /--archived|--add-milestone|^Commands:/m);
+
+  const tasks = await invoke(['tasks', '-h']);
+  assert.equal(tasks.code, 0);
+  assert.match(tasks.stdout, /--status <backlog\|todo\|progress\|review\|done\|canceled\|open>/);
+  const project = await invoke(['project', 'update', '--help']);
+  assert.equal(project.code, 0);
+  assert.match(project.stdout, /--status <planning\|active\|risk\|hold\|complete>/);
+
+  const comment = await invoke(['comment', 'add', 'PID-201', '--help']);
+  assert.equal(comment.code, 0);
+  assert.match(comment.stdout, /^Usage: gr8r comment add <task-ref>/);
+  assert.match(comment.stdout, /--body-file <[^>]+>/);
+  assert.match(comment.stdout, /--needs-owner/);
+  assert.doesNotMatch(comment.stdout, /--priority|--project/);
+
+  const projects = await invoke(['projects', '--help']);
+  assert.equal(projects.code, 0);
+  assert.match(projects.stdout, /^Usage: gr8r projects\b/);
+  assert.match(projects.stdout, /--archived/);
+});
+
+test('gr8r help recognizes command groups and aliases and reports unknown commands', async () => {
+  const top = await invoke([]);
+  assert.match(top.stdout, /^gr8r — CLI for Gr8r Studio/);
+  assert.deepEqual(await invoke(['--help']), top);
+
+  const group = await invoke(['task', '--help']);
+  assert.equal(group.code, 0);
+  assert.match(group.stdout, /Subcommands:.*\bcreate\b/);
+  const alias = await invoke(['subtask', 'delete', '--help']);
+  assert.equal(alias.code, 0);
+  assert.match(alias.stdout, /^Usage: gr8r subtask delete <task-ref> <subtask-id>/);
+  const inbox = await invoke(['inbox', '--help']);
+  assert.equal(inbox.code, 0);
+  assert.match(inbox.stdout, /^Usage: gr8r inbox \[flags\]/);
+  assert.match(inbox.stdout, /--unread/);
+
+  const unknown = await invoke(['project', 'list', '--help']);
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.stderr, /Unknown subcommand: project list/);
+  assert.match(unknown.stderr, /gr8r project --help/);
+  const unknownCommand = await invoke(['no-such-command', '--help']);
+  assert.equal(unknownCommand.code, 1);
+  assert.match(unknownCommand.stderr, /Unknown command: no-such-command/);
+  assert.match(unknownCommand.stderr, /gr8r --help/);
+});
+
 test('gr8r CLI manages config, projects, tasks, Markdown stdin, subtasks, comments, and HTTP CONNECT proxy', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-cli-'));
   const distDir = path.join(dir, 'dist');

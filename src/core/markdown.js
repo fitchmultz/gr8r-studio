@@ -180,26 +180,42 @@ export function markdownToHtml(md) {
 }
 
 function inlineHtmlToMd(html) {
-  const codes = [];
-  let s = String(html ?? '').replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_, inner) => {
-    const idx = codes.push('`' + unescapeHtml(inner) + '`') - 1;
-    return `\uFDD0${idx}\uFDD1`;
-  });
-  s = s.replace(/<br\s*\/?>/gi, '\n');
-  let prev;
-  do {
-    prev = s;
-    s = s
-      .replace(/<a\b[^>]*href=["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, label) => {
-        const decodedHref = unescapeHtml(href);
-        const mdLabel = inlineHtmlToMd(label);
-        return mdLabel === decodedHref ? decodedHref : `[${mdLabel}](${decodedHref})`;
-      })
-      .replace(/<(?:b|strong)\b[^>]*>([\s\S]*?)<\/(?:b|strong)>/gi, (_, inner) => `**${inlineHtmlToMd(inner)}**`)
-      .replace(/<(?:i|em)\b[^>]*>([\s\S]*?)<\/(?:i|em)>/gi, (_, inner) => `*${inlineHtmlToMd(inner)}*`);
-  } while (s !== prev);
-  s = unescapeHtml(s.replace(/<[^>]+>/g, ''));
-  return s.replace(/\uFDD0(\d+)\uFDD1/g, (_, idx) => codes[+idx]);
+  const s = String(html ?? '');
+  const openTags = [];
+  let md = '';
+  let offset = 0;
+  // Consume inline code as a single token, so its contents are never parsed as tags.
+  const tokens = /<code\b[^>]*>([\s\S]*?)<\/code>|<(\/)?(a|b|strong|i|em|br)(?=[\s/>])([^>]*)>|<[^>]+>/gi;
+  for (const match of s.matchAll(tokens)) {
+    const [token, code, closing, name, attrs] = match;
+    md += unescapeHtml(s.slice(offset, match.index));
+    offset = match.index + token.length;
+    if (code !== undefined) {
+      md += '`' + unescapeHtml(code) + '`';
+      continue;
+    }
+    if (!name) continue;
+    const tag = name.toLowerCase();
+    if (tag === 'br') {
+      if (!closing) md += '\n';
+    } else if (!closing) {
+      const href = tag === 'a' ? /(?:^|\s)href\s*=\s*["'](https?:\/\/[^"']+)["']/i.exec(attrs)?.[1] : undefined;
+      openTags.push({ tag, before: md, href: unescapeHtml(href) });
+      md = '';
+    } else if (openTags.at(-1)?.tag === tag) {
+      const { before, href } = openTags.pop();
+      if (tag === 'a') {
+        if (href && md !== href) md = `[${md}](${href})`;
+      } else {
+        const marker = tag === 'b' || tag === 'strong' ? '**' : '*';
+        md = `${marker}${md}${marker}`;
+      }
+      md = before + md;
+    }
+  }
+  md += unescapeHtml(s.slice(offset));
+  while (openTags.length) md = openTags.pop().before + md;
+  return md;
 }
 
 const BLOCK_RE = /<(pre|h[1-6]|ul|ol|p|div)\b[^>]*>([\s\S]*?)<\/\1>/gi;
