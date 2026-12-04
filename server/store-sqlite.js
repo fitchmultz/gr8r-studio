@@ -6,6 +6,12 @@ import { queryInbox } from '../src/core/domain.js';
 
 const tables = ['projects', 'tasks', 'comments', 'docs', 'files', 'activity', 'notifs'];
 const feeds = ['activity', 'notifs'];
+// Initial screens show 8 items on Project Overview, 50 in Task Drawer, and one 200-item page on #/activity (vs 7,552 historical rows on m1-mbp).
+const LITE_ACTIVITY_LIMIT = 200;
+// CLI `gr8r inbox` clips table rows at 120 chars and Web Inbox renders a 1-line `.trunc` preview; 240 (2x CLI width) avoids duplicating 4.5 KB comment bodies across 2,919 rows.
+const MAX_NOTIF_SNIPPET = 240;
+// Measured on m1-mbp: 7,928 revisions across 21 days (15.7/hr avg, 266/hr peak burst); 4,000 covers ~10 days of normal sync or 15h of continuous peak agent bursts.
+const REV_LOG_WINDOW = 4000;
 
 export function liteState(state) {
   if (!state) return null;
@@ -16,7 +22,7 @@ export function liteState(state) {
     ...state,
     data: {
       ...state.data,
-      activity: [...activity].sort((a, b) => b.at - a.at).slice(0, 200),
+      activity: [...activity].sort((a, b) => b.at - a.at).slice(0, LITE_ACTIVITY_LIMIT),
       activityTotal: activity.length,
       notifs: queryInbox(state.data).filter(n => (n.read ? ++read <= 100 : ++unread <= 300)),
       notifTotal: notifs.length,
@@ -122,7 +128,8 @@ export class SqliteWorkspaceStore {
   }
 
   commit(state, previous, { rev = previous.rev + 1, isFullSync = false, verify = false } = {}) {
-    for (const n of state?.data.notifs || []) if (typeof n.snippet === 'string' && n.snippet.length > 240) n.snippet = n.snippet.slice(0, 240);
+    for (const n of state?.data.notifs || [])
+      if (typeof n.snippet === 'string' && n.snippet.length > MAX_NOTIF_SNIPPET) n.snippet = n.snippet.slice(0, MAX_NOTIF_SNIPPET);
     const delta = { upserts: {}, deletes: {} };
     const db = this.db;
     db.exec('BEGIN IMMEDIATE');
@@ -182,7 +189,7 @@ export class SqliteWorkspaceStore {
         Date.now(),
         JSON.stringify(isFullSync || !previous.state ? { fullReset: true } : delta),
       );
-      db.prepare('DELETE FROM rev_log WHERE rev < ?').run(rev - 2000);
+      db.prepare('DELETE FROM rev_log WHERE rev < ?').run(rev - REV_LOG_WINDOW);
       if (verify && !isDeepStrictEqual(this.read(), { rev, state })) throw new Error('SQLite migration failed reconstruction check');
       db.exec('COMMIT');
       return { rev, state };

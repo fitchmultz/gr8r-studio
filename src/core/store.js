@@ -145,7 +145,9 @@ export function setColdWorkspace() {
 }
 
 /* The persisted blob: everything a device needs to boot, plus the last-synced rev. */
-export const blobNow = r => ({ rev: r, data: S.data, prefs: S.prefs, views: syncedBase?.views ?? {}, collapsed: syncedBase?.collapsed ?? false });
+export function blobNow(r) {
+  return { rev: r, data: S.data, prefs: S.prefs, views: syncedBase?.views ?? {}, collapsed: syncedBase?.collapsed ?? false };
+}
 function persist() {
   writeCache({
     ...(pendingSave || syncedBase || blobNow(rev)),
