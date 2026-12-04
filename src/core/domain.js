@@ -1880,7 +1880,8 @@ export function claimTask(data, taskOrRef, opts = {}) {
     patch.assignee = validMemberId(data, by) || data.me;
   }
   const patchRes = Object.keys(patch).length ? applyTaskPatch(data, t, patch, { by, agent, now, skipAssignNotif: autoAssigned }) : { changed: false };
-  if (sameClaim && !patchRes.changed && t.claimExpiresAt) return t;
+  const hasExplicitTtl = opts.ttlMs !== undefined && opts.ttlMs !== null;
+  if (sameClaim && !patchRes.changed && t.claimExpiresAt && !hasExplicitTtl) return t;
   setClaim(t, agent, now, sessionId, now + ttlMs);
   touchTask(data, t, now);
   if (prevClaim !== agent) {

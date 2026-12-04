@@ -7,6 +7,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { text as readStreamText } from 'node:stream/consumers';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
@@ -141,13 +142,14 @@ export function resolveSessionNameFromFile(file) {
     let latest;
     try {
       const buf = Buffer.allocUnsafe(SESSION_SCAN_CHUNK_BYTES);
+      const decoder = new StringDecoder('utf8');
       let carry = '';
       let offset = 0;
       while (true) {
         const n = fs.readSync(fd, buf, 0, buf.length, offset);
         if (!n) break;
         offset += n;
-        const text = carry + buf.toString('utf8', 0, n);
+        const text = carry + decoder.write(buf.subarray(0, n));
         const lastNewline = text.lastIndexOf('\n');
         if (lastNewline < 0) {
           carry = text.length > SESSION_SCAN_CHUNK_BYTES ? '' : text;
@@ -168,6 +170,7 @@ export function resolveSessionNameFromFile(file) {
           }
         }
       }
+      carry += decoder.end();
       if (carry.includes('session_info')) {
         try {
           const entry = JSON.parse(carry);

@@ -370,6 +370,13 @@ test('gr8r preserves startup session-info records past 64 KiB, prefers later ren
   assert.equal(resolveSessionNameFromFile(sessionFile), 'startup worker');
   fs.appendFileSync(sessionFile, entry('recent worker') + '{"type":');
   assert.equal(resolveSessionNameFromFile(sessionFile), 'recent worker');
+  const splitFile = path.join(dir, 'split-utf8.jsonl');
+  const utf8Line = entry('aaaaaézzzzz');
+  const splitOffset = utf8Line.indexOf('é');
+  const splitBuf = Buffer.concat([Buffer.alloc(65535 - splitOffset - 1, 0x78), Buffer.from('\n' + utf8Line, 'utf8')]);
+  assert.equal(splitBuf[65535], 0xc3);
+  fs.writeFileSync(splitFile, splitBuf);
+  assert.equal(resolveSessionNameFromFile(splitFile), 'aaaaaézzzzz');
   const opts = { env: { ...env, PI_SESSION_FILE: sessionFile, PI_SESSION_ID: 'sess-42' } };
 
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
@@ -383,6 +390,9 @@ test('gr8r preserves startup session-info records past 64 KiB, prefers later ren
   assert.equal(next.task.key, 'AA-202');
   assert.equal(next.task.claimedSessionId, 'sess-42');
   assert.equal(next.task.claimExpiresAt - next.task.claimedAt, 15 * 60 * 1000);
+  const renewed = await json(['task', 'claim', 'AA-202', '--ttl', '4h'], opts);
+  assert.equal(renewed.task.claimExpiresAt - renewed.task.claimedAt, 4 * 60 * 60 * 1000);
+  assert.ok(renewed.task.claimExpiresAt > next.task.claimExpiresAt);
 });
 
 test('gr8r sends only GitHub credentials to GitHub and refreshes task PRs without unlinking them', async t => {
