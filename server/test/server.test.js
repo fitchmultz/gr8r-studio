@@ -11,7 +11,8 @@ import { startServer } from '../server.js';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { createDefaultState, createProject, deleteTasks, diffWorkspacePatch, applyTaskPatch, createTask } from '../../src/core/domain.js';
-import { liteState } from '../store-sqlite.js';
+import { SqliteWorkspaceStore, liteState } from '../store-sqlite.js';
+import { adoptDeltas } from '../../src/core/store.js';
 import {
   S,
   adoptSyncedState,
@@ -291,20 +292,37 @@ test('cold-boot offline edits rebase against editBase without deleting server se
   const pendingPatch = diffWorkspacePatch(getSyncedBase(), getPendingSave());
   assert.equal(pendingPatch.notifs, undefined);
 
-  // Driving offset paging from a 1,000-row liteState (500 unread + 500 read) visits every row and terminates cleanly.
+  // Driving offset paging from a 1,000-row liteState across an intervening SqliteWorkspaceStore delta preserves m399 and terminates cleanly.
   const thousand = createDefaultState();
   thousand.data.notifs = Array.from({ length: 1000 }, (_, i) => ({ id: 'm' + i, at: 1000 - i, read: i >= 500, text: 't', snippet: '' }));
-  adoptSyncedState(10, liteState(thousand));
-  assert.equal(S.data.notifs.length, 400);
-  while (S.data.notifs.length < S.data.notifTotal) {
-    const offset = S.data.notifs.length;
-    const page = thousand.data.notifs.slice(offset, offset + 200);
-    assert.ok(page.length > 0);
-    appendFeedPage('notifs', page, { notifTotal: 1000, unreadInboxCount: 500 });
+  const feedDbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-feed-delta-'));
+  const feedStore = new SqliteWorkspaceStore(path.join(feedDbDir, 'state.sqlite'));
+  try {
+    const rev1 = feedStore.commit(thousand, { rev: 0, state: null }, { isFullSync: true });
+    adoptSyncedState(rev1.rev, liteState(rev1.state));
+    assert.equal(S.data.notifs.length, 400);
+    appendFeedPage('notifs', rev1.state.data.notifs.slice(400, 600), { notifTotal: 1000, unreadInboxCount: 500 });
+    assert.equal(S.data.notifs.length, 600);
+    const nextState = structuredClone(rev1.state);
+    nextState.data.notifs.unshift({ id: 'm_new', at: 2000, read: false, text: 'live', snippet: '' });
+    const rev2 = feedStore.commit(nextState, rev1);
+    adoptDeltas(rev2.rev, feedStore.changes(1, 2).deltas);
+    assert.equal(S.data.notifs.length, 601);
+    assert.ok(S.data.notifs.some(n => n.id === 'm399'));
+    while (S.data.notifs.length < S.data.notifTotal) {
+      const offset = S.data.notifs.length;
+      const page = rev2.state.data.notifs.slice(offset, offset + 200);
+      assert.ok(page.length > 0);
+      appendFeedPage('notifs', page, { notifTotal: 1001, unreadInboxCount: 501 });
+    }
+    assert.equal(S.data.notifs.length, 1001);
+    assert.ok(S.data.notifs.some(n => n.id === 'm350'));
+    assert.ok(S.data.notifs.some(n => n.id === 'm399'));
+    assert.ok(S.data.notifs.some(n => n.id === 'm499'));
+  } finally {
+    feedStore.close();
+    fs.rmSync(feedDbDir, { recursive: true, force: true });
   }
-  assert.equal(S.data.notifs.length, 1000);
-  assert.ok(S.data.notifs.some(n => n.id === 'm350'));
-  assert.ok(S.data.notifs.some(n => n.id === 'm499'));
 });
 
 test('rejects requests without a valid token', async t => {

@@ -44,6 +44,7 @@ let syncedBase = null;
 export const getSyncedBase = () => syncedBase;
 let editBase = null;
 export const getEditBase = () => editBase;
+const backfilledFeeds = new Set();
 
 export const S = {
   data: null,
@@ -106,6 +107,7 @@ export async function loadCache() {
   } else saved = await readCache().catch(() => null);
   localUI = readLocal(UI_KEY);
   hydrate(saved);
+  for (const kind of saved?.backfilledFeeds || []) backfilledFeeds.add(kind);
   if (!saved && localUI?.prefs) Object.assign(S.prefs, localUI.prefs);
   if (saved && !localUI) saveViewState();
   rev = saved?.rev || 0;
@@ -132,6 +134,7 @@ export function saveViewState() {
 /* hydrate: point S's persisted sections at a saved blob (or the seed when absent). */
 export function hydrate(b) {
   pendingSave = null;
+  backfilledFeeds.clear();
   S.data = b?.data ? structuredClone(b.data) : seed();
   S.prefs = Object.assign({}, DEFAULT_PREFS, b?.prefs ? structuredClone(b.prefs) : {});
   S.views = localUI?.views ?? structuredClone(b?.views ?? {});
@@ -153,6 +156,7 @@ function persist() {
     ...(pendingSave || syncedBase || blobNow(rev)),
     rev,
     pending: !!pendingSave,
+    ...(backfilledFeeds.size ? { backfilledFeeds: [...backfilledFeeds] } : {}),
     ...(pendingSave && syncedBase ? { base: syncedBase } : {}),
     ...(pendingSave && !syncedBase && editBase ? { editBase } : {}),
   }).catch(() => {});
@@ -191,7 +195,22 @@ export function applyDeltas(state, deltas) {
   for (const delta of deltas) {
     const tables = new Set([...Object.keys(delta.upserts || {}), ...Object.keys(delta.deletes || {}), ...Object.keys(delta.positions || {})]);
     for (const key of tables) {
-      const changes = lite && delta.liteFeeds && (key === 'activity' || key === 'notifs') ? delta.liteFeeds : delta;
+      const isFeed = key === 'activity' || key === 'notifs';
+      const windowLimit = key === 'notifs' ? 400 : 200;
+      const backfilled = isFeed && (backfilledFeeds.has(key) || (next.data[key] || []).length > windowLimit);
+      if (lite && delta.liteFeeds && isFeed && backfilled) {
+        const rows = new Map((next.data[key] || []).map(row => [row.id, row]));
+        for (const id of delta.deletes?.[key] || []) rows.delete(id);
+        const inserted = new Map((delta.positions?.[key] || []).map(([id, index]) => [id, index]));
+        for (const row of delta.upserts?.[key] || []) {
+          if (rows.has(row.id) || (inserted.has(row.id) && inserted.get(row.id) <= rows.size)) {
+            rows.set(row.id, row);
+          }
+        }
+        next.data[key] = [...rows.values()].sort((a, b) => (b.at || 0) - (a.at || 0));
+        continue;
+      }
+      const changes = lite && delta.liteFeeds && isFeed ? delta.liteFeeds : delta;
       const rows = new Map((next.data[key] || []).map(row => [row.id, row]));
       for (const id of changes.deletes?.[key] || []) rows.delete(id);
       for (const row of changes.upserts?.[key] || []) rows.set(row.id, row);
@@ -227,6 +246,7 @@ export function adoptDeltas(r, deltas) {
 }
 
 export function appendFeedPage(kind, rows, counts = {}) {
+  backfilledFeeds.add(kind);
   const mergeInto = list => {
     const seen = new Set(list.map(r => r.id));
     const added = rows.filter(r => r?.id && !seen.has(r.id));
@@ -258,8 +278,10 @@ export function rebasePendingSave(newRev, serverState, ackedBlob) {
   const mergedLocal = cleanBlob(serverState);
   applyWorkspacePatch(mergedLocal, newerPatch);
   const views = S.views,
-    collapsed = S.ui.collapsed;
+    collapsed = S.ui.collapsed,
+    keptBackfilled = [...backfilledFeeds];
   hydrate(mergedLocal);
+  for (const kind of keptBackfilled) if ((mergedLocal.data[kind] || []).length > (kind === 'notifs' ? 400 : 200)) backfilledFeeds.add(kind);
   S.views = views;
   S.ui.collapsed = collapsed;
   rev = newRev;
