@@ -8,6 +8,26 @@ import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startServer } from '../server.js';
+import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { applyWorkspacePatch, createDefaultState, createProject, deleteTasks, diffWorkspacePatch, applyTaskPatch, createTask } from '../../src/core/domain.js';
+import { SqliteWorkspaceStore, liteState } from '../store-sqlite.js';
+import { adoptDeltas } from '../../src/core/store.js';
+import {
+  S,
+  adoptSyncedState,
+  appendFeedPage,
+  applyDeltas,
+  captureTaskRemoval,
+  getEditBase,
+  getPendingSave,
+  getSyncedBase,
+  hydrate,
+  rebasePendingSave,
+  save,
+  setColdWorkspace,
+  unreadNotifCount,
+} from '../../src/core/store.js';
 
 const state = marker => ({ data: { tasks: [{ id: 't1', title: marker }] }, prefs: {}, views: {}, collapsed: false });
 
@@ -21,6 +41,355 @@ async function withServer(t, opts = {}) {
   return { ...srv, tmp, base: `http://127.0.0.1:${srv.port}` };
 }
 const auth = { authorization: 'Bearer secret' };
+
+function sqliteDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-sqlite-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('SQLite migrates the JSON workspace once; commits only changed rows and provides a restorable online backup', async t => {
+  const dir = sqliteDir(t),
+    file = path.join(dir, 'state.sqlite'),
+    legacy = path.join(dir, 'state.json');
+  const full = createDefaultState(),
+    original = { rev: 42, state: full };
+  full.data.files.push({ id: 'f', blobId: 'a'.repeat(64) });
+  full.data.notifs.push({ id: 'n', snippet: 'a'.repeat(290), read: false, at: 3 });
+  full.data.comments.push({ id: 'c', text: 'a'.repeat(290) });
+  fs.writeFileSync(legacy, JSON.stringify(original));
+  const opts = { token: 'secret', dataFile: file, distDir: dir };
+  let srv = await startServer(opts);
+  try {
+    let base = `http://127.0.0.1:${srv.port}/api`;
+    assert.deepEqual(JSON.parse(fs.readFileSync(legacy + '.pre-sqlite.bak', 'utf8')), original);
+    assert.equal(fs.existsSync(legacy), false);
+    assert.equal((await fetch(base + '/status')).status, 401);
+    assert.equal((await fetch(base + '/backup/sqlite')).status, 401);
+    const get = async route => (await fetch(base + route, { headers: auth })).json();
+    assert.deepEqual(await get('/status'), { rev: 42, initialized: true, storage: 'sqlite', blobIds: ['a'.repeat(64)] });
+    full.data.notifs[0].snippet = full.data.notifs[0].snippet.slice(0, 240);
+    assert.deepEqual(await get('/state'), original);
+    const db = new DatabaseSync(file);
+    try {
+      assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+      // Any rewrite of an unrelated task fails the transaction, even if its JSON was unchanged.
+      for (const op of ['INSERT', 'UPDATE', 'DELETE'])
+        db.exec(
+          `CREATE TRIGGER untouched_${op} BEFORE ${op} ON tasks WHEN ${op === 'DELETE' ? 'OLD' : 'NEW'}.id='t2' BEGIN SELECT RAISE(ABORT,'untouched row'); END`,
+        );
+      const patch = title =>
+        fetch(base + '/tasks/t1', {
+          method: 'PATCH',
+          headers: auth,
+          body: JSON.stringify({ title }),
+        });
+      assert.equal((await patch('One changed row')).status, 200);
+      const before = await get('/state');
+      db.exec("CREATE TRIGGER fail_log BEFORE INSERT ON rev_log BEGIN SELECT RAISE(ABORT,'disk write failed'); END");
+      assert.equal((await patch('Rolled back')).status, 500);
+      assert.deepEqual(await get('/state'), before);
+      db.exec('DROP TRIGGER fail_log');
+    } finally {
+      db.close();
+    }
+    const expected = await get('/state');
+    const response = await fetch(base + '/backup/sqlite', { headers: auth });
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(response.headers.get('content-type'), 'application/vnd.sqlite3');
+    assert.equal(response.headers.get('x-gr8r-sha256'), createHash('sha256').update(bytes).digest('hex'));
+    assert.equal(+response.headers.get('content-length'), bytes.length);
+    assert.equal(+response.headers.get('x-gr8r-rev'), expected.rev);
+    await srv.close();
+    srv = await startServer(opts);
+    base = `http://127.0.0.1:${srv.port}/api`;
+    assert.deepEqual(await get('/state'), expected);
+    const copy = path.join(dir, 'restored.db');
+    fs.writeFileSync(copy, bytes);
+    await srv.close();
+    srv = await startServer({ ...opts, dataFile: copy });
+    base = `http://127.0.0.1:${srv.port}/api`;
+    assert.deepEqual(await get('/state'), expected);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('SQLite refuses corrupt or unreadable legacy JSON and retries migration when repaired', async t => {
+  const dir = sqliteDir(t),
+    legacy = path.join(dir, 'state.json'),
+    opts = { token: 'secret', dataFile: path.join(dir, 'state.db') };
+  fs.writeFileSync(legacy, '{');
+  assert.throws(() => startServer(opts), SyntaxError);
+  fs.writeFileSync(legacy, JSON.stringify({ rev: 1 }));
+  assert.throws(() => startServer(opts), /Invalid workspace/);
+  fs.chmodSync(legacy, 0);
+  try {
+    assert.throws(() => startServer(opts), { code: 'EACCES' });
+  } finally {
+    fs.chmodSync(legacy, 0o600);
+  }
+  fs.writeFileSync(legacy, JSON.stringify({ rev: 1, state: state('repaired') }));
+  const srv = await startServer(opts);
+  try {
+    assert.deepEqual(await (await fetch(`http://127.0.0.1:${srv.port}/api/state`, { headers: auth })).json(), { rev: 1, state: state('repaired') });
+  } finally {
+    await srv.close();
+  }
+});
+
+test('lite state, ETags, gzip, paged activity and contiguous changes preserve full history', async t => {
+  const dir = sqliteDir(t),
+    srv = await startServer({ token: 'secret', dataFile: path.join(dir, 'state.sqlite') });
+  try {
+    const base = `http://127.0.0.1:${srv.port}/api`;
+    const get = (route, h = {}) => fetch(base + route, { headers: { ...auth, ...h } });
+    const json = async route => (await get(route)).json();
+    const write = (route, method, body) => fetch(base + route, { method, headers: auth, body: JSON.stringify(body) });
+    const full = createDefaultState();
+    full.data.activity = Array.from({ length: 250 }, (_, i) => ({ id: 'a' + i, agent: i % 2 ? 'worker' : 'other', project: 'p1', at: 500 - i }));
+    full.data.notifs = Array.from({ length: 550 }, (_, i) => ({ id: 'n' + i, at: 550 - i, read: i >= 350 }));
+    assert.equal((await write('/sync', 'POST', { baseRev: 0, state: full })).status, 200);
+    const response = await get('/state?lite=1', { 'accept-encoding': 'gzip' });
+    assert.equal(response.headers.get('content-encoding'), 'gzip');
+    assert.equal(response.headers.get('etag'), '"rev-1-lite"');
+    const lite = await response.json();
+    assert.deepEqual(
+      [
+        lite.state.data.activity.length,
+        lite.state.data.activityTotal,
+        lite.state.data.notifs.length,
+        lite.state.data.notifTotal,
+        lite.state.data.unreadInboxCount,
+      ],
+      [200, 250, 400, 550, 350],
+    );
+    assert.equal((await get('/state', { 'if-none-match': '"rev-1"' })).status, 304);
+    assert.equal((await get('/state?lite=1', { 'if-none-match': 'W/"rev-1-lite"' })).status, 304);
+    assert.deepEqual((await json('/state')).state, full);
+    assert.deepEqual(await json('/changes?since=1'), { rev: 1, noop: true });
+    assert.deepEqual(await json('/changes?since=0'), { rev: 1, reset: true });
+    const filteredAct = await json('/activity?project=p1&agent=worker&offset=2&limit=2');
+    assert.equal(filteredAct.total, 125);
+    assert.deepEqual(
+      filteredAct.activity.map(r => r.id),
+      ['a5', 'a7'],
+    );
+    const inboxPage = await json('/inbox?offset=400&limit=200');
+    assert.equal(inboxPage.total, 550);
+    assert.equal(inboxPage.unreadCount, 350);
+    assert.equal(inboxPage.notifications.length, 150);
+    const summary = (await json('/tasks?view=summary')).tasks[0];
+    assert.ok(!('desc' in summary) && !('descMarkdown' in summary));
+    assert.ok('descMarkdown' in (await json('/tasks')).tasks[0]);
+    assert.equal((await write('/tasks/t1', 'PATCH', { title: 'One new title' })).status, 200);
+    assert.equal((await write('/inbox/n0', 'PATCH', { read: true })).status, 200);
+    const changes = await json('/changes?since=1');
+    assert.equal(changes.deltas.length, 2);
+    assert.deepEqual(
+      changes.deltas[0].upserts.tasks.map(t => t.id),
+      ['t1'],
+    );
+    assert.deepEqual(applyDeltas(lite.state, changes.deltas), (await json('/state?lite=1')).state);
+    assert.deepEqual(applyDeltas(full, changes.deltas), (await json('/state')).state);
+    await write('/sync', 'POST', { baseRev: 3, state: full });
+    assert.deepEqual(await json('/changes?since=2'), { rev: 4, reset: true });
+  } finally {
+    await srv.close();
+  }
+});
+
+test('blob GET and HEAD share size and ETag; conditional GET skips the body', async t => {
+  const { base } = await withServer(t);
+  const bytes = Buffer.alloc(100_000, 21);
+  const { blobId } = await (await fetch(base + '/api/blobs', { method: 'POST', headers: { ...auth, 'content-type': 'image/png' }, body: bytes })).json();
+  const url = base + '/api/blobs/' + blobId;
+  const head = await fetch(url, { method: 'HEAD', headers: auth });
+  assert.equal(head.headers.get('etag'), `"${blobId}"`);
+  assert.equal(+head.headers.get('content-length'), bytes.length);
+  assert.equal((await head.arrayBuffer()).byteLength, 0);
+  const get = await fetch(url, { headers: auth });
+  assert.equal(get.headers.get('content-encoding'), null);
+  assert.deepEqual(Buffer.from(await get.arrayBuffer()), bytes);
+  const cached = await fetch(url, { headers: { ...auth, 'if-none-match': head.headers.get('etag') } });
+  assert.equal(cached.status, 304);
+  assert.equal((await cached.arrayBuffer()).byteLength, 0);
+  assert.equal((await fetch(base + '/api/backup/sqlite', { headers: auth })).status, 404);
+});
+
+test('undoing a task deletion restores its comment and dependency without reverting concurrent tasks', () => {
+  hydrate(createDefaultState());
+  const d = S.data,
+    a = d.tasks[0],
+    b = d.tasks[1];
+  b.deps = [a.id];
+  d.comments.push({ id: 'comment', task: a.id, text: 'Keep this' });
+  const finish = captureTaskRemoval([a.id]);
+  deleteTasks(d, [a.id]);
+  const undo = finish();
+  applyTaskPatch(d, b, { status: 'done' });
+  const c = createTask(d, { project: a.project, title: 'Added from another device' });
+  undo();
+  assert.ok(d.tasks.some(t => t.id === a.id));
+  assert.deepEqual(b.deps, [a.id]);
+  assert.equal(b.status, 'done');
+  assert.ok(d.tasks.some(t => t.id === c.id));
+  assert.equal(d.comments.find(r => r.id === 'comment').task, a.id);
+});
+
+test('rebasing a rejected save preserves local edits, later clicks, and the server’s new records', () => {
+  const original = createDefaultState();
+  adoptSyncedState(7, original);
+  S.data.tasks[0].title = 'Offline edit';
+  save();
+  const base = getSyncedBase();
+  S.data.tasks[1].fav = true;
+  save();
+  const remote = structuredClone(original);
+  const added = createTask(remote.data, { project: 'p1', title: 'Remote task' });
+  rebasePendingSave(8, remote, base);
+  const retry = getPendingSave();
+  assert.equal(retry.rev, 8);
+  assert.equal(retry.data.tasks.find(t => t.id === 't1').title, 'Offline edit');
+  assert.equal(retry.data.tasks.find(t => t.id === 't2').fav, true);
+  assert.ok(retry.data.tasks.some(t => t.id === added.id));
+  assert.deepEqual(getSyncedBase(), remote);
+});
+
+test('cold-boot offline edits rebase against editBase without deleting server seed or remote records, and paged feeds backfill cleanly', () => {
+  hydrate(null);
+  setColdWorkspace();
+  const localProj = createProject(S.data, { name: 'Offline Ops', key: 'OFF' });
+  const localTask = createTask(S.data, { project: localProj.id, title: 'Created before initial pull' });
+  save();
+  const remote = createDefaultState();
+  const remoteTask = createTask(remote.data, { project: 'p1', title: 'Created on another device' });
+  rebasePendingSave(8, remote, getEditBase());
+  const retry = getPendingSave();
+  assert.ok(retry.data.projects.some(p => p.id === 'p1'));
+  assert.ok(retry.data.projects.some(p => p.id === localProj.id));
+  assert.ok(retry.data.tasks.some(t => t.id === remoteTask.id));
+  assert.ok(retry.data.tasks.some(t => t.id === localTask.id));
+
+  adoptSyncedState(9, {
+    ...remote,
+    data: {
+      ...remote.data,
+      notifs: [{ id: 'n1', at: 20, read: false, text: 'recent', snippet: '' }],
+      notifTotal: 2,
+      unreadInboxCount: 350,
+    },
+  });
+  assert.equal(unreadNotifCount(), 350);
+  appendFeedPage('notifs', [{ id: 'n0', at: 10, read: true, text: 'older', snippet: '' }], { notifTotal: 2, unreadInboxCount: 350 });
+  assert.deepEqual(
+    S.data.notifs.map(n => n.id),
+    ['n1', 'n0'],
+  );
+
+  // Backfilling a page while an unsynced pendingSave is queued must also update pendingSave so push() never emits `notifs.deleted`.
+  S.data.tasks[0].title = 'Pending local edit during feed load-more';
+  save();
+  appendFeedPage('notifs', [{ id: 'n_older', at: 5, read: true, text: 'archive', snippet: '' }], { notifTotal: 3, unreadInboxCount: 350 });
+  const pendingPatch = diffWorkspacePatch(getSyncedBase(), getPendingSave());
+  assert.equal(pendingPatch.notifs, undefined);
+
+  // Driving offset paging from a 1,000-row liteState across an intervening SqliteWorkspaceStore delta preserves m399 and terminates cleanly.
+  const thousand = createDefaultState();
+  thousand.data.notifs = Array.from({ length: 1000 }, (_, i) => ({ id: 'm' + i, at: 1000 - i, read: i >= 500, text: 't', snippet: '' }));
+  const feedDbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-feed-delta-'));
+  const feedStore = new SqliteWorkspaceStore(path.join(feedDbDir, 'state.sqlite'));
+  try {
+    const rev1 = feedStore.commit(thousand, { rev: 0, state: null }, { isFullSync: true });
+    adoptSyncedState(rev1.rev, liteState(rev1.state));
+    assert.equal(S.data.notifs.length, 400);
+    appendFeedPage('notifs', rev1.state.data.notifs.slice(400, 600), { notifTotal: 1000, unreadInboxCount: 500 });
+    assert.equal(S.data.notifs.length, 600);
+    const nextState = structuredClone(rev1.state);
+    nextState.data.notifs.unshift({ id: 'm_new', at: 2000, read: false, text: 'live', snippet: '' });
+    const rev2 = feedStore.commit(nextState, rev1);
+    adoptDeltas(rev2.rev, feedStore.changes(1, 2).deltas);
+    assert.equal(S.data.notifs.length, 601);
+    assert.ok(S.data.notifs.some(n => n.id === 'm399'));
+    while (S.data.notifs.length < S.data.notifTotal) {
+      const offset = S.data.notifs.length;
+      const page = rev2.state.data.notifs.slice(offset, offset + 200);
+      assert.ok(page.length > 0);
+      appendFeedPage('notifs', page, { notifTotal: 1001, unreadInboxCount: 501 });
+    }
+    assert.equal(S.data.notifs.length, 1001);
+    assert.ok(S.data.notifs.some(n => n.id === 'm350'));
+    assert.ok(S.data.notifs.some(n => n.id === 'm399'));
+    assert.ok(S.data.notifs.some(n => n.id === 'm499'));
+
+    // Interleaved fetch: a page fetched at rev 2 before rev 3 evicts the 400th row is rejected as stale, so refetching at rev 3 preserves m398.
+    adoptSyncedState(rev2.rev, liteState(rev2.state));
+    const staleRev2Page = rev2.state.data.notifs.slice(400, 600);
+    const nextState3 = structuredClone(rev2.state);
+    nextState3.data.notifs.unshift({ id: 'm_newer', at: 3000, read: false, text: 'live2', snippet: '' });
+    const rev3 = feedStore.commit(nextState3, rev2);
+    adoptDeltas(rev3.rev, feedStore.changes(2, 3).deltas);
+    assert.equal(appendFeedPage('notifs', staleRev2Page, { notifTotal: 1001, unreadInboxCount: 501 }, rev2.rev), false);
+    assert.equal(S.data.notifTotal, 1002);
+    while (getSyncedBase().data.notifs.length < S.data.notifTotal) {
+      const offset = getSyncedBase().data.notifs.length;
+      const page = rev3.state.data.notifs.slice(offset, offset + 200);
+      assert.equal(appendFeedPage('notifs', page, { notifTotal: 1002, unreadInboxCount: 502 }, rev3.rev), true);
+    }
+    assert.equal(S.data.notifs.length, 1002);
+    assert.ok(S.data.notifs.some(n => n.id === 'm398'));
+    assert.ok(S.data.notifs.some(n => n.id === 'm399'));
+
+    // Rebasing a backfilled client with two queued saves onto a truncated liteState leaves no hole and terminates cleanly.
+    adoptSyncedState(rev1.rev, liteState(rev1.state));
+    appendFeedPage('notifs', rev1.state.data.notifs.slice(400, 600), { notifTotal: 1000, unreadInboxCount: 500 }, rev1.rev);
+    S.data.tasks = [createTask(S.data, { project: createProject(S.data, { name: 'P', key: 'PP' }).id, title: 'Save 1' })];
+    save();
+    const p1 = getPendingSave();
+    S.data.tasks[0].title = 'Save 2';
+    save();
+    appendFeedPage('notifs', rev1.state.data.notifs.slice(600, 800), { notifTotal: 1000, unreadInboxCount: 500 }, rev1.rev);
+    const serverMerged = structuredClone(rev1.state);
+    serverMerged.data.projects = structuredClone(S.data.projects);
+    serverMerged.data.tasks = structuredClone(p1.data.tasks);
+    rebasePendingSave(2, liteState(serverMerged), p1);
+    assert.equal(S.data.tasks[0].title, 'Save 2');
+    assert.equal(S.data.notifs.length, 400);
+    assert.deepEqual(S.data.notifs, liteState(serverMerged).data.notifs);
+    while (getSyncedBase().data.notifs.length < S.data.notifTotal) {
+      const offset = getSyncedBase().data.notifs.length;
+      const page = serverMerged.data.notifs.slice(offset, offset + 200);
+      assert.ok(page.length > 0);
+      appendFeedPage('notifs', page, { notifTotal: 1000, unreadInboxCount: 500 }, 2);
+    }
+    assert.equal(S.data.notifs.length, 1000);
+    assert.ok(S.data.notifs.some(n => n.id === 'm400'));
+    assert.ok(S.data.notifs.some(n => n.id === 'm599'));
+
+    // PATCH-created notification (`applyWorkspacePatch` `notifs.created`) arrives on a backfilled lite client and paging terminates cleanly.
+    adoptSyncedState(rev1.rev, liteState(rev1.state));
+    appendFeedPage('notifs', rev1.state.data.notifs.slice(400, 600), { notifTotal: 1000, unreadInboxCount: 500 }, rev1.rev);
+    const patchDraft = structuredClone(rev1.state);
+    applyWorkspacePatch(patchDraft, { notifs: { created: [{ id: 'n_patch_new', at: 4000, read: false, text: 'assigned you', snippet: '' }] } });
+    const revPatch = feedStore.commit(patchDraft, rev1);
+    adoptDeltas(revPatch.rev, feedStore.changes(rev1.rev, revPatch.rev).deltas);
+    assert.equal(S.data.notifs[0].id, 'n_patch_new');
+    assert.equal(S.data.notifs.length, 601);
+    const sortedPatchServer = [...revPatch.state.data.notifs].sort((a, b) => (b.at || 0) - (a.at || 0));
+    while (getSyncedBase().data.notifs.length < S.data.notifTotal) {
+      const offset = getSyncedBase().data.notifs.length;
+      const page = sortedPatchServer.slice(offset, offset + 200);
+      assert.ok(page.length > 0);
+      appendFeedPage('notifs', page, { notifTotal: 1001, unreadInboxCount: 501 }, revPatch.rev);
+    }
+    assert.equal(S.data.notifs.length, 1001);
+    assert.ok(S.data.notifs.some(n => n.id === 'n_patch_new'));
+    assert.ok(S.data.notifs.some(n => n.id === 'm399'));
+  } finally {
+    feedStore.close();
+    fs.rmSync(feedDbDir, { recursive: true, force: true });
+  }
+});
 
 test('rejects requests without a valid token', async t => {
   const { base } = await withServer(t);

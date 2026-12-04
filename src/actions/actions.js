@@ -4,7 +4,28 @@
 import { $, $$, TODAY, addD, dOff, esc, fmtDate, iso, parse, uid } from '../core/utils.js';
 import { PR, PSTAT, isClosedStatus } from '../core/constants.js';
 import { seed } from '../data/seed.js';
-import { D, DEFAULT_PREFS, S, allTasks, canSee, commentsOf, labelOf, logAct, me, mem, proj, save, task, tasksOf, visibleProjects } from '../core/store.js';
+import {
+  D,
+  DEFAULT_PREFS,
+  S,
+  adjustUnreadCount,
+  allTasks,
+  canSee,
+  captureUndo,
+  captureTaskRemoval,
+  commentsOf,
+  labelOf,
+  logAct,
+  me,
+  mem,
+  proj,
+  save,
+  saveViewState,
+  task,
+  tasksOf,
+  unreadNotifCount,
+  visibleProjects,
+} from '../core/store.js';
 import {
   RECUR_DAYS,
   addComment as domainAddComment,
@@ -33,7 +54,7 @@ import {
   updateProject as domainUpdateProject,
   updateSubtask as domainUpdateSubtask,
 } from '../core/domain.js';
-import { isSyncEnabled, uploadBlobToServer } from '../core/sync.js';
+import { isSyncEnabled, loadMoreFeed, markAllInboxReadRemote, uploadBlobToServer } from '../core/sync.js';
 import { htmlToMarkdown, markdownToHtml } from '../core/markdown.js';
 import { fileType, formatAgentLabel, fsize } from '../ui/helpers.js';
 import { effectiveDark } from '../core/theme.js';
@@ -86,13 +107,25 @@ export function confirmDlg(o) {
   S.ui.confirmText = '';
   openModal({ type: 'confirm', ...o });
 }
-export function snapshot() {
-  return JSON.stringify(S.data);
+const isId = id => row => row.id === id;
+function renderUndo(undo) {
+  return () => {
+    undo();
+    render();
+  };
 }
-export function restore(snap) {
-  S.data = JSON.parse(snap);
-  save();
-  render();
+// Team deletion lives in actions/teams.js. It changes only the team record and
+// the team field on its members and projects.
+export function snapshot() {
+  const finish = captureUndo({ teams: () => true, members: () => ['team'], projects: () => ['team'] });
+  let undo;
+  queueMicrotask(() => {
+    undo = renderUndo(finish());
+  });
+  return () => undo?.();
+}
+export function restore(undo) {
+  undo();
 }
 export async function copy(text, msg = 'Link copied') {
   try {
@@ -151,7 +184,7 @@ A.set = el => {
 };
 A.toggleSide = () => {
   S.ui.collapsed = !S.ui.collapsed;
-  save();
+  saveViewState();
   render();
 };
 A.openMnav = () => {
@@ -388,14 +421,19 @@ A.deleteLabelSetting = el => {
     ok: 'Delete label',
     danger: true,
     run: () => {
-      const snap = snapshot();
-      const snapViews = structuredClone(S.views);
+      const usesFilter = v => v.filters?.some(f => f.f === 'labels' && f.v?.includes(cur.id));
+      const finish = captureUndo({ labels: isId(cur.id), tasks: t => t.labels?.includes(cur.id) && ['labels'], savedViews: v => usesFilter(v) && ['filters'] });
+      const filters = Object.entries(S.views)
+        .filter(([, v]) => usesFilter(v))
+        .map(([key, v]) => [key, structuredClone(v.filters)]);
       if (mutate(() => domainDeleteLabel(D(), cur.id, { views: S.views }))) {
+        const undo = renderUndo(finish());
+        const changed = filters.map(([key, prior]) => [key, prior, JSON.stringify(S.views[key].filters)]);
         toast(`Deleted label “${cur.name}”`, {
           action: 'Undo',
           onAction: () => {
-            S.views = snapViews;
-            restore(snap);
+            for (const [key, prior, after] of changed) if (S.views[key] && JSON.stringify(S.views[key].filters) === after) S.views[key].filters = prior;
+            undo();
           },
         });
       }
@@ -561,13 +599,13 @@ A.dupTask = el => {
 };
 A.archiveTask = el => {
   const t = task(el.dataset.id);
-  const snap = snapshot();
+  const finish = captureUndo({ tasks: r => r.id === t.id || ((r.parent === t.id || r.deps?.includes(t.id)) && ['parent', 'deps']) });
   S.ui.pop = null;
   if (S.ui.drawer === t.id) S.ui.drawer = null;
   mutate(() => {
     applyTaskPatch(D(), t, { archived: true }, { by: D().me });
   });
-  toast(`Archived “${t.title}”`, { action: 'Undo', onAction: () => restore(snap) });
+  toast(`Archived “${t.title}”`, { action: 'Undo', onAction: renderUndo(finish()) });
 };
 export function deleteTasks(ids) {
   const set = new Set(ids);
@@ -580,8 +618,8 @@ A.delTask = el => {
   S.ui.pop = null;
   if (!t) return;
   const run = () => {
-    const snap = snapshot();
-    if (mutate(() => deleteTasks([t.id]))) toast(`Deleted “${t.title}”`, { action: 'Undo', onAction: () => restore(snap) });
+    const finish = captureTaskRemoval([t.id]);
+    if (mutate(() => deleteTasks([t.id]))) toast(`Deleted “${t.title}”`, { action: 'Undo', onAction: renderUndo(finish()) });
   };
   if (S.prefs.confirmDel === false && !el.dataset.demo) return run();
   confirmDlg({
@@ -1016,11 +1054,11 @@ A.postComment = el => {
   }
 };
 A.delComment = el => {
-  const snap = snapshot();
+  const finish = captureUndo({ comments: isId(el.dataset.id) });
   mutate(() => {
     domainDeleteComment(D(), el.dataset.id);
   });
-  toast('Comment deleted', { action: 'Undo', onAction: () => restore(snap) });
+  toast('Comment deleted', { action: 'Undo', onAction: renderUndo(finish()) });
 };
 A.react = el => {
   const e = el.dataset.e;
@@ -1090,8 +1128,8 @@ A.bulkDelete = () => {
     ok: `Delete ${ids.length} task${ids.length > 1 ? 's' : ''}`,
     danger: true,
     run: () => {
-      const snap = snapshot();
-      if (mutate(() => deleteTasks(ids))) toast(`Deleted ${ids.length} tasks`, { action: 'Undo', onAction: () => restore(snap) });
+      const finish = captureTaskRemoval(ids);
+      if (mutate(() => deleteTasks(ids))) toast(`Deleted ${ids.length} tasks`, { action: 'Undo', onAction: renderUndo(finish()) });
     },
   });
 };
@@ -1102,25 +1140,25 @@ A.sortBy = el => {
   const f = el.dataset.f;
   if (S.ui.justResized) return;
   v.sort = v.sort.f === f ? { f, dir: -v.sort.dir } : { f, dir: 1 };
-  save();
+  saveViewState();
   render();
 };
 A.setSort = el => {
   const v = viewOf(el.dataset.key);
   v.sort = { f: el.dataset.v, dir: v.sort.dir || 1 };
   S.ui.pop = null;
-  save();
+  saveViewState();
   render();
 };
 A.setSortDir = el => {
   viewOf(el.dataset.key).sort.dir = +el.dataset.v;
-  save();
+  saveViewState();
   render();
 };
 A.setGroup = el => {
   viewOf(el.dataset.key).group = el.dataset.v;
   S.ui.pop = null;
-  save();
+  saveViewState();
   render();
 };
 A.toggleGroup = el => {
@@ -1130,20 +1168,20 @@ A.toggleGroup = el => {
 };
 A.setViewMode = el => {
   viewOf(el.dataset.key).mode = el.dataset.v;
-  save();
+  saveViewState();
   render();
 };
 A.toggleCol2 = el => {
   const v = viewOf(el.dataset.key);
   const c = el.dataset.v;
   v.hidden = v.hidden.includes(c) ? v.hidden.filter(x => x !== c) : [...v.hidden, c];
-  save();
+  saveViewState();
   render();
 };
 A.resetCols = el => {
   viewOf(el.dataset.key).colW = {};
   S.ui.pop = null;
-  save();
+  saveViewState();
   render();
 };
 IN.viewQ = el => {
@@ -1158,7 +1196,7 @@ A.addFilter = el => {
     const r = el.getBoundingClientRect();
     S.ui.pop = { type: 'filter', key: el.dataset.key, x: r.left, y: r.bottom + 4, edit: v.filters.length - 1 };
   }
-  save();
+  saveViewState();
   render();
 };
 A.fEdit = el => {
@@ -1170,7 +1208,7 @@ A.fToggleVal = el => {
   const f = viewOf(el.dataset.key).filters[+el.dataset.i];
   const x = el.dataset.v;
   f.v = f.v.includes(x) ? f.v.filter(y => y !== x) : [...f.v, x];
-  save();
+  saveViewState();
   render();
 };
 A.rmFilter = el => {
@@ -1178,7 +1216,7 @@ A.rmFilter = el => {
   v.filters.splice(+el.dataset.i, 1);
   if (S.ui.pop && S.ui.pop.type === 'fvals') S.ui.pop = null;
   if (S.ui.pop?.type === 'filter') S.ui.pop.edit = null;
-  save();
+  saveViewState();
   render();
 };
 A.clearFilters = el => {
@@ -1186,7 +1224,7 @@ A.clearFilters = el => {
   v.filters = [];
   v.q = '';
   S.ui.pop = null;
-  save();
+  saveViewState();
   render();
 };
 IN.fField = el => {
@@ -1194,12 +1232,12 @@ IN.fField = el => {
   f.f = el.value;
   f.v = [];
   S.ui.pop.edit = +el.dataset.i;
-  save();
+  saveViewState();
   render();
 };
 IN.fOp = el => {
   viewOf(el.dataset.key).filters[+el.dataset.i].op = el.value;
-  save();
+  saveViewState();
   render();
 };
 A.saveView = el => {
@@ -1272,15 +1310,15 @@ A.colDoneAll = el => {
     render();
     return;
   }
-  const snap = snapshot();
+  const finish = captureUndo({ tasks: t => ts.includes(t) }, ['tasks']);
   if (mutate(() => ts.forEach(t => applyPatch(t, { status: 'done' }))))
-    toast(`Marked ${ts.length} tasks as done`, { action: 'Undo', onAction: () => restore(snap) });
+    toast(`Marked ${ts.length} tasks as done`, { action: 'Undo', onAction: renderUndo(finish()) });
 };
 A.colArchive = el => {
   const colId = el?.dataset?.id || 'done';
   const ts = colTasks(S.ui.pop.key, colId);
   S.ui.pop = null;
-  const snap = snapshot();
+  const finish = captureUndo({ tasks: t => ts.includes(t) && ['archived', 'archivedAt'] });
   if (
     mutate(() =>
       ts.forEach(t => {
@@ -1289,7 +1327,7 @@ A.colArchive = el => {
       }),
     )
   )
-    toast(`Archived ${ts.length} ${colId === 'canceled' ? 'canceled' : 'completed'} tasks`, { action: 'Undo', onAction: () => restore(snap) });
+    toast(`Archived ${ts.length} ${colId === 'canceled' ? 'canceled' : 'completed'} tasks`, { action: 'Undo', onAction: renderUndo(finish()) });
 };
 A.colSortPrio = el => {
   const ts = colTasks(S.ui.pop.key, el.dataset.id).sort((a, b) => PR[b.priority].w - PR[a.priority].w);
@@ -1442,14 +1480,14 @@ A.archiveProject = el => {
     ok: 'Archive project',
     icon: 'archive',
     run: () => {
-      const snap = snapshot();
+      const finish = captureUndo({ projects: isId(p.id), tasks: t => t.project === p.id && (t.claimedAt || t.claimedBy) && ['claimedAt', 'claimedBy'] });
       if (
         mutate(() => {
           domainUpdateProject(D(), p, { archived: true }, { by: D().me });
         })
       ) {
         if (S.ui.route === 'project' && S.ui.params.id === p.id) go('projects');
-        toast(`Archived ${p.name}`, { action: 'Undo', onAction: () => restore(snap) });
+        toast(`Archived ${p.name}`, { action: 'Undo', onAction: renderUndo(finish()) });
       }
     },
   });
@@ -1472,18 +1510,18 @@ A.delProject = el => {
     danger: true,
     typeName: p.name,
     run: () => {
-      const snap = snapshot();
+      const ids = D()
+        .tasks.filter(t => t.project === p.id)
+        .map(t => t.id);
+      const finish = captureTaskRemoval(ids, p.id);
       if (
         mutate(() => {
-          const ids = D()
-            .tasks.filter(t => t.project === p.id)
-            .map(t => t.id);
           deleteTasks(ids);
           domainDeleteProject(D(), p);
         })
       ) {
         if (S.ui.route === 'project' && S.ui.params.id === p.id) go('projects');
-        toast(`Deleted ${p.name}`, { action: 'Undo', onAction: () => restore(snap) });
+        toast(`Deleted ${p.name}`, { action: 'Undo', onAction: renderUndo(finish()) });
       }
     },
   });
@@ -1559,11 +1597,11 @@ IN.sharePerm = el => {
   const p = proj(el.dataset.id);
   const mid = el.dataset.mid;
   if (el.value === '__remove') {
-    const snap = snapshot();
+    const finish = captureUndo({ projects: r => r.id === p.id && ['members'] });
     mutate(() => {
       p.members = p.members.filter(x => x !== mid);
     });
-    toast(`Removed ${mem(mid).name}`, { action: 'Undo', onAction: () => restore(snap) });
+    toast(`Removed ${mem(mid).name}`, { action: 'Undo', onAction: renderUndo(finish()) });
   } else {
     mutate(() => {
       p.perms = p.perms || {};
@@ -1594,14 +1632,21 @@ A.removeMember = el => {
     danger: true,
     icon: 'user-minus',
     run: () => {
-      const snap = snapshot();
+      const finish = captureUndo({
+        members: isId(m.id),
+        tasks: t => (t.assignee === m.id || t.subtasks?.some(s => s.assignee === m.id)) && ['assignee', 'subtasks'],
+        projects: p => (p.lead === m.id || p.members?.includes(m.id)) && ['lead', 'members'],
+        notifs: n => n.by === m.id && ['by'],
+        files: f => f.by === m.id && ['by'],
+        docs: d => (d.by === m.id || d.updatedBy === m.id) && ['by', 'updatedBy'],
+      });
       if (
         mutate(() => {
           domainRemoveMember(D(), m);
         })
       ) {
         if (S.ui.route === 'member') go('members');
-        toast(`Removed ${m.name}`, { action: 'Undo', onAction: () => restore(snap) });
+        toast(`Removed ${m.name}`, { action: 'Undo', onAction: renderUndo(finish()) });
       }
     },
   });
@@ -1663,14 +1708,14 @@ A.delFile = el => {
     ok: 'Delete file',
     danger: true,
     run: () => {
-      const snap = snapshot();
+      const finish = captureUndo({ files: isId(f.id), tasks: t => t.id === f.task && ['attachments'] });
       if (
         mutate(() => {
           D().files = D().files.filter(x => x !== f);
           if (f.task && task(f.task)) task(f.task).attachments = task(f.task).attachments.filter(a => a.id !== f.id && (a.id || a.name !== f.name));
         })
       )
-        toast(`Deleted ${f.name}`, { action: 'Undo', onAction: () => restore(snap) });
+        toast(`Deleted ${f.name}`, { action: 'Undo', onAction: renderUndo(finish()) });
     },
   });
 };
@@ -1760,7 +1805,7 @@ A.deleteDoc = el => {
     ok: 'Delete doc',
     danger: true,
     run: () => {
-      const snap = snapshot();
+      const finish = captureUndo({ docs: isId(doc.id) });
       if (
         mutate(() => {
           domainDeleteDoc(D(), doc.id);
@@ -1771,7 +1816,7 @@ A.deleteDoc = el => {
           }
         })
       ) {
-        toast(`Deleted “${doc.title}”`, { action: 'Undo', onAction: () => restore(snap) });
+        toast(`Deleted “${doc.title}”`, { action: 'Undo', onAction: renderUndo(finish()) });
       }
     },
   });
@@ -1781,6 +1826,7 @@ A.deleteDoc = el => {
 A.selNotif = el => {
   const n = D().notifs.find(x => x.id === el.dataset.id);
   if (!n) return;
+  if (!n.read) adjustUnreadCount(-1);
   n.read = true;
   S.ui.inboxSel = n.id;
   save();
@@ -1789,16 +1835,30 @@ A.selNotif = el => {
 A.toggleRead = el => {
   const n = D().notifs.find(x => x.id === el.dataset.id);
   if (!n) return;
+  adjustUnreadCount(n.read ? 1 : -1);
   n.read = !n.read;
   save();
   render();
 };
 A.markAllRead = () => {
-  const n = D().notifs.filter(x => !x.read).length;
+  const n = unreadNotifCount();
+  const windowUnread = D().notifs.filter(x => !x.read).length;
   D().notifs.forEach(x => (x.read = true));
-  save();
+  if ('unreadInboxCount' in D()) D().unreadInboxCount = 0;
+  if (isSyncEnabled() && n > windowUnread) {
+    if (windowUnread) save();
+    markAllInboxReadRemote();
+  } else {
+    save();
+  }
   render();
   if (n) toast("You're all caught up.");
+};
+A.loadMoreNotifs = () => {
+  loadMoreFeed('notifs');
+};
+A.loadMoreActivity = () => {
+  loadMoreFeed('activity');
 };
 A.toggleUnreadOnly = () => {
   S.ui.inboxUnread = !S.ui.inboxUnread;
@@ -1807,6 +1867,7 @@ A.toggleUnreadOnly = () => {
 A.openNotif = el => {
   const n = D().notifs.find(x => x.id === el.dataset.id);
   if (!n) return;
+  if (!n.read) adjustUnreadCount(-1);
   n.read = true;
   save();
   if (n.task) A.openTask({ dataset: { id: n.task } });

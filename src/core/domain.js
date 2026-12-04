@@ -2604,6 +2604,9 @@ export function applyWorkspacePatch(targetState, patch) {
         rekeyed = true;
       },
     });
+    if (key === 'notifs' && Array.isArray(patch.notifs?.created) && patch.notifs.created.length && !Array.isArray(patch.notifs?.order)) {
+      d.notifs.sort((a, b) => (b.at || 0) - (a.at || 0));
+    }
   }
   if (Array.isArray(d.labels)) {
     const validLabelIds = new Set(d.labels.map(l => l.id));

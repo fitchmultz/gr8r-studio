@@ -123,12 +123,19 @@ cd server && GR8R_TOKEN=<secret> npm start    # app + sync API on 127.0.0.1:4180
   it on a tailnet deployment only needs a server restart.
   `GR8R_TRUST_BOOTSTRAP` (`tailnet`, `none`, or `always`), `PORT`, `HOST`, `GR8R_DATA`
   (state file) and `DIST` (static dir) can be overridden through the environment.
-- The server keeps the workspace blob and a revision in `server/data/state.json`.
-  A push advances the revision only after the state file is written. An unreadable
-  or invalid existing state file stops startup instead of starting an empty workspace.
-  `POST /api/sync` seeds the initial workspace at revision `0`; once synced,
-  browsers send field-level workspace deltas to `PATCH /api/workspace` against
-  their last synced snapshot.
+- The server persists workspace tables and a bounded revision log in SQLite WAL
+  mode (`server/data/state.sqlite` plus `-wal` / `-shm` sidecars; override with
+  `GR8R_DATA`, where `.json` paths retain the legacy JSON file store). On first
+  open, an existing `server/data/state.json` is automatically migrated into
+  `state.sqlite`, verified via full reconstruction before commit, and retained as
+  `state.json.pre-sqlite.bak`. An unreadable or invalid legacy `state.json` or a
+  failed migration reconstruction check stops startup instead of starting an empty
+  workspace. Use `GET /api/backup/sqlite` (paired with `GET /api/status` for
+  revision and attachment blob discovery) for consistent online hot backups rather
+  than copying `state.sqlite` without its WAL sidecars. `POST /api/sync` seeds the
+  initial workspace at revision `0`; once synced, browsers cache snapshots in
+  IndexedDB, fetch `GET /api/state?lite=1` on cold boot and `GET /api/changes?since=<rev>`
+  on SSE/poll updates, and send field-level workspace deltas to `PATCH /api/workspace`.
 - Clients save locally on each change and debounce uploads. Pending uploads
   survive reloads and retry at boot, every 30 seconds, and on reconnection.
   Open tabs also subscribe to `GET /api/events` (SSE) so server-side updates

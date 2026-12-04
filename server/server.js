@@ -9,11 +9,15 @@ import { createServer } from 'node:http';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
+import { pipeline, Readable } from 'node:stream';
+import { createGzip, createBrotliCompress } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DomainError, formatTaskForApi, syncGitHubPullRequests } from '../src/core/domain.js';
 import { handleDomainApi } from './api.js';
 import { blobRefCounts, sanitizeStateBlobs } from './blobs.js';
+import { liteState, SqliteWorkspaceStore } from './store-sqlite.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /* The workspace blob is ~100 KB; 10 MB bounds request memory while leaving room to grow. */
@@ -158,6 +162,26 @@ function writeStore(file, store) {
   fs.renameSync(tmp, file);
 }
 
+function matchesETag(req, tag) {
+  return String(req.headers['if-none-match'] || '')
+    .split(',')
+    .some(raw => raw.trim() === '*' || raw.trim().replace(/^W\//, '') === tag);
+}
+
+function responseEncoding(header = '') {
+  const weights = new Map(
+    header
+      .toLowerCase()
+      .split(',')
+      .map(part => {
+        const [name, q = '1'] = part.trim().split(/\s*;\s*q\s*=\s*/);
+        return [name, Number(q)];
+      }),
+  );
+  const weight = name => weights.get(name) ?? weights.get('*') ?? 0;
+  return ['gzip', 'br'].filter(k => weight(k) > 0).sort((a, b) => weight(b) - weight(a))[0];
+}
+
 function verifyGitHubSignature(rawBuf, sigHeader, secret) {
   if (!secret || typeof sigHeader !== 'string' || !/^sha256=[0-9a-f]{64}$/i.test(sigHeader)) return false;
   const expected = createHmac('sha256', secret).update(rawBuf).digest();
@@ -198,10 +222,11 @@ export function startServer({
     }
     return false;
   };
-  const DATA = dataFile || path.join(HERE, 'data', 'state.json');
+  const DATA = dataFile || path.join(HERE, 'data', 'state.sqlite');
   const BLOBS_DIR = path.join(path.dirname(DATA), 'blobs');
   const DIST = distDir || path.join(HERE, '..', 'dist');
-  let store = readStore(DATA);
+  const sqliteStore = /\.(sqlite|db)$/i.test(DATA) ? new SqliteWorkspaceStore(DATA) : null;
+  let store = sqliteStore ? sqliteStore.read() : readStore(DATA);
   const subscribers = new Set();
   const sweepTimers = new Set();
 
@@ -296,9 +321,12 @@ export function startServer({
   };
   const commitState = (state, { isFullSync = false } = {}) => {
     const prevCounts = blobRefCounts(store.state?.data);
-    const next = { rev: store.rev + 1, state };
-    writeStore(DATA, next);
-    store = next;
+    if (sqliteStore) store = sqliteStore.commit(state, store, { isFullSync });
+    else {
+      const next = { rev: store.rev + 1, state };
+      writeStore(DATA, next);
+      store = next;
+    }
     const now = Date.now();
     const nextCounts = blobRefCounts(state?.data);
     for (const [bid, nextCount] of nextCounts) {
@@ -338,6 +366,15 @@ export function startServer({
   };
   const send = (res, code, body, type = 'application/json', extra = {}) => {
     const buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+    if (buf.length >= 1024 && /^(application\/json|text\/)/.test(type)) {
+      const encoding = responseEncoding(res.req.headers['accept-encoding']);
+      extra = { ...extra, vary: [extra.vary, 'Accept-Encoding'].filter(Boolean).join(', ') };
+      if (encoding) {
+        res.writeHead(code, { 'content-type': type, ...extra, 'content-encoding': encoding });
+        pipeline(Readable.from([buf]), encoding === 'br' ? createBrotliCompress() : createGzip(), res, () => {});
+        return;
+      }
+    }
     res.writeHead(code, { 'content-type': type, 'content-length': buf.length, ...extra });
     res.end(buf);
   };
@@ -465,13 +502,12 @@ export function startServer({
         'content-security-policy': "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox",
         'content-disposition': disposition,
       };
-      if (req.method === 'HEAD') {
-        const st = fs.statSync(blobPath);
-        res.writeHead(200, { ...headers, 'content-length': st.size });
-        res.end();
-        return;
-      }
-      return send(res, 200, fs.readFileSync(blobPath), headers['content-type'], headers);
+      headers.etag = `"${blobId}"`;
+      if (matchesETag(req, headers.etag)) return res.writeHead(304, headers).end();
+      res.writeHead(200, { ...headers, 'content-length': fs.statSync(blobPath).size });
+      if (req.method === 'HEAD') return res.end();
+      pipeline(fs.createReadStream(blobPath), res, () => {});
+      return;
     }
     if (url.pathname === '/api/webhooks/github') {
       if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' });
@@ -591,7 +627,50 @@ export function startServer({
       });
       return;
     }
-    if (url.pathname === '/api/state' && req.method === 'GET') return send(res, 200, store);
+    if (url.pathname === '/api/state' && req.method === 'GET') {
+      const lite = url.searchParams.get('lite') === '1';
+      const etag = `"rev-${store.rev}${lite ? '-lite' : ''}"`;
+      const headers = { etag, 'cache-control': 'private, no-cache' };
+      if (matchesETag(req, etag)) return res.writeHead(304, { ...headers, vary: 'Accept-Encoding' }).end();
+      return send(res, 200, lite ? { rev: store.rev, lite: true, state: liteState(store.state) } : store, 'application/json', headers);
+    }
+    if (url.pathname === '/api/changes' && req.method === 'GET') {
+      const raw = url.searchParams.get('since');
+      const since = raw !== null && /^\d+$/.test(raw) ? Number(raw) : NaN;
+      const rev = store.rev;
+      if (since === rev) return send(res, 200, { rev, noop: true });
+      return send(res, 200, sqliteStore && Number.isSafeInteger(since) ? sqliteStore.changes(since, rev) : { rev, reset: true });
+    }
+    if (url.pathname === '/api/status' && req.method === 'GET') {
+      return send(res, 200, {
+        rev: store.rev,
+        initialized: !!store.state,
+        storage: sqliteStore ? 'sqlite' : 'json',
+        blobIds: [...blobRefCounts(store.state?.data).keys()].sort(),
+      });
+    }
+    if (url.pathname === '/api/backup/sqlite' && req.method === 'GET') {
+      if (!sqliteStore) return send(res, 404, { error: 'sqlite backup unavailable for json store' });
+      const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gr8r-backup-'));
+      const file = path.join(dir, 'state.sqlite');
+      try {
+        const rev = await sqliteStore.backupTo(file);
+        const hash = createHash('sha256');
+        for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+        if (res.destroyed) return;
+        res.writeHead(200, {
+          'content-type': 'application/vnd.sqlite3',
+          'content-length': fs.statSync(file).size,
+          'cache-control': 'no-store',
+          'x-gr8r-rev': String(rev),
+          'x-gr8r-sha256': hash.digest('hex'),
+        });
+        await new Promise(resolve => pipeline(fs.createReadStream(file), res, resolve));
+      } finally {
+        await fs.promises.rm(dir, { recursive: true, force: true });
+      }
+      return;
+    }
     if (url.pathname === '/api/sync' && req.method === 'POST') {
       let body;
       try {
@@ -612,18 +691,27 @@ export function startServer({
         ...(droppedFiles.length ? { droppedFiles } : {}),
       });
     }
-    return handleDomainApi({ req, res, url, getStore: () => store, commitState, readBody, send, hasBlob, hasAttachableBlob });
+    return handleDomainApi({
+      req,
+      res,
+      url,
+      getStore: () => store,
+      changesSince: since => sqliteStore?.changes(since, store.rev),
+      commitState,
+      readBody,
+      send,
+      hasBlob,
+      hasAttachableBlob,
+    });
   }
 
   function serveStatic(res, url) {
     let p = path.normalize(path.join(DIST, decodeURIComponent(url.pathname)));
     if (!p.startsWith(DIST)) return send(res, 403, { error: 'forbidden' });
     if (fs.existsSync(p) && fs.statSync(p).isFile()) {
-      if (url.pathname.startsWith('/assets/'))
-        res.writeHead(200, { 'content-type': MIME[path.extname(p)] || 'application/octet-stream', 'cache-control': 'public, max-age=31536000, immutable' });
-      else res.writeHead(200, { 'content-type': MIME[path.extname(p)] || 'application/octet-stream', 'cache-control': 'no-store' });
-      res.end(fs.readFileSync(p));
-      return;
+      return send(res, 200, fs.readFileSync(p), MIME[path.extname(p)] || 'application/octet-stream', {
+        'cache-control': url.pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-store',
+      });
     }
     /* every route is hash-based, so anything unknown falls back to the app */
     const index = path.join(DIST, 'index.html');
@@ -662,7 +750,10 @@ export function startServer({
             sweepTimers.clear();
             for (const sub of subscribers) sub.end();
             subscribers.clear();
-            server.close(done);
+            server.close(() => {
+              sqliteStore?.close();
+              done();
+            });
           }),
       }),
     );
