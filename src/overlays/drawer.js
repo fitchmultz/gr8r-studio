@@ -1,14 +1,16 @@
 /* =====================================================================
    OVERLAYS: drawer, modals, popovers, context menus, command palette
    ===================================================================== */
-import { MOD, TODAY, ago, diffD, esc, fmtDate, parse, relDate } from '../core/utils.js';
+import { MOD, TODAY, ago, diffD, esc, parse, relDate } from '../core/utils.js';
 import { ic } from '../core/icons.js';
-import { openDepsOfTask } from '../core/domain.js';
+import { specHtml, executionHtml } from '../components/spec-reader.js';
+import { markdownToHtml } from '../core/markdown.js';
+import { needsPill, soloAssignee } from '../ui/execution.js';
 import { isClosedStatus } from '../core/constants.js';
 import { D, S, childrenOf, commentsOf, isOver, mem, pColor, proj, task } from '../core/store.js';
-import { FT, agentBadge, av, filePrev, fileType, fmtComment, formatAgentLabel, lbl, progBar, stIcon } from '../ui/helpers.js';
+import { FT, agentBadge, av, filePrev, fileType, progBar, stIcon } from '../ui/helpers.js';
 import { fxc } from '../shell/render.js';
-import { cellAssignee, cellDue, cellPrio, cellProject, cellStatus } from '../components/task-list.js';
+import { cellLabels, cellDue, cellPrio, cellProject, cellStatus } from '../components/task-list.js';
 import { modalHtml } from './modals.js';
 import { popHtml } from './popovers.js';
 import { paletteHtml } from './palette.js';
@@ -32,16 +34,19 @@ export function renderLayer() {
 export function drawerHtml(t) {
   const p = proj(t.project);
   const u = S.ui;
-  const cs = commentsOf(t.id);
+  const order = u.threadOrder === 'oldest' ? 1 : -1;
+  const sortTime = (a, b) => (a.at - b.at) * order;
+  const cs = commentsOf(t.id).sort(sortTime);
   const parentTask = t.parent ? task(t.parent) : null;
   const kids = childrenOf(t.id);
   const activeKids = kids.filter(c => c.status !== 'canceled');
   const doneKids = activeKids.filter(c => c.status === 'done').length;
-  const openDeps = openDepsOfTask(D(), t);
   const sd = t.subtasks.filter(s => s.done).length;
-  const acts = D().activity.filter(a => a.task === t.id);
+  const acts = D()
+    .activity.filter(a => a.task === t.id)
+    .sort(sortTime);
+  const createdLine = `<div class="act-line"><span class="ico">${ic('plus', 13)}</span><span class="grow">Task created</span><time class="faint">${ago(t.created)}</time></div>`;
   const tab = u.drawerTab;
-  const prop = (icon, label, val) => `<dt>${ic(icon, 14)}${label}</dt><dd>${val}</dd>`;
   const ups = (u.uploads || []).filter(x => x.task === t.id);
   const ment =
     u.mention && u.mention.tid === t.id
@@ -60,7 +65,7 @@ export function drawerHtml(t) {
       <button class="btn btn-sm ${isClosedStatus(t.status) ? 'btn-secondary' : 'btn-ghost'}" data-a="toggleDone" data-id="${t.id}" style="${t.status === 'done' ? 'color:var(--green)' : t.status === 'canceled' ? 'color:var(--text-3)' : ''}">${ic(t.status === 'done' ? 'circle-check' : t.status === 'canceled' ? 'circle-slash' : 'circle', 14)}<span class="hide-m">${t.status === 'done' ? 'Completed' : t.status === 'canceled' ? 'Canceled' : 'Mark complete'}</span></button>
       <button class="ibtn ibtn-sm" data-a="toggleFavTask" data-id="${t.id}" data-tip="${t.fav ? 'Unfavorite' : 'Favorite'}" aria-pressed="${t.fav}" aria-label="Favorite" style="${t.fav ? 'color:var(--amber)' : ''}">${ic('star', 15)}</button>
       <button class="ibtn ibtn-sm" data-a="copyLink" data-id="${t.id}" data-tip="Copy link" aria-label="Copy link">${ic('link', 15)}</button>
-      <button class="ibtn ibtn-sm hide-m" data-a="toggleDrawerFull" data-tip="${u.drawerFull ? 'Side panel' : 'Full page'}" aria-label="Toggle full page">${ic(u.drawerFull ? 'minimize-2' : 'maximize-2', 15)}</button>
+      <button class="ibtn ibtn-sm hide-m" data-a="toggleDrawerFull" data-tip="${u.drawerFull ? 'Narrow reader' : 'Expand reader'}" aria-label="Toggle wide reader">${ic(u.drawerFull ? 'minimize-2' : 'maximize-2', 15)}</button>
       <button class="ibtn ibtn-sm" data-a="ctxBtn" data-ctx="task" data-id="${t.id}" aria-label="More">${ic('ellipsis', 15)}</button>
       <button class="ibtn ibtn-sm" data-a="closeDrawer" data-tip="Close  Esc" aria-label="Close">${ic('x', 16)}</button>
     </div>
@@ -69,72 +74,21 @@ export function drawerHtml(t) {
         ? subtaskHtml(t, sub)
         : `
       ${t.status === 'done' ? `<div class="alert ok" style="margin-bottom:12px">${ic('circle-check', 15)}<span>Completed ${t.completedAt ? ago(t.completedAt) : ''}. <button class="link" data-a="toggleDone" data-id="${t.id}">Reopen task</button></span></div>` : t.status === 'canceled' ? `<div class="alert" style="margin-bottom:12px">${ic('circle-slash', 15)}<span>Canceled ${t.canceledAt ? ago(t.canceledAt) : ''}. <button class="link" data-a="toggleDone" data-id="${t.id}">Reopen task</button></span></div>` : isOver(t) ? `<div class="alert danger" style="margin-bottom:12px">${ic('clock-alert', 15)}<span>Overdue by ${-diffD(parse(t.due), TODAY)} day${-diffD(parse(t.due), TODAY) > 1 ? 's' : ''}. <button class="link" data-a="pop" data-pop="date" data-field="due" data-id="${t.id}">Reschedule</button></span></div>` : ''}
-      ${t.claimedBy ? `<div class="alert info" style="margin-bottom:12px">${ic('bot', 15)}<span>Claimed by <code class="mono" title="${esc(t.claimedBy)}">${esc(formatAgentLabel(t.claimedBy))}</code>${t.claimedAt ? ` · ${ago(t.claimedAt)}` : ''}. <button class="link" data-a="releaseTaskClaim" data-id="${t.id}">Release claim</button></span></div>` : openDeps.length ? `<div class="alert" style="margin-bottom:12px">${ic('lock', 15)}<span>Blocked by ${openDeps.map(d => `<button class="link mono" data-a="openTask" data-id="${d.id}">${d.key}</button>`).join(', ')}.</span></div>` : ''}
       <textarea class="ttl-edit" id="d-title" rows="1" data-autosize data-blur="commitDrawerTitle" data-key-enter="blur" data-id="${t.id}" aria-label="Task title">${esc(t.title)}</textarea>
-      <dl class="kv" style="margin-top:12px;${u.drawerFull ? 'grid-template-columns:112px minmax(0,1fr) 112px minmax(0,1fr)' : ''}">
-        ${prop('circle-dot', 'Status', cellStatus(t))}
-        ${prop('signal-high', 'Priority', cellPrio(t))}
-        ${prop('user', 'Assignee', cellAssignee(t))}
-        ${prop('calendar', 'Due date', cellDue(t))}
-        ${prop('calendar-arrow-up', 'Start date', `<button class="pillbtn ${t.start ? '' : 'empty'}" data-a="pop" data-pop="date" data-field="start" data-id="${t.id}">${ic('calendar', 13)}${t.start ? fmtDate(t.start) : 'Set date'}</button>`)}
-        ${prop('folder', 'Project', cellProject(t))}
-        ${prop(
-          'corner-left-up',
-          'Parent issue',
-          `<button class="pillbtn ${parentTask ? '' : 'empty'}" data-a="pop" data-pop="parent" data-id="${t.id}" style="height:auto;min-height:26px;gap:6px">${parentTask ? `${stIcon(parentTask.status, 12)}<span class="mono" style="font-size:11.5px">${parentTask.key}</span><span class="trunc" style="max-width:160px">${esc(parentTask.title)}</span>` : ic('corner-left-up', 13) + 'None'}</button>`,
-        )}
-        ${prop('tag', 'Labels', `<button class="pillbtn ${t.labels.length ? '' : 'empty'}" data-a="pop" data-pop="labels" data-id="${t.id}" style="flex-wrap:wrap;height:auto;min-height:26px;padding:3px 7px">${t.labels.length ? t.labels.map(lbl).join('') : ic('tag', 13) + 'Add labels'}</button>`)}
-        ${prop('repeat', 'Repeat', `<button class="pillbtn ${t.recur ? '' : 'empty'}" data-a="pop" data-pop="recur" data-id="${t.id}">${ic('repeat', 13)}${t.recur || 'Does not repeat'}</button>`)}
-        ${prop('timer', 'Estimate', `<button class="pillbtn ${t.estimate ? '' : 'empty'}" data-a="pop" data-pop="estimate" data-id="${t.id}">${ic('timer', 13)}${t.estimate ? esc(t.estimate) : 'Add estimate'}</button>`)}
-        ${prop('git-branch', 'Blocked by', `<button class="pillbtn ${t.deps.length ? '' : 'empty'}" data-a="pop" data-pop="deps" data-id="${t.id}" style="height:auto;min-height:26px;flex-wrap:wrap">${t.deps.length ? t.deps.map(d => (task(d) ? `<span class="depchip mono" style="font-size:11px;padding:1px 5px;border-radius:4px;background:var(--surface-3)">${task(d).key}</span><span class="trunc" style="max-width:160px">${esc(task(d).title)}</span>` : '')).join('') : ic('git-branch', 13) + 'None'}</button>`)}
-        ${
-          t.prs?.length
-            ? prop(
-                'git-pull-request',
-                'Pull requests',
-                `<div class="row" style="gap:6px;flex-wrap:wrap">${t.prs
-                  .map(pr => {
-                    const icon =
-                      pr.state === 'merged'
-                        ? 'git-merge'
-                        : pr.state === 'closed'
-                          ? 'git-pull-request-closed'
-                          : pr.draft
-                            ? 'git-pull-request-draft'
-                            : 'git-pull-request';
-                    const color =
-                      pr.state === 'merged' ? 'var(--purple, #8b5cf6)' : pr.state === 'closed' ? 'var(--text-3)' : pr.draft ? 'var(--text-2)' : 'var(--green)';
-                    const href = /^https?:\/\/\S+$/i.test(pr.url || '') ? esc(pr.url) : '#';
-                    return `<a class="pillbtn" href="${href}" target="_blank" rel="noopener noreferrer" title="${esc(pr.title || `${pr.repo}#${pr.number}`)}" style="height:auto;min-height:24px;padding:2px 7px;gap:5px;text-decoration:none"><span style="color:${color};display:inline-flex">${ic(icon, 13)}</span><span class="mono" style="font-size:11.5px">${esc(pr.repo.split('/').pop() || pr.repo)}#${Number(pr.number)}</span></a>`;
-                  })
-                  .join('')}</div>`,
-              )
-            : ''
-        }
-      </dl>
-
-      <div class="dsec"><div class="dsec-h"><h3 id="d-desc-l">Description</h3><div class="rte-tb" role="toolbar" aria-label="Formatting" aria-controls="d-desc">
-          ${[
-            ['bold', 'bold', 'Bold'],
-            ['italic', 'italic', 'Italic'],
-            ['insertUnorderedList', 'list', 'Bulleted list'],
-            ['insertOrderedList', 'list-ordered', 'Numbered list'],
-            ['formatBlock:h4', 'heading', 'Heading'],
-            ['createLink', 'link', 'Link'],
-          ]
-            .map(([c, i, n]) => `<button class="ibtn ibtn-xs" data-cmd="${c}" data-tip="${n}" aria-label="${n}">${ic(i, 13)}</button>`)
-            .join('')}
-        </div></div>
-        <div class="rte"><div class="rte-body" id="d-desc" contenteditable="true" data-rte="${t.id}" data-ph="Add a description…" role="textbox" aria-multiline="true" aria-labelledby="d-desc-l">${t.desc}</div></div>
-      </div>
+      <div class="reader-meta"><div>${cellStatus(t)}${cellPrio(t)}${cellProject(t)}${cellLabels(t)}</div><div>
+        <button class="pillbtn" data-a="pop" data-pop="parent" data-id="${t.id}">${ic('corner-left-up', 13)}${esc(parentTask?.key || 'Parent')}</button>${cellDue(t)}
+        <button class="pillbtn" data-a="pop" data-pop="estimate" data-id="${t.id}">${ic('timer', 13)}${esc(t.estimate || 'Estimate')}</button>
+        <button class="pillbtn" data-a="pop" data-pop="deps" data-id="${t.id}">${ic('git-branch', 13)}Dependencies</button></div></div>
+      ${specHtml(t)}
+      ${executionHtml(t)}
 
       <div class="dsec"><div class="dsec-h"><h3>Sub-issues</h3><span class="cnt num">${kids.length ? `${doneKids}/${activeKids.length}` : '0'}</span>${activeKids.length ? `<span style="width:90px;display:flex">${progBar(Math.round((doneKids / activeKids.length) * 100), doneKids === activeKids.length ? 'green' : '')}</span>` : ''}</div>
-        ${kids.map(c => `<div class="subt ${isClosedStatus(c.status) ? 'done' : ''}${fxc('added', c.id)}${fxc('done', c.id)}">${stIcon(c.status, 13)}<span class="mono faint" style="font-size:11px">${c.key}</span><button class="s" data-a="openTask" data-id="${c.id}">${esc(c.title)}</button>${c.due ? `<span class="due ${!isClosedStatus(c.status) && diffD(parse(c.due), TODAY) < 0 ? 'over' : ''}">${ic('calendar', 12)}${relDate(c.due)}</span>` : ''}${c.assignee ? av(c.assignee, 'sm') : ''}<button class="ibtn ibtn-xs x" data-a="openTask" data-id="${c.id}" aria-label="Open sub-issue ${c.key}" tabindex="-1">${ic('chevron-right', 14)}</button></div>`).join('')}
+        ${kids.map(c => `<div class="subt ${isClosedStatus(c.status) ? 'done' : ''}${fxc('added', c.id)}${fxc('done', c.id)}">${stIcon(c.status, 13)}<span class="mono faint" style="font-size:11px">${c.key}</span><button class="s" data-a="openTask" data-id="${c.id}">${esc(c.title)}</button>${c.due ? `<span class="due ${!isClosedStatus(c.status) && diffD(parse(c.due), TODAY) < 0 ? 'over' : ''}">${ic('calendar', 12)}${relDate(c.due)}</span>` : ''}${c.assignee && !soloAssignee(c) ? av(c.assignee, 'sm') : ''}<button class="ibtn ibtn-xs x" data-a="openTask" data-id="${c.id}" aria-label="Open sub-issue ${c.key}" tabindex="-1">${ic('chevron-right', 14)}</button></div>`).join('')}
         <div class="subt" style="color:var(--text-3)">${ic('plus', 15)}<input class="inline-in" id="d-subissue" data-key-enter="addSubIssue" data-id="${t.id}" placeholder="Add sub-issue" aria-label="Add sub-issue" style="font-size:13.5px"></div>
       </div>
 
       <div class="dsec"><div class="dsec-h"><h3>Subtasks</h3><span class="cnt num">${sd}/${t.subtasks.length}</span>${t.subtasks.length ? `<span style="width:90px;display:flex">${progBar(Math.round((sd / t.subtasks.length) * 100), sd === t.subtasks.length ? 'green' : '')}</span>` : ''}</div>
-        ${t.subtasks.map(s => `<div class="subt ${s.done ? 'done' : ''}${fxc('added', s.id)}${fxc('done', s.id)}"><input type="checkbox" class="check" ${s.done ? 'checked' : ''} data-a="toggleSub" data-id="${t.id}" data-sid="${s.id}" aria-label="${s.done ? 'Reopen' : 'Complete'} subtask ${esc(s.title)}"><button class="s" data-a="openSub" data-id="${t.id}" data-sid="${s.id}">${esc(s.title)}</button>${s.due ? `<span class="due ${!s.done && diffD(parse(s.due), TODAY) < 0 ? 'over' : ''}">${ic('calendar', 12)}${relDate(s.due)}</span>` : ''}${s.assignee ? av(s.assignee, 'sm') : ''}<button class="ibtn ibtn-xs x" data-a="openSub" data-id="${t.id}" data-sid="${s.id}" aria-label="Open subtask details" tabindex="-1">${ic('chevron-right', 14)}</button></div>`).join('')}
+        ${t.subtasks.map(s => `<div class="subt ${s.done ? 'done' : ''}${fxc('added', s.id)}${fxc('done', s.id)}"><input type="checkbox" class="check" ${s.done ? 'checked' : ''} data-a="toggleSub" data-id="${t.id}" data-sid="${s.id}" aria-label="${s.done ? 'Reopen' : 'Complete'} subtask ${esc(s.title)}"><button class="s" data-a="openSub" data-id="${t.id}" data-sid="${s.id}">${esc(s.title)}</button>${s.due ? `<span class="due ${!s.done && diffD(parse(s.due), TODAY) < 0 ? 'over' : ''}">${ic('calendar', 12)}${relDate(s.due)}</span>` : ''}${s.assignee && !soloAssignee(s) ? av(s.assignee, 'sm') : ''}<button class="ibtn ibtn-xs x" data-a="openSub" data-id="${t.id}" data-sid="${s.id}" aria-label="Open subtask details" tabindex="-1">${ic('chevron-right', 14)}</button></div>`).join('')}
         <div class="subt" style="color:var(--text-3)">${ic('plus', 15)}<input class="inline-in" id="d-sub" data-key-enter="addSub" data-id="${t.id}" placeholder="Add subtask" aria-label="Add subtask" style="font-size:13.5px"></div>
       </div>
 
@@ -144,7 +98,7 @@ export function drawerHtml(t) {
       </div>
 
       <div class="dsec">
-        <div class="tabs" style="margin-bottom:6px">${[
+        <div class="tabs thread-tabs">${[
           ['comments', `Comments`, cs.length],
           ['activity', 'Activity', acts.length],
         ]
@@ -152,19 +106,21 @@ export function drawerHtml(t) {
             ([k, n, c]) =>
               `<button class="tab ${tab === k ? 'on' : ''}" data-a="set" data-k="drawerTab" data-v="${k}">${n}<span class="cnt">${c}</span></button>`,
           )
-          .join('')}</div>
+          .join(
+            '',
+          )}<span class="sp"></span><button class="pillbtn" data-a="set" data-k="threadOrder" data-v="${order === 1 ? 'newest' : 'oldest'}" title="Change timeline order">${ic('arrow-up-down', 12)}${order === 1 ? 'Oldest first' : 'Newest first'}</button></div>
         ${
           tab === 'comments'
             ? `
-          ${cs.length ? cs.map(commentHtml).join('') : `<p class="faint" style="font-size:13px;margin:10px 0">No comments yet. Start the conversation.</p>`}
           <div class="row" style="align-items:flex-start;gap:10px;margin-top:8px">${av(D().me, 'md', false)}<div class="grow" style="position:relative">
-            <div class="cbox"><textarea id="d-cmt" data-in="draft" data-id="${t.id}" data-key-mod-enter="postComment" placeholder="Leave a comment… type @ to mention" aria-label="Comment" rows="2" data-autosize>${esc(u.drafts[t.id] || '')}</textarea>
+            <div class="cbox"><textarea id="d-cmt" data-in="draft" data-id="${t.id}" data-key-mod-enter="postComment" placeholder="Write a Markdown comment…" aria-label="Comment" rows="2" data-autosize>${esc(u.drafts[t.id] || '')}</textarea>
             <div class="row"><button class="ibtn ibtn-xs" data-a="insertAt" data-id="${t.id}" data-tip="Mention someone" aria-label="Mention">${ic('at-sign', 14)}</button><label class="ibtn ibtn-xs" data-tip="Attach file" style="cursor:pointer">${ic('paperclip', 14)}<input type="file" multiple hidden data-in="uploadFiles" data-task="${t.id}" data-project="${t.project}"></label><span class="sp"></span><span class="faint hide-m" style="font-size:11px">${MOD}+Enter</span><button class="btn btn-primary btn-sm" data-a="postComment" data-id="${t.id}">Comment</button></div></div>
             ${ment.length ? `<div class="pop" style="position:absolute;top:auto;bottom:calc(100% + 4px);left:0">${ment.map(m => `<button class="mi" data-a="pickMention" data-id="${t.id}" data-name="${esc(m.name)}">${av(m.id, 'sm', false)}${esc(m.name)}<span class="r">${esc(m.title)}</span></button>`).join('')}</div>` : ''}
-          </div></div>`
+          </div></div>
+          ${cs.length ? cs.map(commentHtml).join('') : `<p class="faint" style="font-size:13px;margin:10px 0">No comments yet. Start the conversation.</p>`}`
             : `
-          <div style="padding-top:4px">${acts.map(a => `<div class="act-line"><span class="ico">${av(a.by, 'sm', false)}</span><span class="grow"><b>${esc(mem(a.by)?.id === D().me ? 'You' : mem(a.by)?.name)}</b> ${a.agent ? agentBadge(a.agent) + ' ' : ''}${esc(a.verb.replace(/ of$/, ''))}${a.extra ? ' ' + esc(a.extra) : ''}</span><time class="faint" style="font-size:11.5px">${ago(a.at)}</time></div>`).join('')}
-          <div class="act-line"><span class="ico">${ic('plus', 13)}</span><span class="grow">Task created</span><time class="faint" style="font-size:11.5px">${ago(t.created)}</time></div></div>`
+          <div style="padding-top:4px">${order === 1 ? createdLine : ''}${acts.map(a => `<div class="act-line"><span class="ico">${av(a.by, 'sm', false)}</span><span class="grow"><b>${esc(mem(a.by)?.id === D().me ? 'You' : mem(a.by)?.name || 'Workspace')}</b> ${a.agent ? agentBadge(a.agent) + ' ' : ''}${esc(a.verb.replace(/ of$/, ''))}${a.extra ? ' ' + esc(a.extra) : ''}</span><time class="faint" style="font-size:11.5px">${ago(a.at)}</time></div>`).join('')}
+          ${order === -1 ? createdLine : ''}</div>`
         }
       </div>`
     }
@@ -174,7 +130,7 @@ export function drawerHtml(t) {
 export function commentHtml(c) {
   const m = mem(c.by);
   const mine = c.by === D().me;
-  return `<div class="cmt">${av(c.by, 'md', false)}<div class="body"><div class="who"><b>${esc(m?.name)}</b>${c.agent ? agentBadge(c.agent) : ''}${c.needsOwner ? `<span class="badge red" style="height:18px;font-size:10.5px;padding:0 6px;gap:3px">${ic('octagon-alert', 11)}Needs you</span>` : ''}<time>${ago(c.at)}</time>${mine ? `<span class="sp"></span><button class="ibtn ibtn-xs" data-a="delComment" data-id="${c.id}" aria-label="Delete comment" data-tip="Delete">${ic('trash-2', 12)}</button>` : ''}</div><div class="txt">${fmtComment(c.text)}</div>
+  return `<div class="cmt">${av(c.by, 'md', false)}<div class="body"><div class="who"><b>${esc(m?.name || 'Workspace')}</b>${c.agent ? agentBadge(c.agent) : ''}${c.needsOwner ? needsPill : ''}<time>${ago(c.at)}${c.editedAt ? ' · edited' : ''}</time>${mine ? `<span class="sp"></span><button class="ibtn ibtn-xs" data-a="delComment" data-id="${c.id}" aria-label="Delete comment" data-tip="Delete">${ic('trash-2', 12)}</button>` : ''}</div><div class="md-prose">${markdownToHtml(c.text)}</div>
     <div class="reacts">${Object.entries(c.re || {})
       .filter(([, v]) => v.length)
       .map(

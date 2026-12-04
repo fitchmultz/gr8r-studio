@@ -1,5 +1,6 @@
 /* ---------- filter engine ---------- */
 import { DAY, TODAY, diffD, esc, parse } from '../core/utils.js';
+import { completedTime } from '../features/mission-control.js';
 import { ic } from '../core/icons.js';
 import { PR, PRIOS, STATUSES } from '../core/constants.js';
 import { D, S, canSee, isOver, labelsList, mem, pColor, proj, visibleProjects } from '../core/store.js';
@@ -111,7 +112,8 @@ export function sortTasks(ts, s) {
       status: t => STATUSES.findIndex(x => x.id === t.status),
       assignee: t => mem(t.assignee)?.name || 'zzz',
       created: t => -t.created,
-      updated: t => -t.updated,
+      updated: t => -(t.updated || 0),
+      completed: t => (t.status === 'done' ? -completedTime(t) : 0),
       estimate: t => t.estimate || 'zzz',
       project: t => proj(t.project)?.name,
     }[s.f] || (t => t.order);
@@ -176,6 +178,7 @@ export function viewToolbar(key, opt = {}) {
     status: 'Status',
     created: 'Created',
     updated: 'Updated',
+    completed: 'Completed',
     assignee: 'Assignee',
     start: 'Start date',
     estimate: 'Estimate',

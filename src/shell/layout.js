@@ -1,8 +1,9 @@
 /* ---------- shell ---------- */
-import { MOD, TODAY, diffD, esc, parse } from '../core/utils.js';
+import { MOD, esc } from '../core/utils.js';
 import { ic, wsLogo } from '../core/icons.js';
-import { PSTAT, isClosedStatus } from '../core/constants.js';
-import { D, S, allTasks, mem, pColor, proj, team, teamsList, unreadNotifCount, visibleProjects } from '../core/store.js';
+import { projectWork, recentProject } from '../features/mission-control.js';
+import { pageShipped } from '../pages/shipped.js';
+import { D, S, pColor, proj, unreadNotifCount } from '../core/store.js';
 import { av } from '../ui/helpers.js';
 import { ROUTE_NAMES } from './render.js';
 import { skeleton } from './skeletons.js';
@@ -14,7 +15,6 @@ import { pageInbox } from '../pages/inbox.js';
 import { pageNotifications } from '../pages/notifications.js';
 import { pageFavorites } from '../pages/favorites.js';
 import { pageProjects } from '../pages/projects.js';
-import { pageMember, pageMembers, pageTeam, pageTeams } from '../pages/members.js';
 import { pageActivity } from '../pages/activity.js';
 import { pageSearch } from '../pages/search.js';
 import { page404, stateFailed } from '../pages/errors.js';
@@ -22,7 +22,6 @@ import { pageProject } from '../pages/project.js';
 import { pageWsCalendar } from '../views/calendar.js';
 import { pageWsTimeline } from '../views/timeline.js';
 import { pageSettings } from '../pages/settings.js';
-import { pageStates, pageSystem } from '../pages/design-system.js';
 import { pageArchive } from '../features/archive.js';
 
 export function renderShell() {
@@ -43,6 +42,7 @@ export function renderPage() {
   try {
     const P = {
       home: pageHome,
+      shipped: pageShipped,
       inbox: pageInbox,
       mytasks: pageMyTasks,
       favorites: pageFavorites,
@@ -54,14 +54,10 @@ export function renderPage() {
       tasks: pageTasks,
       calendar: pageWsCalendar,
       timeline: pageWsTimeline,
-      members: pageMembers,
-      member: pageMember,
-      teams: pageTeams,
-      team: pageTeam,
+
       activity: pageActivity,
       settings: pageSettings,
-      system: pageSystem,
-      states: pageStates,
+
       archive: pageArchive,
     };
     return (P[r] || page404)();
@@ -79,10 +75,12 @@ export function renderSidebar() {
   const u = S.ui,
     d = D();
   const unreadInbox = unreadNotifCount();
-  const unreadAll = unreadInbox;
-  const myOpen = allTasks().filter(t => t.assignee === d.me && !isClosedStatus(t.status) && t.due && diffD(parse(t.due), TODAY) <= 0).length;
-  const projs = visibleProjects().filter(p => p.status !== 'complete');
-  const inProj = u.route === 'project' ? u.params.id : null;
+  const projects = [...projectWork(d).values()];
+  const active = projects.filter(w => w.open || w.claimed).sort((a, b) => recentProject(b.project) - recentProject(a.project));
+  const idle = projects.filter(w => !w.open && !w.claimed).sort((a, b) => a.project.name.localeCompare(b.project.name));
+  const idleOpen = !!S.views.sidebar?.idleOpen;
+  const projectRow = ({ project: p, open, claimed }) =>
+    `<div class="sitem ${u.route === 'project' && u.params.id === p.id ? 'on' : ''}" data-a="go" data-r="project" data-id="${esc(p.id)}" data-ctx="project" title="${esc(p.name)}"><span class="pico" style="--c:${pColor(p)}">${ic(p.icon, 12)}</span><span class="trunc">${esc(p.name)}</span><span class="ct">${claimed ? '<i class="live-dot" title="Active claim"></i>' : ''}${open}</span></div>`;
   return `<nav class="side" aria-label="Main">
     <div class="side-top">
       <div class="row" style="gap:2px">
@@ -98,59 +96,17 @@ export function renderSidebar() {
       ${u.collapsed ? `<button class="sitem" data-a="toggleSide" data-tip="Expand sidebar" data-tip-pos="right" aria-label="Expand sidebar">${ic('panel-left', 16)}</button>` : ''}
       ${sItem('home', 'Home', 'house')}
       ${sItem('inbox', 'Inbox', 'inbox', { ct: unreadInbox || '', dot: true })}
-      ${sItem('mytasks', 'My Tasks', 'circle-check', { ct: myOpen || '' })}
-      ${sItem('favorites', 'Favorites', 'star')}
-      ${sItem('notifications', 'Notifications', 'bell', { ct: unreadAll || '' })}
-      <div class="sgroup">
-        <div class="sgroup-h">Workspace</div>
-        ${sItem('overview', 'Overview', 'layout-dashboard')}
-        ${sItem('projects', 'Projects', 'folder-kanban')}
-        ${sItem('tasks', 'Tasks', 'list-checks')}
-        ${sItem('calendar', 'Calendar', 'calendar')}
-        ${sItem('timeline', 'Timeline', 'chart-gantt')}
-        ${sItem('members', 'Members', 'users')}
-        ${sItem('activity', 'Activity', 'activity')}
-      </div>
-      <div class="sgroup" id="side-projects">
-        <div class="sgroup-h"><span>Projects</span><span class="sp"></span><button class="ibtn ibtn-xs" data-a="newProject" data-tip="New project  P" aria-label="New project">${ic('plus', 14)}</button></div>
-        ${projs
-          .map(p => {
-            const open = !!u.expanded[p.id];
-            const on = inProj === p.id;
-            return `<div class="sproj" data-proj-drop="${p.id}">
-            <div class="sitem ${on ? 'on' : ''}" draggable="true" data-drag-proj="${p.id}" data-a="go" data-r="project" data-id="${p.id}" data-ctx="project" role="link" tabindex="0" ${u.collapsed ? `data-tip="${esc(p.name)}" data-tip-pos="right"` : ''}>
-              <span class="pico" style="--c:${pColor(p)}" data-a="toggleExpand" data-id="${p.id}" aria-label="Toggle sub-pages">${ic(p.icon, 12)}</span>
-              <span class="trunc">${esc(p.name)}</span>
-              ${p.fav ? `<span class="fav">${ic('star', 11)}</span>` : ''}
-              ${p.private ? `<span class="faint" style="margin-left:4px">${ic('lock', 11)}</span>` : ''}
-              <span class="sdot" style="background:${PSTAT[p.status].c}" title="${PSTAT[p.status].name}"></span>
-              <span class="hov"><span class="ibtn ibtn-xs" data-a="ctxBtn" data-ctx="project" data-id="${p.id}" aria-label="Project options">${ic('ellipsis', 14)}</span><span class="ibtn ibtn-xs" data-a="toggleExpand" data-id="${p.id}" aria-label="Expand">${ic('chevron-right', 13, 'chev ' + (open ? 'open' : ''))}</span></span>
-            </div>
-            <div class="sub ${open && !u.collapsed ? 'open' : ''}">
-              ${[
-                ['board', 'Board', 'square-kanban'],
-                ['list', 'List', 'list'],
-                ['timeline', 'Timeline', 'chart-gantt'],
-                ['docs', 'Docs', 'file-text'],
-                ['files', 'Files', 'paperclip'],
-              ]
-                .map(
-                  ([tab, n, i]) =>
-                    `<button class="sitem ${on && u.params.tab === tab ? 'on' : ''}" data-a="go" data-r="project" data-id="${p.id}" data-tab="${tab}">${ic(i, 14)}<span>${n}</span></button>`,
-                )
-                .join('')}
-            </div>
-          </div>`;
-          })
-          .join('')}
-        ${sItem('archive', 'Archive', 'archive', { ct: D().tasks.filter(t => t.archived).length + D().projects.filter(p => p.archived).length || '' })}
-      </div>
-      <div class="sgroup">
-        <div class="sgroup-h"><span>Teams</span><span class="sp"></span><button class="ibtn ibtn-xs" data-a="newTeam" data-tip="New team" aria-label="New team">${ic('plus', 14)}</button></div>
-        ${teamsList()
-          .map(t => sItem('team', t.name, t.icon, { id: t.id }))
-          .join('')}
-      </div>
+      ${sItem('shipped', 'Shipped', 'circle-check')}
+      ${sItem('tasks', 'All tasks', 'list-checks')}
+      ${sItem('activity', 'Activity', 'activity')}
+      ${sItem('projects', 'Projects', 'folder-kanban')}
+      <div class="sgroup"><div class="sgroup-h">Pinned</div>${sItem('favorites', 'Favorites', 'star')}${projects
+        .filter(w => w.project.fav)
+        .map(projectRow)
+        .join('')}</div>
+      <div class="sgroup"><div class="sgroup-h">Active projects<span class="sp"></span><button class="ibtn ibtn-xs" data-a="newProject" aria-label="New project">${ic('plus', 14)}</button></div>${active.map(projectRow).join('')}</div>
+      <div class="sgroup"><button class="sgroup-h idle-toggle" data-a="toggleIdle" aria-expanded="${idleOpen}">${ic(idleOpen ? 'chevron-down' : 'chevron-right', 12)} Idle projects (${idle.length})</button>${idleOpen ? idle.map(projectRow).join('') : ''}</div>
+      ${sItem('archive', 'Archive', 'archive')}
     </div>
     <div class="side-bot">
       <button class="sitem" data-a="pop" data-pop="help" ${u.collapsed ? 'data-tip="Help" data-tip-pos="right"' : ''}>${ic('circle-help', 16)}<span>Help & resources</span></button>
@@ -177,12 +133,6 @@ export function crumbs() {
           `<span class="pico" style="--c:${pColor(p)};width:16px;height:16px;border-radius:4px;display:grid;place-items:center;color:${pColor(p)}">${ic(p.icon, 11)}</span>`,
         ),
       );
-  } else if (r === 'member') {
-    out.push(c('Members', 'data-a="go" data-r="members"'));
-    out.push(c(mem(u.params.id)?.name || 'Member', '', true));
-  } else if (r === 'team') {
-    out.push(c('Teams', 'data-a="go" data-r="teams"'));
-    out.push(c(team(u.params.id)?.name || 'Team', '', true));
   } else if (r === 'settings') {
     out.push(c('Settings', '', true));
   } else out.push(c(ROUTE_NAMES[r] || 'Not found', '', true));
@@ -195,18 +145,18 @@ export function renderTopbar() {
     <nav class="crumbs trunc" aria-label="Breadcrumb">${crumbs()}</nav>
     <span class="sp"></span>
     <button class="topsearch" data-a="openPalette" aria-label="Search and commands">${ic('search', 14)}<span class="lbltxt">Search or jump to…</span><span class="kbd">${MOD}K</span></button>
-    <button class="ibtn" data-a="go" data-r="notifications" data-tip="Notifications" aria-label="Notifications">${ic('bell', 16)}${D().notifs.some(n => !n.read) ? '<span style="position:absolute;top:6px;right:7px;width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--surface)"></span>' : ''}</button>
+    <button class="ibtn" data-a="go" data-r="inbox" data-tip="Inbox" aria-label="Inbox">${ic('bell', 16)}${unreadNotifCount() > 0 ? '<span style="position:absolute;top:6px;right:7px;width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--surface)"></span>' : ''}</button>
     <button class="btn btn-secondary btn-sm" data-a="pop" data-pop="create" aria-haspopup="menu" aria-label="Create new">${ic('plus', 14)}<span class="hide-m">New</span>${ic('chevron-down', 12, 'hide-m')}</button>
     <button class="ibtn hide-m" data-a="pop" data-pop="user" aria-label="Account menu" style="width:auto;padding:0 2px">${av(D().me, 'md', false)}</button>
   </header>`;
 }
 export function renderBottomNav() {
   const r = S.ui.route;
-  const unread = D().notifs.some(n => !n.read);
+  const unread = unreadNotifCount() > 0;
   const b = (route, label, icon, extra = '') =>
     `<button class="${r === route ? 'on' : ''}" data-a="go" data-r="${route}">${ic(icon, 19)}<span>${label}</span>${extra}</button>`;
   return `<nav class="bottomnav" aria-label="Primary">
-    ${b('home', 'Home', 'house')}${b('mytasks', 'My Tasks', 'circle-check')}${b('projects', 'Projects', 'folder-kanban')}${b('inbox', 'Inbox', 'inbox', unread ? '<span class="bdot"></span>' : '')}
+    ${b('home', 'Home', 'house')}${b('shipped', 'Shipped', 'circle-check')}${b('projects', 'Projects', 'folder-kanban')}${b('inbox', 'Inbox', 'inbox', unread ? '<span class="bdot"></span>' : '')}
     <button data-a="openMnav">${ic('ellipsis', 19)}<span>More</span></button>
   </nav>`;
 }

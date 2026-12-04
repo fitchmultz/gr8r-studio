@@ -30,7 +30,7 @@ document.addEventListener(
       S.ui.mention = null;
       if (!el) render();
     }
-    if (!el) return;
+    if (!el || (e.target.closest('a[href]') && !el.closest('a[href]'))) return;
     if (el.tagName === 'BUTTON' || (el.tagName === 'INPUT' && el.type === 'checkbox' && el.dataset.a)) e.preventDefault();
     const fn = A[el.dataset.a];
     if (fn) {

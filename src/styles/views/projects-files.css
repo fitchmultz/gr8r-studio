@@ -188,13 +188,17 @@
 /* files */
 .fgrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 280px));
+  grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
   gap: 12px;
 }
-@media (max-width: 640px) {
-  .fgrid {
-    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
-  }
+.files-list td:first-child {
+  min-width: 220px;
+}
+.files-list td:first-child .row {
+  min-width: 220px;
+}
+.files-page {
+  width: 100%;
 }
 .docs-grid > div > div > .row:first-child {
   flex-wrap: wrap;

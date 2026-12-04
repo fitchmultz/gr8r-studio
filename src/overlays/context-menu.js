@@ -1,7 +1,7 @@
 /* ---------------- CONTEXT MENUS ---------------- */
 import { ic } from '../core/icons.js';
 import { ST, isClosedStatus } from '../core/constants.js';
-import { D, mem, proj, task, visibleProjects } from '../core/store.js';
+import { proj, task } from '../core/store.js';
 
 export function ctxMenu(p) {
   const I = (act, icon, label, extra = '', r = '') =>
@@ -12,7 +12,7 @@ export function ctxMenu(p) {
     if (!t) return '';
     return (
       I('openTask', 'panel-right-open', 'Open') +
-      I('editTask', 'pencil', 'Edit', '', 'E') +
+      I('editTask', 'pencil', 'Edit task') +
       I('toggleDone', isClosedStatus(t.status) ? 'rotate-ccw' : 'circle-check', isClosedStatus(t.status) ? 'Reopen' : 'Mark complete') +
       (t.status !== 'canceled' ? I('cancelTask', 'circle-slash', 'Cancel task') : '') +
       sep +
@@ -36,12 +36,8 @@ export function ctxMenu(p) {
       I('openProject', 'arrow-up-right', 'Open') +
       I('toggleFavProj', 'star', pr.fav ? 'Remove from favorites' : 'Add to favorites') +
       I('editProject', 'pencil', 'Rename & edit') +
-      I('share', 'share-2', 'Share') +
       I('copyLink', 'link', 'Copy link') +
       I('dupProject', 'copy', 'Duplicate') +
-      sep +
-      (visibleProjects().indexOf(pr) > 0 ? I('projUp', 'arrow-up', 'Move up in sidebar') : '') +
-      (visibleProjects().indexOf(pr) < visibleProjects().length - 1 ? I('projDown', 'arrow-down', 'Move down in sidebar') : '') +
       sep +
       I('archiveProject', 'archive', pr.status === 'complete' ? 'Archive' : 'Archive project') +
       I('delProject', 'trash-2', 'Delete project', 'danger')
@@ -58,17 +54,6 @@ export function ctxMenu(p) {
           ? I('colArchive', 'archive', 'Archive canceled')
           : I('colDoneAll', 'check-check', 'Mark all as done')) +
       I('colSortPrio', 'arrow-down-wide-narrow', 'Sort by priority')
-    );
-  }
-  if (p.ctx === 'member') {
-    const m = mem(p.id);
-    if (!m) return '';
-    const canRm = m.role !== 'Owner' && m.id !== D().me;
-    return (
-      I('viewProfile', 'user', 'View profile') +
-      I('assignToMember', 'plus', 'Assign a task') +
-      I('copyEmail', 'mail', 'Copy email') +
-      (canRm ? I('ctxRole', 'shield', 'Change role…') + sep + I('removeMember', 'user-minus', 'Remove from workspace', 'danger') : '')
     );
   }
   if (p.ctx === 'file') {

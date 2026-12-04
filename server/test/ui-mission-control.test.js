@@ -1,0 +1,71 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { seed } from '../../src/data/seed.js';
+import { boardColumn, missionLanes, projectWork } from '../../src/features/mission-control.js';
+
+function workspace() {
+  const data = seed();
+  data.projects = ['ENG', 'FIN', 'IDLE', 'ARCH'].map(key => ({ ...data.projects[0], id: key, key, archived: key === 'ARCH' }));
+  data.projOrder = data.projects.map(p => p.id);
+  const row = (id, status, extra = {}) => ({ id, project: 'ENG', status, assignee: null, priority: 'high', updated: 10, ...extra });
+  data.tasks = [
+    row('old', 'done', { completedAt: 3, updated: 40 }),
+    row('recent', 'done', { updated: 15 }),
+    row('block', 'progress'),
+    row('blocked', 'todo', { deps: ['block'] }),
+    row('claim', 'backlog', { claimedBy: 'pi:a', claimExpiresAt: 60 }),
+    row('expired', 'todo', { claimedBy: 'pi:b', claimExpiresAt: 40, updated: 20 }),
+    row('ready', 'backlog'),
+    row('urgent', 'todo', { priority: 'urgent' }),
+    row('money', 'todo', { project: 'FIN' }),
+    row('archive', 'todo', { project: 'ARCH' }),
+  ];
+  data.notifs = [
+    { id: 'help', type: 'blocker', task: 'block', read: false },
+    { id: 'read', type: 'mention', task: 'claim', read: true },
+    { id: 'private', type: 'mention', task: 'money', read: false },
+  ];
+  return data;
+}
+test('mission lanes rank unassigned ready work, respect expiring claims, and scope finance and archive consistently', () => {
+  const data = workspace(),
+    lanes = missionLanes(data, true, 50);
+  assert.deepEqual(
+    lanes.ready.map(t => t.id),
+    ['urgent', 'expired', 'ready'],
+  );
+  assert.deepEqual(
+    lanes.active.map(t => t.id),
+    ['block', 'claim'],
+  );
+  assert.deepEqual(
+    lanes.needs.map(n => n.id),
+    ['help'],
+  );
+  assert.deepEqual(
+    lanes.shipped.map(t => t.id),
+    ['recent', 'old'],
+  );
+  assert.ok(missionLanes(data, false, 50).ready.some(t => t.id === 'money'));
+});
+test('project work counts exclude canceled, completed, and archived work, preserving idle projects', () => {
+  const data = workspace();
+  data.tasks.push({ id: 'cancel', project: 'IDLE', status: 'canceled' }, { id: 'archived-task', project: 'IDLE', status: 'todo', archived: true });
+  const work = projectWork(data);
+  assert.deepEqual([...work.keys()], ['ENG', 'FIN', 'IDLE']);
+  assert.equal(work.get('ENG').open, 6);
+  assert.equal(work.get('IDLE').open, 0);
+  assert.equal(work.get('ENG').claimed, false);
+});
+
+test('Done column shows latest completions first unless an explicit sort was applied', () => {
+  const { tasks } = workspace();
+  assert.deepEqual(
+    boardColumn(tasks, 'done', 'priority').map(t => t.id),
+    ['recent', 'old'],
+  );
+  assert.deepEqual(
+    boardColumn(tasks, 'done', 'title').map(t => t.id),
+    ['old', 'recent'],
+  );
+});

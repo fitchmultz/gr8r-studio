@@ -29,9 +29,7 @@ export function commands() {
     { id: 'c-inbox', name: 'Go to Inbox', icon: 'inbox', kbd: 'G I', run: () => go('inbox') },
     { id: 'c-my', name: 'Go to My Tasks', icon: 'circle-check', kbd: 'G T', run: () => go('mytasks') },
     { id: 'c-projs', name: 'Go to Projects', icon: 'folder-kanban', kbd: 'G P', run: () => go('projects') },
-    { id: 'c-cal', name: 'Go to Calendar', icon: 'calendar', kbd: 'G C', run: () => go('calendar') },
-    { id: 'c-tl', name: 'Go to Timeline', icon: 'chart-gantt', run: () => go('timeline') },
-    { id: 'c-mem', name: 'Go to Members', icon: 'users', run: () => go('members') },
+    { id: 'c-shipped', name: 'Go to Shipped', icon: 'circle-check', kbd: 'G D', run: () => go('shipped') },
     { id: 'c-set', name: 'Open settings', icon: 'settings', kbd: 'G S', run: () => go('settings') },
     { id: 'c-app', name: 'Appearance settings', icon: 'palette', run: () => go('settings', { sec: 'appearance' }) },
     {
@@ -64,7 +62,7 @@ export function paletteItems() {
       name: 'Switch workspace',
       items: D()
         .workspaces.filter(w => !q || w.name.toLowerCase().includes(ql))
-        .map(w => ({ html: `${wsLogo(w, 20)}`, name: w.name, sub: w.plan + ' plan', run: () => A.switchWs({ dataset: { v: w.id } }) })),
+        .map(w => ({ html: `${wsLogo(w, 20)}`, name: w.name, run: () => A.switchWs({ dataset: { v: w.id } }) })),
     });
     return groups;
   }
@@ -135,11 +133,6 @@ export function paletteItems() {
         run: () => go('project', { id: p.id }),
       })),
     });
-  if (sc === 'all' || sc === 'people')
-    groups.push({
-      name: 'People',
-      items: r.people.slice(0, lim).map(m => ({ html: av(m.id, 'sm', false), name: m.name, sub: m.title, run: () => go('member', { id: m.id }) })),
-    });
   if (sc === 'all' || sc === 'docs')
     groups.push({
       name: 'Docs',
@@ -200,8 +193,7 @@ export function paletteHtml() {
   pl._flat = flat;
   pl.hl = clamp(pl.hl, 0, Math.max(flat.length - 1, 0));
   let idx = 0;
-  const ph =
-    pl.mode === 'search' ? 'Search tasks, projects, people, docs, files, comments…' : pl.mode === 'ws' ? 'Find a workspace…' : 'Type a command or search…';
+  const ph = pl.mode === 'search' ? 'Search tasks, projects, docs, files, comments…' : pl.mode === 'ws' ? 'Find a workspace…' : 'Type a command or search…';
   return `<div class="palette" role="dialog" aria-modal="true" aria-label="Command menu">
     <div class="pal-in">${ic(pl.mode === 'search' ? 'search' : 'command', 17)}${pl.mode !== 'cmd' ? `<span class="badge" style="flex-shrink:0">${pl.mode === 'search' ? 'Search' : 'Workspace'}</span>` : ''}<input id="pal-in" data-in="palQ" value="${esc(pl.q)}" placeholder="${ph}" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="pal-list" aria-activedescendant="pi-${pl.hl}"><kbd>Esc</kbd></div>
     ${
@@ -210,7 +202,6 @@ export function paletteHtml() {
             ['all', 'All', 'layers'],
             ['tasks', 'Tasks', 'circle-check'],
             ['projects', 'Projects', 'folder'],
-            ['people', 'People', 'users'],
             ['docs', 'Docs', 'file-text'],
             ['files', 'Files', 'paperclip'],
             ['comments', 'Comments', 'message-square'],

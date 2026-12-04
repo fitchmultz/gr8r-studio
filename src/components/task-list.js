@@ -6,7 +6,8 @@ import { ic } from '../core/icons.js';
 import { PR, ST, isClosedStatus } from '../core/constants.js';
 import { openDepsOfTask } from '../core/domain.js';
 import { D, S, childrenOf, commentsOf, isOver, mem, pColor, proj, task } from '../core/store.js';
-import { agentBadge, av, dueHtml, empty, formatAgentLabel, lbl, prIcon, prPill, stIcon, stPill } from '../ui/helpers.js';
+import { agentBadge, av, dueHtml, empty, lbl, prIcon, prPill, stIcon, stPill } from '../ui/helpers.js';
+import { soloAssignee, taskSignals } from '../ui/execution.js';
 import { fxc } from '../shell/render.js';
 
 /* ---------- shared list renderer ---------- */
@@ -23,7 +24,7 @@ export function cellStatus(t) {
 }
 export function cellAssignee(t) {
   const m = mem(t.assignee);
-  return `<button class="pillbtn ${m ? '' : 'empty'}" data-a="pop" data-pop="assignee" data-id="${t.id}" aria-label="Assignee">${av(t.assignee, 'sm', false)}<span class="trunc">${m ? esc(m.name) : 'Unassigned'}</span></button>`;
+  return `<button class="pillbtn ${m ? '' : 'empty'}" data-a="pop" data-pop="assignee" data-id="${t.id}" aria-label="Assignee">${soloAssignee(t) ? '' : av(t.assignee, 'sm', false)}<span class="trunc">${m ? esc(m.name) : 'Unassigned'}</span></button>`;
 }
 export function cellPrio(t) {
   return `<button class="pillbtn ${t.priority === 'none' ? 'empty' : ''}" data-a="pop" data-pop="priority" data-id="${t.id}" aria-label="Priority">${prPill(t.priority)}</button>`;
@@ -63,7 +64,7 @@ export function taskRow(t, cols, tpl, opt = {}) {
       <span class="key">${t.key}</span>
       ${parentTask ? `<span class="meta-mini mono" data-tip="Sub-issue of ${esc(parentTask.key)}: ${esc(parentTask.title)}">↳ ${parentTask.key}</span>` : ''}
       ${editing ? `<input class="inline-in" id="edit-title" data-in="noop" data-blur="commitTitle" data-key-enter="commitTitle" data-id="${t.id}" value="${esc(t.title)}" aria-label="Task title">` : `<span class="tt">${esc(t.title)}</span>`}
-      ${t.claimedBy ? `<span class="meta-mini mono" data-tip="Claimed by ${esc(t.claimedBy)}" title="Claimed by ${esc(t.claimedBy)}" style="flex-shrink:0">${ic('bot', 11)}${esc(formatAgentLabel(t.claimedBy))}</span>` : ''}
+      ${taskSignals(t)}
       ${!isClosedStatus(t.status) && openDeps.length ? `<span class="meta-mini" data-tip="Blocked by ${esc(openDeps.map(d => d.key).join(', '))}" style="color:var(--amber)">${ic('lock', 11)}</span>` : ''}
       ${t.recur ? `<span class="meta-mini" data-tip="Repeats ${t.recur.toLowerCase()}">${ic('repeat', 11)}</span>` : ''}
       ${kids.length ? `<span class="meta-mini" data-tip="Sub-issues">${ic('git-fork', 11)}${doneKids}/${activeKids.length}</span>` : ''}
@@ -133,7 +134,11 @@ export function bulkBar(ids) {
 
 /* ---------- activity rendering ---------- */
 export function actHtml(a, opt = {}) {
-  const m = mem(a.by);
+  const author = a.agent ? null : mem(a.by);
+  const m = author ?? { name: a.agent || 'Workspace', c: '#64748b' };
+  const authorIcon = author
+    ? av(a.by, 'sm')
+    : `<span class="av sm" style="--c:${m.c}" aria-label="${esc(m.name)}">${ic(a.agent ? 'bot' : 'activity', 12)}</span>`;
   const t = a.task ? task(a.task) : null;
   const p = a.project ? proj(a.project) : null;
   const obj = t
@@ -141,7 +146,7 @@ export function actHtml(a, opt = {}) {
     : p
       ? `<span class="obj" data-a="go" data-r="project" data-id="${p.id}">${esc(p.name)}</span>`
       : '';
-  return `<div class="fitem">${av(a.by, 'sm')}<div class="grow"><b>${esc(m?.id === D().me ? 'You' : m?.name || 'Someone')}</b> ${a.agent ? agentBadge(a.agent) + ' ' : ''}<span class="muted">${esc(a.verb)}</span> ${obj} ${a.extra ? `<span class="muted">${esc(a.extra)}</span>` : ''}${opt.proj && p && t ? ` <span class="faint">in ${esc(p.name)}</span>` : ''}</div><time>${ago(a.at)}</time></div>`;
+  return `<div class="fitem">${authorIcon}<div class="grow">${!author && a.agent ? '' : `<b>${esc(m.id === D().me ? 'You' : m.name)}</b>`} ${a.agent ? agentBadge(a.agent) + ' ' : ''}<span class="muted">${esc(a.verb)}</span> ${obj} ${a.extra ? `<span class="muted">${esc(a.extra)}</span>` : ''}${opt.proj && p && t ? ` <span class="faint">in ${esc(p.name)}</span>` : ''}</div><time>${ago(a.at)}</time></div>`;
 }
 export function miniRow(t, opt = {}) {
   const p = proj(t.project);
@@ -149,9 +154,10 @@ export function miniRow(t, opt = {}) {
     <input type="checkbox" class="check round" ${isClosedStatus(t.status) ? 'checked' : ''} data-a="toggleDone" data-id="${t.id}" aria-label="${isClosedStatus(t.status) ? 'Reopen' : 'Complete'} ${esc(t.title)}">
     <span data-tip="${ST[t.status].name}">${stIcon(t.status)}</span>
     <span class="tt">${esc(t.title)}</span>
+    ${taskSignals(t)}
     ${opt.noProj ? '' : `<span class="pj hide-m"><span class="pdot" style="--c:${pColor(p)}"></span><span class="trunc">${esc(p.name)}</span></span>`}
     <span data-tip="${PR[t.priority].name} priority">${prIcon(t.priority)}</span>
     <span style="width:74px;text-align:right" class="hide-m">${dueHtml(t, false)}</span>
-    ${opt.av === false ? '' : av(t.assignee, 'sm')}
+    ${opt.av === false || soloAssignee(t) ? '' : av(t.assignee, 'sm')}
   </div>`;
 }
