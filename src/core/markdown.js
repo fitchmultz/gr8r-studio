@@ -498,10 +498,29 @@ function escapeInlineLine(line) {
   return line;
 }
 
+function escapeOutsideCodeSpans(line) {
+  let out = '';
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '\\' && ESCAPABLE.test(line[i + 1] || '')) {
+      out += line.slice(i, i + 2);
+      i++;
+    } else if (line[i] === '`') {
+      const span = codeSpanAt(line, i);
+      out += line.slice(i, span.end);
+      i = span.end - 1;
+    } else if (line[i] === '|') {
+      out += '\\|';
+    } else {
+      out += line[i];
+    }
+  }
+  return out;
+}
+
 function escapeParagraphLines(md) {
   const lines = md.split('\n').map(escapeInlineLine);
   for (let i = 0; i < lines.length - 1; i++) {
-    if (matchTable(lines, i)) lines[i] = lines[i].replace(/\|/, '\\|');
+    if (matchTable(lines, i)) lines[i] = escapeOutsideCodeSpans(lines[i]);
   }
   return lines.join('\n');
 }

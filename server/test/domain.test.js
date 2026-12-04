@@ -2080,7 +2080,8 @@ test('htmlToMarkdown preserves literal block-marker paragraphs and sortProjects 
   const state = createDefaultState(FIXED_NOW);
   const pOld = createProject(state.data, { name: 'Older Project', key: 'OLD' }, { now: FIXED_NOW - 3_600_000 });
   const pNew = createProject(state.data, { name: 'Newer Project', key: 'NEW' }, { now: FIXED_NOW });
-  const literalHtml = '<p>Steps:</p><p>- rotate the secret</p><p>+ plus line</p><p>&gt; quoted note</p><p>1. first</p><p>2) second</p><p># tag</p><p>---</p>';
+  const literalHtml =
+    '<p>Steps:</p><p>- rotate the secret</p><p>+ plus line</p><p>&gt; quoted note</p><p>1. first</p><p>2) second</p><p># tag</p><p>---</p><p>| Name | <code>a|b</code> |<br>| --- | --- |<br>| a | 1 |</p>';
   const tLiteral = createTask(state.data, { project: pNew.id, title: 'Literal markers', descHtml: literalHtml }, { now: FIXED_NOW });
   assert.equal(tLiteral.desc, literalHtml);
 
