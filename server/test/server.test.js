@@ -1095,6 +1095,33 @@ test('PATCH /api/workspace merges concurrent browser deltas with domain API writ
   });
   assert.equal(delHttp.status, 200);
   assert.deepEqual(await delHttp.json(), { rev: 6, merged: false });
+
+  // Browser description-only edit on ?lite=1 returns incremental deltas (merged: false) with reconciled descMd.
+  const liteSrv = await withServer(t, { dataFile: path.join(sqliteDir(t), 'state.sqlite') });
+  const liteSeed = createDefaultState();
+  const liteProj = createProject(liteSeed.data, { name: 'Lite Desc', key: 'LTD' });
+  createTask(liteSeed.data, { project: liteProj.id, title: 'Incremental desc' });
+  await fetch(liteSrv.base + '/api/sync', {
+    method: 'POST',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ baseRev: 0, state: liteSeed }),
+  });
+  const curLite = await (await fetch(liteSrv.base + '/api/state?lite=1', { headers: auth })).json();
+  const descDraft = structuredClone(curLite.state);
+  const targetTask = descDraft.data.tasks[0];
+  targetTask.desc = '<p>Updated <b>rich</b> note</p>';
+  const descPatchRes = await (
+    await fetch(liteSrv.base + '/api/workspace?lite=1', {
+      method: 'PATCH',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ baseRev: curLite.rev, patch: diffWorkspacePatch(curLite.state, descDraft) }),
+    })
+  ).json();
+  assert.equal(descPatchRes.rev, 2);
+  assert.equal(descPatchRes.merged, false);
+  assert.equal(descPatchRes.state, undefined);
+  assert.equal(descPatchRes.deltas?.length, 1);
+  assert.equal(descPatchRes.deltas[0].upserts?.tasks?.[0]?.descMd, 'Updated **rich** note');
 });
 
 test('POST /api/github/pull-requests and HMAC POST /api/webhooks/github link PRs idempotently', async t => {

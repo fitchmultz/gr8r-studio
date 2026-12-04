@@ -72,6 +72,8 @@ function codeSpanAt(s, start) {
 
 const ESCAPABLE = /[!-/:-@[-`{-~]/;
 const unescapeMarkdown = text => text.replace(/\\(.)/g, (escaped, char) => (ESCAPABLE.test(char) ? char : escaped));
+const NEXT_SPECIAL_LINK = /[\\`*_~]/g;
+const NEXT_SPECIAL_ROOT = /[\\`[*_~]|https?:\/\//gi;
 
 function buildDelimiterPairs(s) {
   const brackets = new Map();
@@ -181,8 +183,10 @@ function inlineToHtml(s, inLink = false) {
         continue;
       }
     }
-    const nextSpecial = s.slice(i + 1).search(inLink ? /[\\`*_~]/ : /[\\`[*_~]|https?:\/\//i);
-    const chunk = nextSpecial === -1 ? s.slice(i) : s.slice(i, i + 1 + nextSpecial);
+    const re = inLink ? NEXT_SPECIAL_LINK : NEXT_SPECIAL_ROOT;
+    re.lastIndex = i + 1;
+    const hit = re.exec(s);
+    const chunk = !hit ? s.slice(i) : s.slice(i, hit.index);
     out += esc(chunk);
     i += chunk.length;
   }
@@ -268,7 +272,8 @@ function matchTable(lines, i) {
   return { cells: header.cells, alignment };
 }
 
-const MAX_BLOCK_DEPTH = 24;
+// Matches markdown-it 15.0.3's default preset (`maxNesting: 100`), well under V8's recursion limit.
+const MAX_BLOCK_DEPTH = 100;
 
 function renderList(lines, first, start, depth = 0) {
   const base = first[1].length;
@@ -482,11 +487,30 @@ function tableToMarkdown(table) {
   ].join('\n');
 }
 
+function escapeInlineLine(line) {
+  if (matchHeading(line) || matchQuote(line) || isRule(line)) {
+    return line.replace(/^( {0,3})([#>-])/, '$1\\$2');
+  }
+  const list = matchList(line);
+  if (list) {
+    return /^\d/.test(list[2]) ? line.replace(/^( *\d{1,9})([.)])/, '$1\\$2') : line.replace(/^( *)([-*+])/, '$1\\$2');
+  }
+  return line;
+}
+
+function escapeParagraphLines(md) {
+  const lines = md.split('\n').map(escapeInlineLine);
+  for (let i = 0; i < lines.length - 1; i++) {
+    if (matchTable(lines, i)) lines[i] = lines[i].replace(/\|/, '\\|');
+  }
+  return lines.join('\n');
+}
+
 function blocksToMarkdown(nodes, inItem = false) {
   const blocks = [];
   let inline = '';
   const flush = () => {
-    if (inline.trim()) blocks.push({ md: inline.trim(), inline: true });
+    if (inline.trim()) blocks.push({ md: escapeParagraphLines(inline.trim()), inline: true });
     inline = '';
   };
   for (const node of nodes) {

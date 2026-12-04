@@ -692,6 +692,18 @@ export function projectLastAt(data, project, now = Date.now()) {
   return last || (Number.isFinite(project.last) && project.last > 0 ? Math.max(0, minsAgo(project.last, now)) : 0);
 }
 
+export function sortProjects(data, projects, sort = 'recent', now = Date.now()) {
+  const key =
+    sort === 'name'
+      ? p => p.name
+      : sort === 'due'
+        ? p => p.due || '9999-12-31'
+        : sort === 'progress'
+          ? p => -projectProgress(data, p.id)
+          : p => -projectLastAt(data, p, now);
+  return [...projects].sort((a, b) => (key(a) > key(b) ? 1 : key(a) < key(b) ? -1 : 0));
+}
+
 function touchTask(data, task, now) {
   task.updated = now;
   touchProject(data, task.project, now);
@@ -2621,6 +2633,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   }
   const d = targetState.data;
   let rekeyed = false;
+  let reconciled = false;
   const prevDocLoc = new Map((Array.isArray(d.docs) ? d.docs : []).filter(doc => doc?.id).map(doc => [doc.id, `${doc.project}:${doc.slug}`]));
 
   const deletedProjIds = new Set(Array.isArray(patch.projects?.deleted) ? patch.projects.deleted : []);
@@ -2780,7 +2793,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
           const deletedFields = Array.isArray(tDiff.fields.deleted) ? tDiff.fields.deleted : [];
           const descChanged = tDiff.fields.set?.desc !== undefined || deletedFields.includes('desc');
           const mdChanged = tDiff.fields.set?.descMd !== undefined || deletedFields.includes('descMd');
-          if ((descChanged || mdChanged) && reconcileTaskDescription(t, descChanged && tDiff.fields.set?.descMd === undefined)) rekeyed = true;
+          if ((descChanged || mdChanged) && reconcileTaskDescription(t, descChanged && tDiff.fields.set?.descMd === undefined)) reconciled = true;
           const p = findProject(d, t.project);
           if (p && (!t.key || typeof t.key !== 'string' || !t.key.startsWith(p.key + '-') || d.tasks.some(other => other.id !== t.id && other.key === t.key))) {
             t.key = nextTaskKey(d, p);
@@ -2817,7 +2830,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
           const num = Number(t.key.slice(p.key.length + 1));
           if (Number.isInteger(num) && num > (p.seq || 200)) p.seq = num;
         }
-        if (reconcileTaskDescription(t)) rekeyed = true;
+        if (reconcileTaskDescription(t)) reconciled = true;
         touchProject(d, t.project, t.updated ?? t.created ?? now);
         d.tasks.push(t);
       }
@@ -3105,7 +3118,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   }
   if (patch.collapsed !== undefined) targetState.collapsed = Boolean(patch.collapsed);
 
-  return { state: targetState, rekeyed };
+  return { state: targetState, rekeyed, reconciled };
 }
 
 /* =====================================================================

@@ -184,7 +184,9 @@ test('tasks retain exact Markdown while displaying rich HTML, including after le
 
   const legacyEdit = structuredClone(state);
   legacyEdit.data.tasks.find(t => t.id === task.id).desc = '<h3>Changed in the drawer</h3><pre data-lang="ts"><code>a &lt; b</code></pre>';
-  assert.equal(applyWorkspacePatch(state, diffWorkspacePatch(state, legacyEdit), { now: FIXED_NOW + 2 }).rekeyed, true);
+  const legacyApplied = applyWorkspacePatch(state, diffWorkspacePatch(state, legacyEdit), { now: FIXED_NOW + 2 });
+  assert.equal(legacyApplied.rekeyed, false);
+  assert.equal(legacyApplied.reconciled, true);
   assert.equal(task.descMd, '### Changed in the drawer\n\n```ts\na < b\n```');
   assert.equal(task.desc, '<h3>Changed in the drawer</h3><pre data-lang="ts"><code class="language-ts">a &lt; b</code></pre>');
 });
@@ -2070,5 +2072,34 @@ test('markdown stays linear on unmatched link parens and bounded on deep block n
   assert.equal(
     state.data.notifs.some(n => n.task === task.id && n.text.includes('In Review')),
     true,
+  );
+});
+
+test('htmlToMarkdown preserves literal block-marker paragraphs and sortProjects orders newest epoch-ms activity first', async () => {
+  const { sortProjects } = await import('../../src/core/domain.js');
+  const state = createDefaultState(FIXED_NOW);
+  const pOld = createProject(state.data, { name: 'Older Project', key: 'OLD' }, { now: FIXED_NOW - 3_600_000 });
+  const pNew = createProject(state.data, { name: 'Newer Project', key: 'NEW' }, { now: FIXED_NOW });
+  const literalHtml = '<p>Steps:</p><p>- rotate the secret</p><p>+ plus line</p><p>&gt; quoted note</p><p>1. first</p><p>2) second</p><p># tag</p><p>---</p>';
+  const tLiteral = createTask(state.data, { project: pNew.id, title: 'Literal markers', descHtml: literalHtml }, { now: FIXED_NOW });
+  assert.equal(tLiteral.desc, literalHtml);
+
+  // Drawer desc-only patch on a legacy task without descMd keeps literal paragraph lines literal.
+  const legacyBase = structuredClone(state);
+  const legacyTask = legacyBase.data.tasks.find(x => x.id === tLiteral.id);
+  delete legacyTask.descMd;
+  legacyTask.desc = '<p>- keep literal</p>';
+  const legacyEdited = structuredClone(legacyBase);
+  legacyEdited.data.tasks.find(x => x.id === tLiteral.id).desc = '<p>- keep literal</p><p>&gt; still quote char</p>';
+  const patchedRes = applyWorkspacePatch(legacyBase, diffWorkspacePatch(state, legacyEdited));
+  assert.equal(patchedRes.rekeyed, false);
+  assert.equal(patchedRes.reconciled, true);
+  assert.equal(legacyBase.data.tasks.find(x => x.id === tLiteral.id).desc, '<p>- keep literal</p><p>&gt; still quote char</p>');
+
+  // Projects page default 'recent' sort lists newest epoch-ms project ahead of older project.
+  const sorted = sortProjects(state.data, [pOld, pNew], 'recent', FIXED_NOW);
+  assert.deepEqual(
+    sorted.map(p => p.id),
+    [pNew.id, pOld.id],
   );
 });

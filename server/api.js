@@ -276,11 +276,11 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
       }
       const draft = structuredClone(cur.state);
       const prevCounts = blobRefCounts(cur.state?.data);
-      const { rekeyed } = applyWorkspacePatch(draft, body.patch);
+      const { rekeyed, reconciled } = applyWorkspacePatch(draft, body.patch);
       const { changed: blobSanitized, droppedFiles } = sanitizeStateBlobs(draft.data, prevCounts, hasBlob);
-      const merged = baseRev !== cur.rev || rekeyed || blobSanitized;
-      const committed = commitState(draft);
       const lite = url.searchParams.get('lite') === '1';
+      const merged = baseRev !== cur.rev || rekeyed || blobSanitized || (!lite && Boolean(reconciled));
+      const committed = commitState(draft);
       const deltas = lite && !merged ? changesSince(baseRev)?.deltas : undefined;
       return send(res, 200, {
         rev: committed.rev,
