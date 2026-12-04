@@ -6,6 +6,7 @@ import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { text as readStreamText } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
@@ -367,52 +368,6 @@ export class Gr8rClient {
 }
 
 /* ---------- input & formatting helpers ---------- */
-function readStdinStream({ idleFirstByteMs = 0 } = {}) {
-  try {
-    if (fs.fstatSync(0).isFile()) return Promise.resolve(fs.readFileSync(0, 'utf8'));
-  } catch {
-    return Promise.resolve('');
-  }
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let timer = null;
-    const cleanup = () => {
-      if (timer) clearTimeout(timer);
-      process.stdin.off('data', onData);
-      process.stdin.off('end', onEnd);
-      process.stdin.off('error', onErr);
-    };
-    const onData = chunk => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    };
-    const onEnd = () => {
-      cleanup();
-      resolve(Buffer.concat(chunks).toString('utf8'));
-    };
-    const onErr = err => {
-      cleanup();
-      if (idleFirstByteMs > 0 && (err?.code === 'EAGAIN' || err?.code === 'EOF')) resolve('');
-      else reject(err);
-    };
-    if (idleFirstByteMs > 0) {
-      timer = setTimeout(() => {
-        cleanup();
-        process.stdin.pause();
-        resolve(chunks.length ? Buffer.concat(chunks).toString('utf8') : '');
-      }, idleFirstByteMs);
-      timer.unref?.();
-    }
-    process.stdin.on('data', onData);
-    process.stdin.on('end', onEnd);
-    process.stdin.on('error', onErr);
-    process.stdin.resume();
-  });
-}
-
 async function resolveTextArg(inlineVal, fileVal, readStdin) {
   if (inlineVal !== undefined && fileVal !== undefined) {
     throw new Error('Pass either inline text or file flag, not both');
@@ -1097,16 +1052,8 @@ export async function runCli(argv, io = {}) {
   let stdin;
   const readStdin = async () => {
     if (stdin !== undefined) return stdin;
-    stdin = io.readStdin ? await io.readStdin() : await readStdinStream();
+    stdin = io.readStdin ? await io.readStdin() : await readStreamText(process.stdin);
     return stdin;
-  };
-  const readPipedText = async () => {
-    if (!io.readStdin && process.stdin.isTTY) return undefined;
-    if (stdin === undefined) {
-      stdin = io.readStdin ? await io.readStdin() : await readStdinStream({ idleFirstByteMs: 50 });
-    }
-    const text = stdin;
-    return text.trim() ? text : undefined;
   };
 
   const parseConfig = {
@@ -1544,7 +1491,8 @@ export async function runCli(argv, io = {}) {
       const depValues = [opts.deps, ...(opts.dep || []), ...(opts['add-dep'] || [])].filter(v => v !== undefined);
       const deps = depValues.length ? [...new Set(splitCsvList(depValues))] : undefined;
       if (deps?.length) body.deps = deps;
-      body.desc = (await resolveTextArg(opts.desc, opts['desc-file'], readStdin)) ?? (await readPipedText());
+      const desc = await resolveTextArg(opts.desc, opts['desc-file'], readStdin);
+      if (desc !== undefined) body.desc = desc;
       if (opts.subtask?.length) body.subtasks = opts.subtask;
       if (opts.recur !== undefined) body.recur = nullableOpt(opts.recur);
       if (opts.fav) body.fav = true;
@@ -1773,7 +1721,7 @@ export async function runCli(argv, io = {}) {
       return 0;
     }
     if (sub === 'add') {
-      const text = (await resolveTextArg(opts.body ?? pos[3], opts['body-file'], readStdin)) ?? (await readPipedText());
+      const text = await resolveTextArg(opts.body ?? pos[3], opts['body-file'], readStdin);
       if (!text || !text.trim()) throw new Error('Usage: gr8r comment add <task-ref> <text> (or --body -)');
       const res = await client.request('POST', `/tasks/${encodeURIComponent(taskRef)}/comments`, {
         text,
@@ -1787,7 +1735,7 @@ export async function runCli(argv, io = {}) {
       const cid = pos[3];
       if (!cid) throw new Error('Usage: gr8r comment update <task-ref> <comment-id> [text] [--needs-owner | --clear-needs-owner]');
       if (opts['needs-owner'] && opts['clear-needs-owner']) throw new Error('Cannot combine --needs-owner and --clear-needs-owner');
-      const text = (await resolveTextArg(opts.body ?? pos[4], opts['body-file'], readStdin)) ?? (await readPipedText());
+      const text = await resolveTextArg(opts.body ?? pos[4], opts['body-file'], readStdin);
       const needsOwner = opts['clear-needs-owner'] ? false : opts['needs-owner'];
       if (text === undefined && needsOwner === undefined) throw new Error('Provide replacement text or --needs-owner/--clear-needs-owner');
       const res = await client.request('PATCH', `/tasks/${encodeURIComponent(taskRef)}/comments/${encodeURIComponent(cid)}`, { text, needsOwner });
@@ -2038,7 +1986,7 @@ export async function runCli(argv, io = {}) {
       if (opts.project) body.project = opts.project;
       if (opts.slug) body.slug = opts.slug;
       if (opts.pinned) body.pinned = true;
-      const md = (await resolveTextArg(opts.body ?? opts.desc, opts['body-file'] ?? opts['desc-file'], readStdin)) ?? (await readPipedText());
+      const md = await resolveTextArg(opts.body ?? opts.desc, opts['body-file'] ?? opts['desc-file'], readStdin);
       if (md !== undefined) body.bodyMarkdown = md;
       const res = await client.request('POST', '/docs', body);
       if (opts.json) return outJson(res);

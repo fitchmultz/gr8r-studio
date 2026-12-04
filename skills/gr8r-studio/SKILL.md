@@ -45,7 +45,7 @@ gr8r status
 All commands accept human keys (`PID`, `PID-201`, `me`, `none`) as well as internal IDs, and support `--json` for structured output.
 
 - Familiar aliases work: `project list`, `task show`, `task edit`, `task complete`, and `doc list`. Status aliases like `in_progress` and `in-review` map to `progress` and `review`.
-- For multiline Markdown, use `--desc - <<'EOF'`. Quote `EOF` so the shell leaves backticks and `$` expressions intact. Task and doc creation and comment add/update also read piped text when omitted; task update only reads stdin when explicitly asked with `-`.
+- For multiline Markdown or piped stdin, pass `-` explicitly (`--desc - <<'EOF'`, `--body - <<'EOF'`, or `--comment - <<'EOF'`). Quote `EOF` so the shell leaves backticks and `$` expressions intact.
 
 Run `gr8r task create --help` (or add `--help` to another command) for usage, flags, and examples.
 

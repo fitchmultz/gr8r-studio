@@ -272,10 +272,10 @@ test('gr8r batches task views and changes, reports newly unblocked tasks, and re
   assert.equal((await json(['activity', '-n', '1'])).activity.length, 1);
 });
 
-test('gr8r reads omitted create and comment text from stdin, but never reads it on task update', async t => {
+test('gr8r reads stdin only when explicitly passed - and handles open pipes without reading stdin', async t => {
   const { json, run, env } = await startCliWorkspace(t);
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
-  const { task } = await json(['task', 'create', 'Write it', '-p', 'AA', '--subtask', 'First', '--subtask', 'Second', '--subtask', 'Third'], {
+  const { task } = await json(['task', 'create', 'Write it', '-p', 'AA', '--desc', '-', '--subtask', 'First', '--subtask', 'Second', '--subtask', 'Third'], {
     stdin: 'Piped **description**.',
   });
   assert.equal(task.descMarkdown, 'Piped **description**.');
@@ -286,18 +286,20 @@ test('gr8r reads omitted create and comment text from stdin, but never reads it 
   assert.equal(updated.status, 'progress');
   const append = await json(['task', 'update', 'AA-201', '--append-desc', '-'], { stdin: 'Explicit appendix' });
   assert.match(append.task.descMarkdown, /Explicit appendix/);
-  const doc = await json(['doc', 'create', 'Runbook', '-p', 'AA'], { stdin: 'Piped **runbook**.' });
+  const doc = await json(['doc', 'create', 'Runbook', '-p', 'AA', '--body', '-'], { stdin: 'Piped **runbook**.' });
   assert.equal(doc.doc.bodyMarkdown, 'Piped **runbook**.');
   assert.equal((await json(['doc', 'list', '-p', 'AA'])).docs[0].slug, 'runbook');
   assert.equal((await json(['doc', 'show', 'runbook', '-p', 'AA'])).doc.bodyMarkdown, 'Piped **runbook**.');
 
-  const { comment } = await json(['task', 'comment', 'AA-201', '--needs-owner'], { stdin: 'Piped **comment**.' });
+  const { comment } = await json(['task', 'comment', 'AA-201', '--body', '-', '--needs-owner'], { stdin: 'Piped **comment**.' });
   assert.equal(comment.text, 'Piped **comment**.');
-  const changed = await json(['comment', 'update', 'AA-201', comment.id], { stdin: 'Edited from stdin.' });
+  const changed = await json(['comment', 'update', 'AA-201', comment.id, '--body', '-'], { stdin: 'Edited from stdin.' });
   assert.equal(changed.comment.text, 'Edited from stdin.');
   assert.equal(changed.comment.needsOwner, true);
   assert.equal(changed.comment.taskKey, 'AA-201');
-  const cleared = await json(['comment', 'update', 'AA-201', comment.id, '--clear-needs-owner'], { stdin: '   \n' });
+  const cleared = await json(['comment', 'update', 'AA-201', comment.id, '--clear-needs-owner'], {
+    readStdin: () => assert.fail('Flag-only comment update must not read inherited stdin'),
+  });
   assert.equal(cleared.comment.needsOwner, false);
   assert.equal(cleared.comment.text, 'Edited from stdin.');
   assert.equal((await json(['inbox', '-n', '1'])).notifications.length, 1);
@@ -315,8 +317,26 @@ test('gr8r reads omitted create and comment text from stdin, but never reads it 
   );
   assert.equal((await json(['subtask', 'done', 'AA-201', '--all'])).task.subtaskDoneCount, 3);
 
-  // Open empty stdin pipe (like Pi's bash tool spawning a child with stdio: 'pipe') returns cleanly without EAGAIN or blocking.
+  // Slow producer (>50ms) piped with `--desc -` reads to EOF instead of silently dropping text, while an open pipe without `-` never blocks.
   const cliPath = fileURLToPath(new URL('../../cli/gr8r.js', import.meta.url));
+  const slowPipeCreate = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cliPath, 'task', 'create', 'From slow pipe', '-p', 'AA', '--desc', '-', '--json'], {
+      env: { ...process.env, ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', d => (out += d));
+    child.stderr.on('data', d => (err += d));
+    child.on('error', reject);
+    setTimeout(() => {
+      child.stdin.end('Delayed **spec body**');
+    }, 120);
+    child.on('close', code => resolve({ code, out, err }));
+  });
+  assert.equal(slowPipeCreate.code, 0, slowPipeCreate.err);
+  assert.equal(JSON.parse(slowPipeCreate.out).task.descMarkdown, 'Delayed **spec body**');
+
   const openPipeCreate = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cliPath, 'task', 'create', 'From open pipe', '-p', 'AA', '--json'], {
       env: { ...process.env, ...env },
