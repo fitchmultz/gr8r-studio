@@ -8,6 +8,9 @@
     "gr8r": "./cli/gr8r.js"
   },
   "pi": {
+    "extensions": [
+      "./extensions/gr8r.js"
+    ],
     "skills": [
       "./skills"
     ]

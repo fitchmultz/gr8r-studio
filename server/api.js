@@ -1,6 +1,6 @@
 /* Domain REST API for Gr8r Studio: atomic project, task, subtask, comment,
    activity, and search operations backed by src/core/domain.js. */
-import { PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
+import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
 import { blobRefCounts, normalizeBlobRef, sanitizeStateBlobs } from './blobs.js';
 import { FEED_PAGE_SIZE, MAX_FEED_PAGE_SIZE, compareFeedRows, liteState } from './store-sqlite.js';
 import {
@@ -41,6 +41,7 @@ import {
   markAllNotifsRead,
   mentionsWorkspaceOwner,
   normalizeAgentName,
+  openDepsOfTask,
   promoteSubtask,
   pushNotif,
   queryFiles,
@@ -57,6 +58,7 @@ import {
   searchWorkspace,
   setNotifRead,
   syncGitHubPullRequests,
+  updateComment,
   updateDoc,
   updateLabel,
   updateProject,
@@ -577,7 +579,23 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         const { rev, state } = readView();
         const d = state.data;
         const filters = Object.fromEntries(url.searchParams.entries());
-        const tasks = queryTasks(d, filters).map(t => {
+        const projects =
+          filters.project
+            ?.split(',')
+            .map(ref => ref.trim())
+            .filter(Boolean) || [];
+        let matches;
+        if (projects.length > 1) {
+          const ids = new Set(projects.map(ref => requireProject(d, ref).id));
+          const includeArchived = ['true', '1', 'all'].includes(filters.archived?.trim().toLowerCase());
+          matches = queryTasks(d, { ...filters, project: undefined, limit: undefined, archived: true }).filter(
+            t => ids.has(t.project) && (includeArchived || !t.archived),
+          );
+          if (filters.limit) matches = matches.slice(0, Math.max(1, Number(filters.limit) || 50));
+        } else {
+          matches = queryTasks(d, { ...filters, project: projects[0] || filters.project });
+        }
+        const tasks = matches.map(t => {
           if (filters.view !== 'summary') return formatTaskForApi(d, t);
           const item = formatTaskForApi(d, { ...t, desc: '' });
           delete item.desc;
@@ -636,7 +654,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
             assignee: body.assignee,
             status: body.status,
           },
-          { by, agent, status: body.claimStatus },
+          { by, agent, status: body.claimStatus, ttlMs: body.ttlMs, sessionId: body.sessionId },
         );
         if (!claimed) {
           return send(res, 200, { rev: cur.rev, task: null });
@@ -669,9 +687,16 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
             const agent = resolveRequestAgent(req, body);
             const notifsBeforePatch = (data.notifs || []).length;
             const trimmedComment = hasComment ? rawComment.trim() : '';
-            const targetBefore = hasComment ? requireTask(data, ref) : null;
+            const targetBefore = requireTask(data, ref);
+            const closing = isClosedStatus(patchBody.status) && !isClosedStatus(targetBefore.status);
+            const blockedBefore = closing
+              ? queryTasks(data, { status: 'open' }).filter(t => {
+                  const deps = openDepsOfTask(data, t);
+                  return deps.length === 1 && deps[0].id === targetBefore.id;
+                })
+              : [];
             const effectiveAssignee =
-              hasComment && patchBody.assignee !== undefined ? resolveMember(data, patchBody.assignee) : (targetBefore?.assignee ?? null);
+              hasComment && patchBody.assignee !== undefined ? resolveMember(data, patchBody.assignee) : (targetBefore.assignee ?? null);
             const willCommentNotify =
               hasComment && commentWillPushNotif(data, effectiveAssignee, { by, agent, needsOwner: !!body.needsOwner, text: trimmedComment });
             const out = applyTaskPatch(data, ref, mapApiTaskInput(patchBody), {
@@ -697,10 +722,14 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
                   }),
                 )
               : undefined;
+            const unblocked = blockedBefore
+              .filter(t => !t.archived && !isClosedStatus(t.status) && !openDepsOfTask(data, t).length)
+              .map(({ key, title }) => ({ key, title }));
             return {
               task: formatTaskForApi(data, out.task),
               spawned: out.spawned ? formatTaskForApi(data, out.spawned) : null,
               ...(comment ? { comment } : {}),
+              ...(unblocked.length ? { unblocked } : {}),
             };
           });
           if (result) send(res, 200, result);
@@ -731,6 +760,8 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
               force: !!body.force,
               status: body.status,
               assignee: body.assignee,
+              ttlMs: body.ttlMs,
+              sessionId: body.sessionId,
             });
             const unchanged = beforeSnap !== null && beforeSnap === JSON.stringify(t);
             return { ...(unchanged ? { __unchanged: true } : {}), task: formatTaskForApi(data, t) };
@@ -820,6 +851,20 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
             return { comment: enrichComment(data, c), task: formatTaskForApi(data, t) };
           });
           if (result) send(res, 201, result);
+          return;
+        }
+        if (segments.length === 4 && method === 'PATCH') {
+          const result = await mutate((data, body) => {
+            const updated = updateComment(
+              data,
+              taskRef,
+              segments[3],
+              { text: body.text, needsOwner: body.needsOwner },
+              { by: resolveActor(data, body.by), agent: resolveRequestAgent(req, body) },
+            );
+            return { comment: enrichComment(data, updated) };
+          });
+          if (result) send(res, 200, result);
           return;
         }
         if (segments.length === 4 && method === 'DELETE') {

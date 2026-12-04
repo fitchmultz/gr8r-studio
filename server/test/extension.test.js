@@ -1,0 +1,256 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import { findPackageJSON } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { Gr8rClient } from '../../cli/gr8r.js';
+import gr8rExtension from '../../extensions/gr8r.js';
+import { startServer } from '../server.js';
+
+function register() {
+  const tools = [];
+  const events = new Map();
+  let active = ['read'];
+  const warnings = [];
+  gr8rExtension({
+    registerTool: tool => tools.push(tool),
+    on: (name, handler) => events.set(name, handler),
+    getAllTools: () => [...tools, { name: 'tool_search', reachesTools: () => 'all' }],
+    getActiveTools: () => active,
+    setActiveTools: tools => {
+      active = tools;
+    },
+  });
+  assert.equal(tools.length, 1);
+  return { tool: tools[0], events, active: () => active, warnings, notify: message => warnings.push(message) };
+}
+
+test('Pi registers one deferred gr8r tool and leaves an explicitly removed tool_search off', async () => {
+  const { tool, events, active, notify, warnings } = register();
+  assert.equal(tool.name, 'gr8r');
+  assert.equal(tool.label, 'Gr8r');
+  assert.equal(tool.exposure, 'deferred');
+  assert.ok(tool.promptGuidelines.every(line => line.includes('gr8r')));
+  assert.deepEqual(tool.parameters.required, ['action']);
+  assert.equal(tool.parameters.additionalProperties, false);
+  const ctx = { sessionManager: { getBranch: () => [] }, ui: { notify } };
+  const removed = {
+    ...ctx,
+    sessionManager: { getBranch: () => [{ type: 'message', message: { role: 'system', toolsRemoved: [{ name: 'tool_search' }] } }] },
+  };
+  await events.get('session_tree')({}, removed);
+  assert.deepEqual(active(), ['read']);
+  assert.match(warnings[0], /Enable tool_search or codemode/);
+  await events.get('session_start')({}, ctx);
+  assert.deepEqual(active(), ['read', 'tool_search']);
+});
+
+test('Pi schema compiles the closed tool declaration and coerces a single key to a list', async t => {
+  const { tool } = register();
+  let schema;
+  try {
+    schema = await import('@earendil-works/pi-schema');
+  } catch (err) {
+    if (err.code !== 'ERR_MODULE_NOT_FOUND') throw err;
+    if (!process.env.PI_PACKAGE_DIR) {
+      t.skip('Pi host is not installed next to this checkout; set PI_PACKAGE_DIR to its package directory');
+      return;
+    }
+    const manifest = findPackageJSON('@earendil-works/pi-schema', pathToFileURL(join(process.env.PI_PACKAGE_DIR, 'package.json')));
+    const { main } = JSON.parse(await readFile(manifest, 'utf8'));
+    schema = await import(pathToFileURL(join(dirname(manifest), main)).href);
+  }
+  const validator = schema.compile(tool.parameters, { coerce: true });
+  assert.deepEqual(validator.parse({ action: 'task_view', keys: 'AA-201' }), { ok: true, value: { action: 'task_view', keys: ['AA-201'] } });
+  assert.equal(validator.check({ action: 'task_view', keyz: ['AA-201'] }), false);
+  assert.equal(validator.check({ action: 'invented' }), false);
+  assert.equal(validator.check({ action: 'tasks', offset: -1 }), false);
+});
+
+async function startWorkspace(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'gr8r-extension-test-'));
+  const token = 'extension-test-token';
+  const server = await startServer({ dataFile: join(dir, 'state.json'), distDir: dir, token, trustBootstrap: 'none' });
+  const env = {
+    GR8R_CONFIG: join(dir, 'config.json'),
+    GR8R_URL: `http://127.0.0.1:${server.port}`,
+    GR8R_TOKEN: token,
+    GR8R_PROXY: 'direct',
+    GR8R_AGENT: 'env-agent',
+    PI_SESSION_ID: 'env-session',
+  };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  const { tool, events } = register();
+  t.after(async () => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await events.get('session_shutdown')();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const client = new Gr8rClient({ env });
+  const sessionFile = join(dir, 'session.jsonl');
+  await writeFile(sessionFile, JSON.stringify({ type: 'session_info', name: 'Journal session' }) + '\n');
+  const ctx = {
+    sessionManager: {
+      getSessionName: () => 'Slice worker',
+      getSessionId: () => '27cfbbe8-5c0d-4822-8bcd-a49d259b77e0',
+      getSessionFile: () => sessionFile,
+    },
+  };
+  const invoke = (args, signal, context = ctx) => tool.execute('call', args, signal, undefined, context);
+  const call = async args => {
+    const result = await invoke(args);
+    assert.equal(result.isError, undefined, result.content[0].text);
+    return { text: result.content[0].text, details: result.details };
+  };
+  return { client, ctx, call, invoke };
+}
+
+test('native gr8r runs workspace actions against the server and attributes changes to the current Pi session', async t => {
+  const { client, ctx, call, invoke } = await startWorkspace(t);
+  assert.match((await call({ action: 'status' })).text, /connected/);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  assert.match((await call({ action: 'projects' })).text, /AA \[planning\] Alpha/);
+  const created = await call({ action: 'task_create', project: 'AA', title: 'Gr8r integration test', subtasks: ['First step', 'Second step'] });
+  assert.deepEqual(created.details.keys, ['AA-201']);
+  const dependent = await call({ action: 'task_create', project: 'AA', title: 'Follow-up test', deps: ['AA-201'], discoveredFrom: 'AA-201' });
+  const listed = await call({ action: 'tasks', project: 'AA', limit: 1 });
+  assert.equal(listed.details.count, 2);
+  assert.match(listed.text, /"offset":1/);
+  assert.match((await call({ action: 'tasks', project: 'AA', offset: 1, limit: 1 })).text, /Follow-up test \(blocked by AA-201\)/);
+  assert.match((await call({ action: 'tasks', project: 'AA', offset: 20 })).text, /End of 2/);
+  assert.match((await call({ action: 'search', query: 'integration test' })).text, /Task AA-201/);
+
+  const claim = await call({ action: 'task_claim', keys: ['AA-201'], ttlMs: 60000 });
+  assert.match(claim.text, /pi:Slice worker/);
+  const { task } = await client.request('GET', '/tasks/AA-201');
+  assert.equal(task.claimedBy, 'pi:Slice worker');
+  assert.equal(task.claimedSessionId, ctx.sessionManager.getSessionId());
+  assert.equal(task.claimExpiresAt - task.claimedAt, 60000);
+  assert.match((await call({ action: 'task_release', keys: ['AA-201'], status: 'todo' })).text, /Released AA-201 \[todo\]/);
+  assert.equal((await client.request('GET', '/tasks/AA-201')).task.claimedBy, null);
+
+  const comment = await call({ action: 'comment_add', keys: ['AA-201'], text: 'Need a decision', needsOwner: true });
+  const commentId = /Posted comment (\S+)/.exec(comment.text)[1];
+  assert.match((await call({ action: 'inbox', project: 'AA', unread: true })).text, /Need a decision/);
+  await call({ action: 'comment_update', keys: ['AA-201'], commentId, text: 'Decision made', needsOwner: false });
+  const { comments } = await client.request('GET', '/tasks/AA-201');
+  assert.equal(comments[0].text, 'Decision made');
+  assert.equal(comments[0].needsOwner, false);
+  assert.equal(comments[0].agent, 'pi:Slice worker');
+  await invoke({ action: 'comment_add', keys: ['AA-201'], text: 'From file' }, undefined, {
+    sessionManager: { getSessionFile: ctx.sessionManager.getSessionFile },
+  });
+  const override = await call({ action: 'comment_add', keys: ['AA-201'], text: 'Explicit attribution', agent: 'someone-else' });
+  assert.deepEqual(override.details.keys, ['AA-201']);
+  const fallback = await invoke({ action: 'comment_add', keys: ['AA-201'], text: 'From env' }, undefined, {});
+  assert.equal(fallback.isError, undefined, fallback.content[0].text);
+  const detail = await call({ action: 'task_view', keys: ['AA-201', dependent.details.keys[0]] });
+  assert.match(detail.text, /\[pi:Journal session\].*From file/);
+  assert.match(detail.text, /\[someone-else\].*Explicit attribution/);
+  assert.match(detail.text, /\[env-agent\].*From env/);
+  assert.match(detail.text, /Spawned follow-ups: AA-202/);
+
+  await call({ action: 'subtask_done', keys: ['AA-201'], targets: ['2'] });
+  const subtasks = await call({ action: 'subtask_done', keys: ['AA-201'], all: true });
+  assert.match(subtasks.text, /Completed 1 subtask.*2\/2 done/);
+  const updated = await call({ action: 'task_update', keys: ['AA-201', 'AA-202'], priority: 'high' });
+  assert.deepEqual(updated.details.keys, ['AA-201', 'AA-202']);
+  const done = await call({ action: 'task_done', keys: ['AA-201'], commit: 'abc', verified: 'Checked real server' });
+  assert.match(done.text, /Unblocked: AA-202 \(Follow-up test\)/);
+  assert.equal((await client.request('GET', '/tasks/AA-201')).task.receipt.sessionId, ctx.sessionManager.getSessionId());
+  assert.match((await call({ action: 'task_cancel', keys: ['AA-202'] })).text, /AA-202 \[canceled\]/);
+
+  const doc = await call({ action: 'doc_upsert', project: 'AA', title: 'Runbook', body: 'Initial body' });
+  const edited = await call({ action: 'doc_upsert', project: 'AA', doc: 'runbook', body: 'New **body**' });
+  assert.deepEqual(edited.details.keys, doc.details.keys);
+  assert.match((await call({ action: 'doc_view', project: 'AA', doc: 'runbook' })).text, /New \*\*body\*\*/);
+});
+
+test('native gr8r returns actionable failures and reports which batch changes applied', async t => {
+  const { client, invoke } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  await client.request('POST', '/tasks', { project: 'AA', title: 'First' });
+  await client.request('POST', '/tasks', { project: 'AA', title: 'Second' });
+
+  const missing = await invoke({ action: 'task_view', keys: ['AA-999'] });
+  assert.equal(missing.isError, true);
+  assert.match(missing.content[0].text, /Task not found.*AA-999/);
+  assert.match(missing.content[0].text, /gr8r search/);
+
+  const invalid = await invoke({ action: 'task_create', project: 'AA', ttlMs: 1000 });
+  assert.equal(invalid.isError, true);
+  assert.match(invalid.content[0].text, /ttlMs does not apply to task_create/);
+  const partial = await invoke({ action: 'task_done', keys: ['AA-201', 'AA-999', 'AA-202'] });
+  assert.equal(partial.isError, true);
+  assert.deepEqual(partial.details.keys, ['AA-201']);
+  assert.equal(partial.details.count, 1);
+  assert.match(partial.content[0].text, /applied: AA-201.*\n.*task_view/);
+  assert.equal((await client.request('GET', '/tasks/AA-202')).task.status, 'todo');
+});
+
+test('native gr8r cancels before sending, aborts an in-flight HTTP request, and identifies an uncertain write', { timeout: 5000 }, async t => {
+  const { client, invoke } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  await client.request('POST', '/tasks', { project: 'AA', title: 'Before' });
+  const cancelled = await invoke({ action: 'task_update', keys: ['AA-201'], title: 'Never sent' }, AbortSignal.abort());
+  assert.equal(cancelled.isError, true);
+  assert.match(cancelled.content[0].text, /Cancelled/);
+  assert.equal((await client.request('GET', '/tasks/AA-201')).task.title, 'Before');
+
+  const controller = new AbortController();
+  let received;
+  const reached = new Promise(resolve => {
+    received = resolve;
+  });
+  let disconnected;
+  const socketClosed = new Promise(resolve => {
+    disconnected = resolve;
+  });
+  const proxy = http.createServer(async (req, res) => {
+    res.on('close', disconnected);
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const result = await client.request(req.method, req.url.slice('/api'.length), JSON.parse(Buffer.concat(chunks)));
+    received(result);
+    // The real server committed, but the client has not received a response.
+  });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => {
+    proxy.closeAllConnections();
+    return new Promise(resolve => proxy.close(resolve));
+  });
+  process.env.GR8R_URL = `http://127.0.0.1:${proxy.address().port}`;
+  const inFlight = invoke({ action: 'task_update', keys: ['AA-201'], title: 'Committed without response' }, controller.signal);
+  assert.equal((await reached).task.title, 'Committed without response');
+  controller.abort();
+  const interrupted = await inFlight;
+  await socketClosed;
+  assert.equal(interrupted.isError, true);
+  assert.match(interrupted.content[0].text, /Cancelled.*\n.*unknown outcome.*\n.*task_view/);
+});
+
+test('native gr8r caps large tool replies and provides the full text and a continuation', async t => {
+  const { client, call } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const body = '🧪'.repeat(17000);
+  await client.request('POST', '/docs', { project: 'AA', title: 'Long line', bodyMarkdown: body });
+  const args = { action: 'doc_view', project: 'AA', doc: 'long-line' };
+  const result = await call(args);
+  assert.ok(Buffer.byteLength(result.text) <= 50 * 1024);
+  assert.ok(result.text.split('\n').length <= 2000);
+  const saved = /Full output: (.+?result\.txt)\./.exec(result.text)[1];
+  assert.equal((await readFile(saved, 'utf8')).split('\n')[1], body);
+  const offset = Number(/"offset":(\d+)/.exec(result.text)[1]);
+  assert.ok(offset > 0);
+  assert.match((await call({ ...args, offset })).text, /\[2-3 of 3\]/);
+});
