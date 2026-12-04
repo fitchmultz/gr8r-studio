@@ -64,6 +64,30 @@ export const PICONS = [
   'sparkles',
 ];
 export const ROLES = ['Owner', 'Admin', 'Member', 'Guest'];
+export const VIEW_FILTER_FIELD_KEYS = ['status', 'assignee', 'priority', 'due', 'project', 'labels', 'created', 'updated'];
+export const VIEW_SORT_LABELS = {
+  manual: 'Manual',
+  priority: 'Priority',
+  due: 'Due date',
+  start: 'Start date',
+  title: 'Title',
+  status: 'Status',
+  assignee: 'Assignee',
+  created: 'Created',
+  updated: 'Updated',
+  completed: 'Completed',
+  estimate: 'Estimate',
+  project: 'Project',
+};
+export const VIEW_GROUP_LABELS = {
+  status: 'Status',
+  priority: 'Priority',
+  assignee: 'Assignee',
+  project: 'Project',
+  due: 'Due date',
+  none: 'None',
+};
+export const VIEW_MODES = ['list', 'board', 'table'];
 export const TEAMS_SEED = [
   { id: 'design', name: 'Design', icon: 'palette', c: '#8662C9', desc: 'Product design, brand, and research' },
   { id: 'eng', name: 'Engineering', icon: 'code', c: '#3B82C4', desc: 'Web, mobile, and platform engineering' },

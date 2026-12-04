@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { seed } from '../../src/data/seed.js';
+import { VIEW_GROUP_LABELS, VIEW_SORT_LABELS } from '../../src/core/constants.js';
 import { createDefaultState, validateWorkspaceImport } from '../../src/core/domain.js';
 import {
   activeHiddenMissionProjectIds,
@@ -144,6 +145,21 @@ test('recentProject normalizes legacy minutes-ago last values and validateWorksp
   const badEventTime = structuredClone(valid);
   badEventTime.data.events.push({ id: 'e1', project: 'p1', title: 'Sync', date: '2026-12-04', time: '10:00<img src=x onerror=alert(1)>' });
   assert.throws(() => validateWorkspaceImport(badEventTime), /invalid time/);
+
+  // Every UI-selectable sort/group option and wide numeric colW round-trips cleanly.
+  for (const sortField of Object.keys(VIEW_SORT_LABELS)) {
+    const roundTrip = structuredClone(valid);
+    roundTrip.views = { 'p:p1': { filters: [], sort: { f: sortField, dir: 1 }, group: 'due', hidden: [], colW: { title: 6000 } } };
+    const imported = validateWorkspaceImport(roundTrip);
+    assert.equal(imported.views['p:p1'].sort.f, sortField);
+    assert.equal(imported.views['p:p1'].group, 'due');
+    assert.equal(imported.views['p:p1'].colW.title, 4000);
+  }
+  for (const groupField of Object.keys(VIEW_GROUP_LABELS)) {
+    const roundTrip = structuredClone(valid);
+    roundTrip.views = { tasks: { filters: [], sort: { f: 'assignee', dir: -1 }, group: groupField, hidden: [], colW: {} } };
+    assert.equal(validateWorkspaceImport(roundTrip).views.tasks.group, groupField);
+  }
 });
 
 test('createNeedsInboxController does not loop on failure at the same rev and recovers when rev changes', async () => {

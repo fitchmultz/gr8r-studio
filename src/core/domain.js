@@ -1,5 +1,19 @@
 /* Pure DOM-free workspace domain rules shared by browser actions and server API. */
-import { LABELS, PCOLORS, PICONS, PR, PSTAT, ST, STATUSES, TEAMS_SEED, isClosedStatus } from './constants.js';
+import {
+  LABELS,
+  PCOLORS,
+  PICONS,
+  PR,
+  PSTAT,
+  ST,
+  STATUSES,
+  TEAMS_SEED,
+  VIEW_FILTER_FIELD_KEYS,
+  VIEW_GROUP_LABELS,
+  VIEW_MODES,
+  VIEW_SORT_LABELS,
+  isClosedStatus,
+} from './constants.js';
 import { addD, dOff, diffD, formatDateWith, isIsoDate, iso, minsAgo, parse, todayDate, uid } from './dates.js';
 import { htmlToMarkdown, markdownToHtml, normalizeDescriptionMarkdown, stripHtml, stripMarkdownCodeAndComments } from './markdown.js';
 import { seed } from '../data/seed.js';
@@ -70,10 +84,8 @@ const FILE_TYPES = new Set(['fig', 'pdf', 'zip', 'img', 'sheet', 'doc', 'code', 
 const FILE_SIZE_RE = /^\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB)$/i;
 const EVENT_TIME_RE = /^[0-9A-Za-z:., -]{1,32}$/;
 const ICON_NAME_RE = /^[a-z0-9-]{1,40}$/;
-const VIEW_FILTER_FIELDS = new Set(['status', 'assignee', 'priority', 'due', 'project', 'labels', 'created', 'updated']);
-const VIEW_SORT_FIELDS = new Set(['manual', 'title', 'due', 'start', 'priority', 'status', 'created', 'updated', 'completed']);
-const VIEW_GROUP_FIELDS = new Set(['status', 'priority', 'assignee', 'project', 'none']);
-const VIEW_MODES = new Set(['list', 'board', 'table']);
+const VIEW_FILTER_FIELDS = new Set(VIEW_FILTER_FIELD_KEYS);
+const VIEW_MODE_SET = new Set(VIEW_MODES);
 
 function isSafeRecordId(id) {
   return typeof id === 'string' && SAFE_RECORD_ID_RE.test(id) && !UNSAFE_OBJECT_IDS.has(id);
@@ -110,13 +122,13 @@ function validateImportedView(raw) {
   const filters = validateImportedFilters(raw.filters);
   let sort = { f: 'manual', dir: 1 };
   if (raw.sort !== undefined) {
-    if (!isPlainObject(raw.sort) || !VIEW_SORT_FIELDS.has(raw.sort.f) || (raw.sort.dir !== undefined && raw.sort.dir !== 1 && raw.sort.dir !== -1)) {
+    if (!isPlainObject(raw.sort) || !Object.hasOwn(VIEW_SORT_LABELS, raw.sort.f) || (raw.sort.dir !== undefined && raw.sort.dir !== 1 && raw.sort.dir !== -1)) {
       throw new DomainError('Invalid workspace export: view has an invalid sort.', 400);
     }
     sort = { f: raw.sort.f, dir: raw.sort.dir === -1 ? -1 : 1 };
   }
   const group = raw.group ?? 'status';
-  if (!VIEW_GROUP_FIELDS.has(group)) throw new DomainError('Invalid workspace export: view has an invalid group.', 400);
+  if (!Object.hasOwn(VIEW_GROUP_LABELS, group)) throw new DomainError('Invalid workspace export: view has an invalid group.', 400);
   if (raw.q !== undefined && typeof raw.q !== 'string') throw new DomainError('Invalid workspace export: view search query must be a string.', 400);
   let hidden = ['start', 'created', 'deps'];
   if (raw.hidden !== undefined) {
@@ -129,15 +141,15 @@ function validateImportedView(raw) {
   if (raw.colW !== undefined) {
     if (!isPlainObject(raw.colW)) throw new DomainError('Invalid workspace export: view has an invalid column width.', 400);
     for (const [col, width] of Object.entries(raw.colW)) {
-      if (UNSAFE_OBJECT_IDS.has(col) || !SAFE_KEY_RE.test(col) || typeof width !== 'number' || !Number.isFinite(width) || width <= 0 || width > 4000) {
+      if (UNSAFE_OBJECT_IDS.has(col) || !SAFE_KEY_RE.test(col) || typeof width !== 'number' || !Number.isFinite(width) || width <= 0) {
         throw new DomainError('Invalid workspace export: view has an invalid column width.', 400);
       }
-      colW[col] = Math.round(width);
+      colW[col] = Math.min(4000, Math.max(64, Math.round(width)));
     }
   }
   const out = { filters, sort, group, q: raw.q ?? '', hidden, colW, showDone: raw.showDone === undefined ? true : Boolean(raw.showDone) };
   if (raw.mode !== undefined) {
-    if (!VIEW_MODES.has(raw.mode)) throw new DomainError('Invalid workspace export: view has an invalid mode.', 400);
+    if (!VIEW_MODE_SET.has(raw.mode)) throw new DomainError('Invalid workspace export: view has an invalid mode.', 400);
     out.mode = raw.mode;
   }
   if (raw._projHidden !== undefined) out._projHidden = Boolean(raw._projHidden);
