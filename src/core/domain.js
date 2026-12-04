@@ -67,6 +67,13 @@ const SAFE_RECORD_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const SAFE_KEY_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const SAFE_CSS_COLOR_RE = /^(?:#[0-9a-f]{3}(?:[0-9a-f]{3})?|var\(--[a-z][a-z0-9-]*\))$/i;
 const FILE_TYPES = new Set(['fig', 'pdf', 'zip', 'img', 'sheet', 'doc', 'code', 'other']);
+const FILE_SIZE_RE = /^\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB)$/i;
+const EVENT_TIME_RE = /^[0-9A-Za-z:., -]{1,32}$/;
+const ICON_NAME_RE = /^[a-z0-9-]{1,40}$/;
+const VIEW_FILTER_FIELDS = new Set(['status', 'assignee', 'priority', 'due', 'project', 'labels', 'created', 'updated']);
+const VIEW_SORT_FIELDS = new Set(['manual', 'title', 'due', 'start', 'priority', 'status', 'created', 'updated', 'completed']);
+const VIEW_GROUP_FIELDS = new Set(['status', 'priority', 'assignee', 'project', 'none']);
+const VIEW_MODES = new Set(['list', 'board', 'table']);
 
 function isSafeRecordId(id) {
   return typeof id === 'string' && SAFE_RECORD_ID_RE.test(id) && !UNSAFE_OBJECT_IDS.has(id);
@@ -79,6 +86,62 @@ function normalizeImportColor(raw, fallback, label) {
   if (Object.hasOwn(PCOLORS, key)) return PCOLORS[key];
   if (SAFE_CSS_COLOR_RE.test(s)) return s.startsWith('#') ? s.toUpperCase() : s;
   throw new DomainError(`Invalid workspace export: invalid ${label} color.`, 400);
+}
+
+function validateImportedFilters(raw) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) throw new DomainError('Invalid workspace export: view filters must be an array.', 400);
+  return raw.map(item => {
+    if (
+      !isPlainObject(item) ||
+      !VIEW_FILTER_FIELDS.has(item.f) ||
+      (item.op !== 'is' && item.op !== 'not') ||
+      !Array.isArray(item.v) ||
+      item.v.some(v => typeof v !== 'string')
+    ) {
+      throw new DomainError('Invalid workspace export: malformed view filter.', 400);
+    }
+    return { f: item.f, op: item.op, v: [...item.v] };
+  });
+}
+
+function validateImportedView(raw) {
+  if (!isPlainObject(raw)) throw new DomainError('Invalid workspace export: malformed view state.', 400);
+  const filters = validateImportedFilters(raw.filters);
+  let sort = { f: 'manual', dir: 1 };
+  if (raw.sort !== undefined) {
+    if (!isPlainObject(raw.sort) || !VIEW_SORT_FIELDS.has(raw.sort.f) || (raw.sort.dir !== undefined && raw.sort.dir !== 1 && raw.sort.dir !== -1)) {
+      throw new DomainError('Invalid workspace export: view has an invalid sort.', 400);
+    }
+    sort = { f: raw.sort.f, dir: raw.sort.dir === -1 ? -1 : 1 };
+  }
+  const group = raw.group ?? 'status';
+  if (!VIEW_GROUP_FIELDS.has(group)) throw new DomainError('Invalid workspace export: view has an invalid group.', 400);
+  if (raw.q !== undefined && typeof raw.q !== 'string') throw new DomainError('Invalid workspace export: view search query must be a string.', 400);
+  let hidden = ['start', 'created', 'deps'];
+  if (raw.hidden !== undefined) {
+    if (!Array.isArray(raw.hidden) || raw.hidden.some(col => typeof col !== 'string' || !SAFE_KEY_RE.test(col))) {
+      throw new DomainError('Invalid workspace export: view has invalid hidden columns.', 400);
+    }
+    hidden = [...raw.hidden];
+  }
+  const colW = {};
+  if (raw.colW !== undefined) {
+    if (!isPlainObject(raw.colW)) throw new DomainError('Invalid workspace export: view has an invalid column width.', 400);
+    for (const [col, width] of Object.entries(raw.colW)) {
+      if (UNSAFE_OBJECT_IDS.has(col) || !SAFE_KEY_RE.test(col) || typeof width !== 'number' || !Number.isFinite(width) || width <= 0 || width > 4000) {
+        throw new DomainError('Invalid workspace export: view has an invalid column width.', 400);
+      }
+      colW[col] = Math.round(width);
+    }
+  }
+  const out = { filters, sort, group, q: raw.q ?? '', hidden, colW, showDone: raw.showDone === undefined ? true : Boolean(raw.showDone) };
+  if (raw.mode !== undefined) {
+    if (!VIEW_MODES.has(raw.mode)) throw new DomainError('Invalid workspace export: view has an invalid mode.', 400);
+    out.mode = raw.mode;
+  }
+  if (raw._projHidden !== undefined) out._projHidden = Boolean(raw._projHidden);
+  return out;
 }
 
 export function validateWorkspaceImport(raw) {
@@ -120,6 +183,9 @@ export function validateWorkspaceImport(raw) {
     if (p.color !== undefined && !Object.hasOwn(PCOLORS, p.color)) {
       throw new DomainError('Invalid workspace export: project has an invalid color.', 400);
     }
+    if (p.icon !== undefined && (typeof p.icon !== 'string' || !ICON_NAME_RE.test(p.icon))) {
+      throw new DomainError('Invalid workspace export: project has an invalid icon.', 400);
+    }
     projIds.add(p.id);
   }
   for (const t of data.tasks) {
@@ -132,6 +198,7 @@ export function validateWorkspaceImport(raw) {
     if (t.priority !== undefined && t.priority !== null && !Object.hasOwn(PR, t.priority)) {
       throw new DomainError('Invalid workspace export: task has an invalid priority.', 400);
     }
+    validateRecur(t.recur);
     if (t.subtasks !== undefined && (!Array.isArray(t.subtasks) || t.subtasks.some(s => !isPlainObject(s) || !isSafeRecordId(s.id)))) {
       throw new DomainError('Invalid workspace export: malformed task subtasks.', 400);
     }
@@ -159,10 +226,12 @@ export function validateWorkspaceImport(raw) {
   for (const p of normalized.data.projects) {
     p.status = p.status ?? 'active';
     p.color = p.color ?? 'indigo';
+    p.icon = p.icon ?? 'folder';
     p.desc = typeof p.desc === 'string' ? p.desc : '';
   }
   for (const t of normalized.data.tasks) {
     t.priority = t.priority ?? 'none';
+    t.recur = validateRecur(t.recur);
     t.subtasks = Array.isArray(t.subtasks) ? t.subtasks : [];
     t.labels = Array.isArray(t.labels) ? t.labels : [];
     t.deps = Array.isArray(t.deps) ? t.deps : [];
@@ -172,12 +241,48 @@ export function validateWorkspaceImport(raw) {
     if (f.type !== undefined && !FILE_TYPES.has(f.type)) {
       throw new DomainError('Invalid workspace export: file has an invalid type.', 400);
     }
+    if (f.size !== undefined && f.size !== '' && (typeof f.size !== 'string' || !FILE_SIZE_RE.test(f.size.trim()))) {
+      throw new DomainError('Invalid workspace export: file has an invalid size.', 400);
+    }
     f.type = f.type ?? 'other';
-    f.size = typeof f.size === 'string' ? f.size : '';
+    f.size = typeof f.size === 'string' ? f.size.trim() : '';
+  }
+  for (const e of normalized.data.events) {
+    if (e.project !== undefined && e.project !== null && !projIds.has(e.project)) {
+      throw new DomainError('Invalid workspace export: event references an unknown project.', 400);
+    }
+    if (e.date !== undefined && e.date !== '') validateOptionalDate(e.date, 'event.date');
+    if (e.time !== undefined && e.time !== '' && (typeof e.time !== 'string' || !EVENT_TIME_RE.test(e.time))) {
+      throw new DomainError('Invalid workspace export: event has an invalid time.', 400);
+    }
+    e.title = typeof e.title === 'string' ? e.title : '';
+    e.time = e.time || '';
+  }
+  for (const sv of normalized.data.savedViews) {
+    if (typeof sv.name !== 'string' || !sv.name.trim()) {
+      throw new DomainError('Invalid workspace export: every saved view needs a name.', 400);
+    }
+    if (sv.project !== undefined && sv.project !== null && !projIds.has(sv.project)) {
+      throw new DomainError('Invalid workspace export: saved view references an unknown project.', 400);
+    }
+    sv.filters = validateImportedFilters(sv.filters);
   }
   normalized.data.projOrder = normalized.data.projOrder.filter(id => typeof id === 'string' && projIds.has(id));
   normalized.prefs = { ...DEFAULT_PREFS, ...(isPlainObject(root.prefs) ? root.prefs : {}) };
-  normalized.views = isPlainObject(root.views) ? structuredClone(root.views) : {};
+  if (root.views !== undefined && !isPlainObject(root.views)) {
+    throw new DomainError('Invalid workspace export: views must be an object.', 400);
+  }
+  const cleanViews = {};
+  for (const [key, view] of Object.entries(root.views || {})) {
+    if (!isSafeRecordId(key)) throw new DomainError('Invalid workspace export: invalid view key.', 400);
+    if (key === 'sidebar') {
+      if (!isPlainObject(view)) throw new DomainError('Invalid workspace export: malformed sidebar view.', 400);
+      cleanViews.sidebar = { idleOpen: Boolean(view.idleOpen) };
+    } else {
+      cleanViews[key] = validateImportedView(view);
+    }
+  }
+  normalized.views = cleanViews;
   normalized.collapsed = Boolean(root.collapsed);
   return normalized;
 }

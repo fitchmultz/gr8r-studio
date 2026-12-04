@@ -122,6 +122,28 @@ test('recentProject normalizes legacy minutes-ago last values and validateWorksp
   const badPrio = structuredClone(valid);
   badPrio.data.tasks[0].priority = 'p0-bogus';
   assert.throws(() => validateWorkspaceImport(badPrio), /invalid priority/);
+
+  const badFileSize = structuredClone(valid);
+  badFileSize.data.files.push({ id: 'f1', project: 'p1', name: 'a.png', type: 'img', size: '1 KB<img src=x onerror=alert(1)>' });
+  assert.throws(() => validateWorkspaceImport(badFileSize), /invalid size/);
+
+  const badColW = structuredClone(valid);
+  badColW.views = {
+    'p:p1': { filters: [], sort: { f: 'manual', dir: 1 }, group: 'status', hidden: [], colW: { title: '314px"></colgroup><img src=x onerror=alert(1)>' } },
+  };
+  assert.throws(() => validateWorkspaceImport(badColW), /invalid column width/);
+
+  const badFilters = structuredClone(valid);
+  badFilters.views = { 'p:p1': { filters: 'nope' } };
+  assert.throws(() => validateWorkspaceImport(badFilters), /filters must be an array/);
+
+  const badRecur = structuredClone(valid);
+  badRecur.data.tasks[0].recur = 'daily"><img src=x onerror=alert(1)>';
+  assert.throws(() => validateWorkspaceImport(badRecur), /Invalid recur/);
+
+  const badEventTime = structuredClone(valid);
+  badEventTime.data.events.push({ id: 'e1', project: 'p1', title: 'Sync', date: '2026-12-04', time: '10:00<img src=x onerror=alert(1)>' });
+  assert.throws(() => validateWorkspaceImport(badEventTime), /invalid time/);
 });
 
 test('createNeedsInboxController does not loop on failure at the same rev and recovers when rev changes', async () => {

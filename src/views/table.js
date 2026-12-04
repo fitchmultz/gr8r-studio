@@ -65,7 +65,10 @@ export function tableHtml(ts, key, p) {
     if (!v.hidden.includes('project')) v.hidden.push('project');
   }
   const cols = TCOLS.filter(c => c[0] === 'title' || !v.hidden.includes(c[0]));
-  const w = c => v.colW[c[0]] || c[2];
+  const w = c => {
+    const n = Number(v.colW?.[c[0]]);
+    return Number.isFinite(n) && n > 0 ? Math.min(4000, Math.round(n)) : c[2];
+  };
   const groups = groupTasks(ts, v.group);
   const totalW = cols.reduce((a, c) => a + w(c), 0);
   if (!ts.length)

@@ -6,7 +6,7 @@ export const _icCache = {};
 export function ic(name, size = 16, cls = '') {
   const k = name + '|' + size + '|' + cls;
   if (_icCache[k]) return _icCache[k];
-  const inner = ICONS[name] || '<rect x="5" y="5" width="14" height="14" rx="3"/>';
+  const inner = Object.hasOwn(ICONS, name) ? ICONS[name] : '<rect x="5" y="5" width="14" height="14" rx="3"/>';
   return (_icCache[k] =
     `<svg class="i ${cls}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`);
 }
