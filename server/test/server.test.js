@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { startServer } from '../server.js';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { createDefaultState, createProject, deleteTasks, diffWorkspacePatch, applyTaskPatch, createTask } from '../../src/core/domain.js';
+import { applyWorkspacePatch, createDefaultState, createProject, deleteTasks, diffWorkspacePatch, applyTaskPatch, createTask } from '../../src/core/domain.js';
 import { SqliteWorkspaceStore, liteState } from '../store-sqlite.js';
 import { adoptDeltas } from '../../src/core/store.js';
 import {
@@ -354,6 +354,8 @@ test('cold-boot offline edits rebase against editBase without deleting server se
     serverMerged.data.tasks = structuredClone(p1.data.tasks);
     rebasePendingSave(2, liteState(serverMerged), p1);
     assert.equal(S.data.tasks[0].title, 'Save 2');
+    assert.equal(S.data.notifs.length, 400);
+    assert.deepEqual(S.data.notifs, liteState(serverMerged).data.notifs);
     while (getSyncedBase().data.notifs.length < S.data.notifTotal) {
       const offset = getSyncedBase().data.notifs.length;
       const page = serverMerged.data.notifs.slice(offset, offset + 200);
@@ -363,6 +365,26 @@ test('cold-boot offline edits rebase against editBase without deleting server se
     assert.equal(S.data.notifs.length, 1000);
     assert.ok(S.data.notifs.some(n => n.id === 'm400'));
     assert.ok(S.data.notifs.some(n => n.id === 'm599'));
+
+    // PATCH-created notification (`applyWorkspacePatch` `notifs.created`) arrives on a backfilled lite client and paging terminates cleanly.
+    adoptSyncedState(rev1.rev, liteState(rev1.state));
+    appendFeedPage('notifs', rev1.state.data.notifs.slice(400, 600), { notifTotal: 1000, unreadInboxCount: 500 }, rev1.rev);
+    const patchDraft = structuredClone(rev1.state);
+    applyWorkspacePatch(patchDraft, { notifs: { created: [{ id: 'n_patch_new', at: 4000, read: false, text: 'assigned you', snippet: '' }] } });
+    const revPatch = feedStore.commit(patchDraft, rev1);
+    adoptDeltas(revPatch.rev, feedStore.changes(rev1.rev, revPatch.rev).deltas);
+    assert.equal(S.data.notifs[0].id, 'n_patch_new');
+    assert.equal(S.data.notifs.length, 601);
+    const sortedPatchServer = [...revPatch.state.data.notifs].sort((a, b) => (b.at || 0) - (a.at || 0));
+    while (getSyncedBase().data.notifs.length < S.data.notifTotal) {
+      const offset = getSyncedBase().data.notifs.length;
+      const page = sortedPatchServer.slice(offset, offset + 200);
+      assert.ok(page.length > 0);
+      appendFeedPage('notifs', page, { notifTotal: 1001, unreadInboxCount: 501 }, revPatch.rev);
+    }
+    assert.equal(S.data.notifs.length, 1001);
+    assert.ok(S.data.notifs.some(n => n.id === 'n_patch_new'));
+    assert.ok(S.data.notifs.some(n => n.id === 'm399'));
   } finally {
     feedStore.close();
     fs.rmSync(feedDbDir, { recursive: true, force: true });

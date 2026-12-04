@@ -204,10 +204,12 @@ export function applyDeltas(state, deltas) {
       const backfilled = isFeed && (backfilledFeeds.has(key) || (next.data[key] || []).length > windowLimit);
       if (lite && delta.liteFeeds && isFeed && backfilled) {
         const rows = new Map((next.data[key] || []).map(row => [row.id, row]));
+        const tailAt = (next.data[key] || []).at(-1)?.at ?? Infinity;
         for (const id of delta.deletes?.[key] || []) rows.delete(id);
         const inserted = new Map((delta.positions?.[key] || []).map(([id, index]) => [id, index]));
+        const liteInserted = new Set((delta.liteFeeds.positions?.[key] || []).map(([id]) => id));
         for (const row of delta.upserts?.[key] || []) {
-          if (rows.has(row.id) || (inserted.has(row.id) && inserted.get(row.id) <= rows.size)) {
+          if (rows.has(row.id) || liteInserted.has(row.id) || (inserted.has(row.id) && (inserted.get(row.id) <= rows.size || (row.at ?? 0) >= tailAt))) {
             rows.set(row.id, row);
           }
         }
