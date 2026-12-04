@@ -131,40 +131,56 @@ function rawHttpRequest(targetUrl, { method = 'GET', headers = {}, body, proxyUr
   });
 }
 
-const SESSION_NAME_TAIL_BYTES = 65536;
+const SESSION_SCAN_CHUNK_BYTES = 65536;
 
 export function resolveSessionNameFromFile(file) {
   if (!file) return undefined;
   try {
     const fd = fs.openSync(file, 'r');
-    let tail;
+    let latest;
     try {
-      const { size } = fs.fstatSync(fd);
-      const offset = Math.max(0, size - SESSION_NAME_TAIL_BYTES);
-      const bytes = Buffer.alloc(size - offset);
-      let read = 0;
-      while (read < bytes.length) {
-        const n = fs.readSync(fd, bytes, read, bytes.length - read, offset + read);
+      const buf = Buffer.allocUnsafe(SESSION_SCAN_CHUNK_BYTES);
+      let carry = '';
+      let offset = 0;
+      while (true) {
+        const n = fs.readSync(fd, buf, 0, buf.length, offset);
         if (!n) break;
-        read += n;
+        offset += n;
+        const text = carry + buf.toString('utf8', 0, n);
+        const lastNewline = text.lastIndexOf('\n');
+        if (lastNewline < 0) {
+          carry = text.length > SESSION_SCAN_CHUNK_BYTES ? '' : text;
+          continue;
+        }
+        const complete = text.slice(0, lastNewline);
+        carry = text.slice(lastNewline + 1);
+        if (!complete.includes('session_info')) continue;
+        for (const line of complete.split('\n')) {
+          if (!line.includes('session_info')) continue;
+          try {
+            const entry = JSON.parse(line);
+            if (entry?.type === 'session_info' && typeof entry.name === 'string' && entry.name.trim()) {
+              latest = entry.name.trim();
+            }
+          } catch {
+            // Ignore malformed or mid-write journal lines.
+          }
+        }
       }
-      tail = bytes.toString('utf8', 0, read);
-      if (offset > 0) {
-        const newline = tail.indexOf('\n');
-        if (newline < 0) return undefined;
-        tail = tail.slice(newline + 1);
+      if (carry.includes('session_info')) {
+        try {
+          const entry = JSON.parse(carry);
+          if (entry?.type === 'session_info' && typeof entry.name === 'string' && entry.name.trim()) {
+            latest = entry.name.trim();
+          }
+        } catch {
+          // Trailing incomplete entry while Pi is writing.
+        }
       }
     } finally {
       fs.closeSync(fd);
     }
-    for (const line of tail.split('\n').reverse()) {
-      try {
-        const entry = JSON.parse(line);
-        if (entry?.type === 'session_info' && typeof entry.name === 'string' && entry.name.trim()) return entry.name.trim();
-      } catch {
-        // A journal entry can be incomplete while Pi is writing it.
-      }
-    }
+    return latest;
   } catch {
     // PI_SESSION_FILE is optional and may no longer exist.
   }
@@ -351,16 +367,58 @@ export class Gr8rClient {
 }
 
 /* ---------- input & formatting helpers ---------- */
-function readStdinText() {
-  return fs.readFileSync(0, 'utf8');
+function readStdinStream({ idleFirstByteMs = 0 } = {}) {
+  try {
+    if (fs.fstatSync(0).isFile()) return Promise.resolve(fs.readFileSync(0, 'utf8'));
+  } catch {
+    return Promise.resolve('');
+  }
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let timer = null;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      process.stdin.off('data', onData);
+      process.stdin.off('end', onEnd);
+      process.stdin.off('error', onErr);
+    };
+    const onData = chunk => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    };
+    const onEnd = () => {
+      cleanup();
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+    const onErr = err => {
+      cleanup();
+      if (idleFirstByteMs > 0 && (err?.code === 'EAGAIN' || err?.code === 'EOF')) resolve('');
+      else reject(err);
+    };
+    if (idleFirstByteMs > 0) {
+      timer = setTimeout(() => {
+        cleanup();
+        process.stdin.pause();
+        resolve(chunks.length ? Buffer.concat(chunks).toString('utf8') : '');
+      }, idleFirstByteMs);
+      timer.unref?.();
+    }
+    process.stdin.on('data', onData);
+    process.stdin.on('end', onEnd);
+    process.stdin.on('error', onErr);
+    process.stdin.resume();
+  });
 }
 
-function resolveTextArg(inlineVal, fileVal, readStdin = readStdinText) {
+async function resolveTextArg(inlineVal, fileVal, readStdin) {
   if (inlineVal !== undefined && fileVal !== undefined) {
     throw new Error('Pass either inline text or file flag, not both');
   }
   if (fileVal !== undefined) return fs.readFileSync(fileVal, 'utf8');
-  if (inlineVal === '-') return readStdin();
+  if (inlineVal === '-') return await readStdin();
   return inlineVal;
 }
 
@@ -1037,10 +1095,17 @@ export async function runCli(argv, io = {}) {
   const stderr = io.stderr || (s => process.stderr.write(s + '\n'));
   const env = io.env || process.env;
   let stdin;
-  const readStdin = () => (stdin ??= (io.readStdin || readStdinText)());
-  const readPipedText = () => {
+  const readStdin = async () => {
+    if (stdin !== undefined) return stdin;
+    stdin = io.readStdin ? await io.readStdin() : await readStdinStream();
+    return stdin;
+  };
+  const readPipedText = async () => {
     if (!io.readStdin && process.stdin.isTTY) return undefined;
-    const text = readStdin();
+    if (stdin === undefined) {
+      stdin = io.readStdin ? await io.readStdin() : await readStdinStream({ idleFirstByteMs: 50 });
+    }
+    const text = stdin;
     return text.trim() ? text : undefined;
   };
 
@@ -1284,7 +1349,7 @@ export async function runCli(argv, io = {}) {
       if (!name) throw new Error('Usage: gr8r project create <name> [--key KEY] ...');
       const body = { name };
       if (opts.key) body.key = opts.key;
-      if (opts.desc !== undefined || opts['desc-file'] !== undefined) body.desc = resolveTextArg(opts.desc, opts['desc-file'], readStdin);
+      if (opts.desc !== undefined || opts['desc-file'] !== undefined) body.desc = await resolveTextArg(opts.desc, opts['desc-file'], readStdin);
       if (opts.status) body.status = opts.status;
       if (opts.color) body.color = opts.color;
       if (opts.icon) body.icon = opts.icon;
@@ -1313,7 +1378,7 @@ export async function runCli(argv, io = {}) {
       if (opts.archive && opts.restore) throw new Error('Cannot combine --archive and --restore');
       const body = {};
       if (opts.name !== undefined) body.name = opts.name;
-      if (opts.desc !== undefined || opts['desc-file'] !== undefined) body.desc = resolveTextArg(opts.desc, opts['desc-file'], readStdin);
+      if (opts.desc !== undefined || opts['desc-file'] !== undefined) body.desc = await resolveTextArg(opts.desc, opts['desc-file'], readStdin);
       if (opts.status !== undefined) body.status = opts.status;
       if (opts.color !== undefined) body.color = opts.color;
       if (opts.icon !== undefined) body.icon = opts.icon;
@@ -1479,7 +1544,7 @@ export async function runCli(argv, io = {}) {
       const depValues = [opts.deps, ...(opts.dep || []), ...(opts['add-dep'] || [])].filter(v => v !== undefined);
       const deps = depValues.length ? [...new Set(splitCsvList(depValues))] : undefined;
       if (deps?.length) body.deps = deps;
-      body.desc = resolveTextArg(opts.desc, opts['desc-file'], readStdin) ?? readPipedText();
+      body.desc = (await resolveTextArg(opts.desc, opts['desc-file'], readStdin)) ?? (await readPipedText());
       if (opts.subtask?.length) body.subtasks = opts.subtask;
       if (opts.recur !== undefined) body.recur = nullableOpt(opts.recur);
       if (opts.fav) body.fav = true;
@@ -1542,7 +1607,7 @@ export async function runCli(argv, io = {}) {
       if ((opts.desc !== undefined || opts['desc-file'] !== undefined) && opts['append-desc'] !== undefined) {
         throw new Error('Cannot combine --desc/--desc-file with --append-desc');
       }
-      const commentText = resolveTextArg(opts.comment, undefined, readStdin)?.trim();
+      const commentText = (await resolveTextArg(opts.comment, undefined, readStdin))?.trim();
       if (commentText !== undefined && !commentText) throw new Error('--comment cannot be empty');
       const body = {};
       if (sub === 'start') body.status = 'progress';
@@ -1566,8 +1631,8 @@ export async function runCli(argv, io = {}) {
       const addDepValues = [...(opts.dep || []), ...(opts['add-dep'] || [])];
       if (addDepValues.length) body.addDeps = [...new Set(splitCsvList(addDepValues))];
       if (opts['remove-dep']) body.removeDeps = splitCsvList(opts['remove-dep']);
-      if (opts.desc !== undefined || opts['desc-file'] !== undefined) body.desc = resolveTextArg(opts.desc, opts['desc-file'], readStdin);
-      if (opts['append-desc'] !== undefined) body.appendDesc = opts['append-desc'] === '-' ? readStdin() : opts['append-desc'];
+      if (opts.desc !== undefined || opts['desc-file'] !== undefined) body.desc = await resolveTextArg(opts.desc, opts['desc-file'], readStdin);
+      if (opts['append-desc'] !== undefined) body.appendDesc = opts['append-desc'] === '-' ? await readStdin() : opts['append-desc'];
       if (opts.recur !== undefined) body.recur = nullableOpt(opts.recur);
       if (opts.fav) body.fav = true;
       if (opts['no-fav']) body.fav = false;
@@ -1632,7 +1697,7 @@ export async function runCli(argv, io = {}) {
       const title = opts.title ?? pos[3];
       if (!title) throw new Error('Usage: gr8r subtask add <task-ref> <title> [--note TEXT]');
       const body = { title };
-      if (opts.note !== undefined) body.note = opts.note === '-' ? readStdin() : opts.note;
+      if (opts.note !== undefined) body.note = opts.note === '-' ? await readStdin() : opts.note;
       if (opts.due !== undefined) body.due = nullableOpt(opts.due);
       if (opts.assignee !== undefined) body.assignee = nullableOpt(opts.assignee);
       if (opts.done) body.done = true;
@@ -1649,11 +1714,22 @@ export async function runCli(argv, io = {}) {
       if (sub === 'done' || opts.done) body.done = true;
       if (sub === 'undone' || opts.undone) body.done = false;
       if (opts.title !== undefined) body.title = opts.title;
-      if (opts.note !== undefined) body.note = opts.note === '-' ? readStdin() : opts.note;
+      if (opts.note !== undefined) body.note = opts.note === '-' ? await readStdin() : opts.note;
       if (opts.due !== undefined) body.due = nullableOpt(opts.due);
       if (opts.assignee !== undefined) body.assignee = nullableOpt(opts.assignee);
       if (sub === 'done') {
-        const res = await client.markSubtasksDone(taskRef, pos.slice(3), { all: opts.all, ...body });
+        const marked = [];
+        let res;
+        try {
+          res = await client.markSubtasksDone(taskRef, pos.slice(3), {
+            all: opts.all,
+            ...body,
+            onMarked: ({ subtask }) => marked.push(subtask.id),
+          });
+        } catch (err) {
+          if (marked.length) throw new Error(`${err.message} (${marked.length} subtask(s) already marked done: ${marked.join(', ')})`, { cause: err });
+          throw err;
+        }
         if (opts.json) return outJson(!opts.all && res.results.length === 1 ? res.results[0] : res);
         for (const { subtask, task, rev } of res.results) {
           stdout(`Subtask ${subtask.id} [${subtask.done ? 'x' : ' '}] on ${task.key} (${task.subtaskDoneCount}/${task.subtaskCount}) [rev ${rev}]`);
@@ -1697,7 +1773,7 @@ export async function runCli(argv, io = {}) {
       return 0;
     }
     if (sub === 'add') {
-      const text = resolveTextArg(opts.body ?? pos[3], opts['body-file'], readStdin) ?? readPipedText();
+      const text = (await resolveTextArg(opts.body ?? pos[3], opts['body-file'], readStdin)) ?? (await readPipedText());
       if (!text || !text.trim()) throw new Error('Usage: gr8r comment add <task-ref> <text> (or --body -)');
       const res = await client.request('POST', `/tasks/${encodeURIComponent(taskRef)}/comments`, {
         text,
@@ -1711,7 +1787,7 @@ export async function runCli(argv, io = {}) {
       const cid = pos[3];
       if (!cid) throw new Error('Usage: gr8r comment update <task-ref> <comment-id> [text] [--needs-owner | --clear-needs-owner]');
       if (opts['needs-owner'] && opts['clear-needs-owner']) throw new Error('Cannot combine --needs-owner and --clear-needs-owner');
-      const text = resolveTextArg(opts.body ?? pos[4], opts['body-file'], readStdin) ?? readPipedText();
+      const text = (await resolveTextArg(opts.body ?? pos[4], opts['body-file'], readStdin)) ?? (await readPipedText());
       const needsOwner = opts['clear-needs-owner'] ? false : opts['needs-owner'];
       if (text === undefined && needsOwner === undefined) throw new Error('Provide replacement text or --needs-owner/--clear-needs-owner');
       const res = await client.request('PATCH', `/tasks/${encodeURIComponent(taskRef)}/comments/${encodeURIComponent(cid)}`, { text, needsOwner });
@@ -1962,7 +2038,7 @@ export async function runCli(argv, io = {}) {
       if (opts.project) body.project = opts.project;
       if (opts.slug) body.slug = opts.slug;
       if (opts.pinned) body.pinned = true;
-      const md = resolveTextArg(opts.body ?? opts.desc, opts['body-file'] ?? opts['desc-file'], readStdin) ?? readPipedText();
+      const md = (await resolveTextArg(opts.body ?? opts.desc, opts['body-file'] ?? opts['desc-file'], readStdin)) ?? (await readPipedText());
       if (md !== undefined) body.bodyMarkdown = md;
       const res = await client.request('POST', '/docs', body);
       if (opts.json) return outJson(res);
@@ -1978,10 +2054,10 @@ export async function runCli(argv, io = {}) {
       if (opts.slug !== undefined) body.slug = opts.slug;
       if (opts.pinned) body.pinned = true;
       if (opts.unpinned) body.pinned = false;
-      const md = resolveTextArg(opts.body ?? opts.desc, opts['body-file'] ?? opts['desc-file'], readStdin);
+      const md = await resolveTextArg(opts.body ?? opts.desc, opts['body-file'] ?? opts['desc-file'], readStdin);
       if (md !== undefined) body.bodyMarkdown = md;
       const appendMd = opts.append ?? opts['append-desc'];
-      if (appendMd !== undefined) body.appendBody = appendMd === '-' ? readStdin() : appendMd;
+      if (appendMd !== undefined) body.appendBody = appendMd === '-' ? await readStdin() : appendMd;
       const res = await client.request('PATCH', `/docs/${encodeURIComponent(ref)}`, body);
       if (opts.json) return outJson(res);
       stdout(`Updated doc ${res.doc.slug} (${res.doc.id}): ${res.doc.title} [rev ${res.rev}]`);
@@ -2041,13 +2117,13 @@ export async function runCli(argv, io = {}) {
       if (opts.head !== undefined) item.headRef = opts.head;
       if (opts['pr-url'] !== undefined) item.url = opts['pr-url'];
       if (opts['merged-at'] !== undefined) item.mergedAt = opts['merged-at'];
-      if (opts.body !== undefined || opts['body-file'] !== undefined) item.body = resolveTextArg(opts.body, opts['body-file'], readStdin);
+      if (opts.body !== undefined || opts['body-file'] !== undefined) item.body = await resolveTextArg(opts.body, opts['body-file'], readStdin);
       pullRequests = [item];
     } else {
       const max = opts.file !== undefined ? 0 : 1;
       if (operands.length > max) unexpectedOperand(cmd, operands[max]);
       const src = opts.file ?? pos[1] ?? '-';
-      const raw = src === '-' ? readStdin() : fs.readFileSync(src, 'utf8');
+      const raw = src === '-' ? await readStdin() : fs.readFileSync(src, 'utf8');
       if (!raw || !raw.trim()) throw new Error('Usage: gr8r pr-sync <json-file | ->  (or --repo owner/name --pr <n>)');
       const parsed = JSON.parse(raw);
       pullRequests = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.pullRequests) ? parsed.pullRequests : [parsed];

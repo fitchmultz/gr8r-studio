@@ -250,6 +250,10 @@ test('gr8r batches task views and changes, reports newly unblocked tasks, and re
   );
   assert.equal(done.results[0].unblocked, undefined);
   assert.equal(done.results[0].task.receipt.sessionId, withSession.env.PI_SESSION_ID);
+  // Repeating task done from a second session without new receipt flags preserves the original completion receipt.
+  await json(['task', 'done', 'AA-201'], { env: { ...env, PI_SESSION_ID: 'other-session-999', PI_SESSION_NAME: 'other worker' } });
+  assert.equal((await json(['task', 'view', 'AA-201'])).task.receipt.sessionId, withSession.env.PI_SESSION_ID);
+  assert.equal((await json(['task', 'view', 'AA-201'])).task.receipt.agent, 'pi:batch worker');
   const cancellation = await run(['task', 'cancel', 'AA-202']);
   assert.match(cancellation.stdout, /Unblocked: AA-203 \(Follow-up\)/);
   const view = await run(['task', 'view', 'AA-201', 'AA-203']);
@@ -269,7 +273,7 @@ test('gr8r batches task views and changes, reports newly unblocked tasks, and re
 });
 
 test('gr8r reads omitted create and comment text from stdin, but never reads it on task update', async t => {
-  const { json, run } = await startCliWorkspace(t);
+  const { json, run, env } = await startCliWorkspace(t);
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
   const { task } = await json(['task', 'create', 'Write it', '-p', 'AA', '--subtask', 'First', '--subtask', 'Second', '--subtask', 'Third'], {
     stdin: 'Piped **description**.',
@@ -310,20 +314,40 @@ test('gr8r reads omitted create and comment text from stdin, but never reads it 
     ],
   );
   assert.equal((await json(['subtask', 'done', 'AA-201', '--all'])).task.subtaskDoneCount, 3);
+
+  // Open empty stdin pipe (like Pi's bash tool spawning a child with stdio: 'pipe') returns cleanly without EAGAIN or blocking.
+  const cliPath = fileURLToPath(new URL('../../cli/gr8r.js', import.meta.url));
+  const openPipeCreate = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cliPath, 'task', 'create', 'From open pipe', '-p', 'AA', '--json'], {
+      env: { ...process.env, ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', d => (out += d));
+    child.stderr.on('data', d => (err += d));
+    child.on('error', reject);
+    child.on('close', code => {
+      child.stdin.destroy();
+      resolve({ code, out, err });
+    });
+  });
+  assert.equal(openPipeCreate.code, 0, openPipeCreate.err);
+  assert.equal(JSON.parse(openPipeCreate.out).task.title, 'From open pipe');
 });
 
-test('gr8r uses only complete session-info records in the last 64 KiB and forwards claim TTL and session ID', async t => {
+test('gr8r preserves startup session-info records past 64 KiB, prefers later renames, and forwards claim TTL and session ID', async t => {
   const { dir, env, json } = await startCliWorkspace(t);
   const sessionFile = path.join(dir, 'session.jsonl');
   const entry = name => JSON.stringify({ type: 'session_info', name }) + '\n';
-  const old = entry('too old');
+  const old = entry('startup worker');
   const pretend = entry('partial record');
   const message = JSON.stringify({ type: 'message', content: 'x'.repeat(65536 - Buffer.byteLength(pretend) - 32) });
   fs.writeFileSync(
     sessionFile,
     old + 'x'.repeat(2 * 1024 * 1024) + '\nnot-json:' + pretend + (message + '\n').padEnd(65536 - Buffer.byteLength(pretend), '\n'),
   );
-  assert.equal(resolveSessionNameFromFile(sessionFile), undefined);
+  assert.equal(resolveSessionNameFromFile(sessionFile), 'startup worker');
   fs.appendFileSync(sessionFile, entry('recent worker') + '{"type":');
   assert.equal(resolveSessionNameFromFile(sessionFile), 'recent worker');
   const opts = { env: { ...env, PI_SESSION_FILE: sessionFile, PI_SESSION_ID: 'sess-42' } };

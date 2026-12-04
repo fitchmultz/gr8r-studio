@@ -52,6 +52,7 @@ import {
   requireDoc,
   requireProject,
   requireTask,
+  resolveDoc,
   resolveMember,
   resolveProject,
   resolveTask,
@@ -537,6 +538,31 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         if (result) send(res, 201, result);
         return;
       }
+      if (segments.length === 1 && method === 'PUT') {
+        const result = await mutate((data, body) => {
+          const by = resolveActor(data, body.by);
+          const agent = resolveRequestAgent(req, body);
+          const ref = body.doc ?? body.slug ?? body.title;
+          const existing = ref ? resolveDoc(data, ref, body.project ?? null) : null;
+          const fields = { ...body };
+          delete fields.doc;
+          if (existing) {
+            const updatable = ['title', 'slug', 'pinned', 'body', 'bodyMarkdown', 'appendBody'];
+            if (updatable.every(k => fields[k] === undefined)) {
+              throw new DomainError('No document changes supplied; send a field to update.', 400);
+            }
+            const updated = updateDoc(data, existing.id, fields, { project: body.project, by, agent });
+            return { created: false, doc: formatDocForApi(data, updated) };
+          }
+          if (!body.project || !body.title || !String(body.title).trim()) {
+            throw new DomainError(`Doc not found: ${ref}`, 404);
+          }
+          const created = createDoc(data, { ...fields, slug: fields.slug ?? body.doc }, { by, agent });
+          return { created: true, doc: formatDocForApi(data, created) };
+        });
+        if (result) send(res, result.created ? 201 : 200, result);
+        return;
+      }
       if (segments.length === 2) {
         const ref = segments[1];
         const projParam = url.searchParams.get('project');
@@ -678,7 +704,13 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         }
         if (method === 'PATCH') {
           const result = await mutate((data, body) => {
-            const { comment: rawComment, ...patchBody } = body;
+            const { comment: rawComment, sessionId: reqSessionId, ...patchBody } = body;
+            if (
+              reqSessionId !== undefined &&
+              (patchBody.commit !== undefined || patchBody.pr !== undefined || patchBody.verified !== undefined || patchBody.receipt !== undefined)
+            ) {
+              patchBody.sessionId = reqSessionId;
+            }
             const hasComment = rawComment !== undefined;
             if (hasComment && (typeof rawComment !== 'string' || !rawComment.trim())) {
               throw new DomainError('Comment text cannot be empty', 400);
@@ -703,7 +735,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
               by,
               agent,
               needsOwner: !!body.needsOwner,
-              sessionId: body.sessionId,
+              sessionId: reqSessionId,
               skipNeedsOwnerNotif: hasComment ? true : !!body.skipNeedsOwnerNotif,
               skipStatusNotif: hasComment ? Boolean(body.skipStatusNotif || willCommentNotify) : !!body.skipStatusNotif,
               ...(hasComment ? { comment: trimmedComment, snippet: trimmedComment } : {}),

@@ -293,22 +293,14 @@ async function executeAction(p, client, record) {
     case 'doc_upsert': {
       if (!p.doc) requireText('project', p.project);
       const ref = p.doc ?? p.slug ?? requireText('title', p.title);
-      let existing;
-      try {
-        ({ doc: existing } = await get(queryPath(`/docs/${encodeURIComponent(ref)}`, { project: p.project })));
-      } catch (err) {
-        if (err.status !== 404 || !p.project || !p.title) throw err;
-      }
       const body = { ...pick(p, ['title', 'slug', 'pinned']), bodyMarkdown: p.body };
-      if (existing && Object.values(body).every(value => value === undefined)) throw new Error('No document changes supplied; send a field to update.');
-      if (!existing) {
-        body.title = requireText('title', p.title);
-        body.project = requireText('project', p.project);
-        body.slug ??= p.doc;
+      if (Object.values(body).every(value => value === undefined)) {
+        throw new Error('No document changes supplied; send a field to update.');
       }
-      const { rev, doc } = await write(existing ? 'PATCH' : 'POST', existing ? `/docs/${encodeURIComponent(existing.id)}` : '/docs', body);
+      if (!p.doc) body.title = requireText('title', p.title);
+      const { rev, doc, created } = await write('PUT', '/docs', { ...body, project: p.project, doc: p.doc ?? ref });
       record(rev, doc.id);
-      return { heading: `${existing ? 'Updated' : 'Created'} doc ${doc.projectKey}/${doc.slug}: ${short(doc.title)} (rev ${rev}).` };
+      return { heading: `${created ? 'Created' : 'Updated'} doc ${doc.projectKey}/${doc.slug}: ${short(doc.title)} (rev ${rev}).` };
     }
     default:
       throw new Error(`Unknown action ${JSON.stringify(action)}; send an action from the gr8r schema.`);

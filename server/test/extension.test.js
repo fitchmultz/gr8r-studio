@@ -173,6 +173,23 @@ test('native gr8r runs workspace actions against the server and attributes chang
   const edited = await call({ action: 'doc_upsert', project: 'AA', doc: 'runbook', body: 'New **body**' });
   assert.deepEqual(edited.details.keys, doc.details.keys);
   assert.match((await call({ action: 'doc_view', project: 'AA', doc: 'runbook' })).text, /New \*\*body\*\*/);
+
+  // Concurrent doc_upsert for the same new document resolves atomically on the server without creating deploy-notes-2.
+  await Promise.all([
+    call({ action: 'doc_upsert', project: 'AA', title: 'Deploy Notes', body: 'Version A' }),
+    call({ action: 'doc_upsert', project: 'AA', title: 'Deploy Notes', body: 'Version B' }),
+  ]);
+  const allDocs = (await client.request('GET', '/docs?project=AA')).docs.filter(d => d.slug.startsWith('deploy-notes'));
+  assert.equal(allDocs.length, 1);
+
+  // Search pages past 30 matching tasks without silently dropping task 31.
+  for (let i = 0; i < 31; i++) {
+    await client.request('POST', '/tasks', { project: 'AA', title: `Searchable needle ${i}` });
+  }
+  const searchPage1 = await call({ action: 'search', query: 'Searchable needle' });
+  assert.match(searchPage1.text, /\[1-25 of 31\]/);
+  const searchPage2 = await call({ action: 'search', query: 'Searchable needle', offset: 25 });
+  assert.match(searchPage2.text, /\[26-31 of 31\]/);
 });
 
 test('native gr8r returns actionable failures and reports which batch changes applied', async t => {
