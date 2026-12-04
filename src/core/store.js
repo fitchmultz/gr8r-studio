@@ -234,6 +234,10 @@ export function appendFeedPage(kind, rows, counts = {}) {
   };
   S.data[kind] = mergeInto(S.data[kind] || []);
   Object.assign(S.data, counts);
+  if (pendingSave?.data) {
+    pendingSave.data[kind] = mergeInto(pendingSave.data[kind] || []);
+    Object.assign(pendingSave.data, counts);
+  }
   if (syncedBase?.data) {
     syncedBase.data[kind] = mergeInto(syncedBase.data[kind] || []);
     Object.assign(syncedBase.data, counts);

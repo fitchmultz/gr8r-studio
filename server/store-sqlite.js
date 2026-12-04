@@ -8,6 +8,8 @@ const tables = ['projects', 'tasks', 'comments', 'docs', 'files', 'activity', 'n
 const feeds = ['activity', 'notifs'];
 // Initial screens show 8 items on Project Overview, 50 in Task Drawer, and one 200-item page on #/activity (vs 7,552 historical rows on m1-mbp).
 const LITE_ACTIVITY_LIMIT = 200;
+// Contiguous `at DESC` prefix so `S.data.notifs.length` is an exact `GET /api/inbox?offset=` cursor (vs 2,919 historical rows on m1-mbp).
+const LITE_NOTIFS_LIMIT = 400;
 // CLI `gr8r inbox` clips table rows at 120 chars and Web Inbox renders a 1-line `.trunc` preview; 240 (2x CLI width) avoids duplicating 4.5 KB comment bodies across 2,919 rows.
 const MAX_NOTIF_SNIPPET = 240;
 // Measured on m1-mbp: 7,928 revisions across 21 days (15.7/hr avg, 266/hr peak burst); 4,000 covers ~10 days of normal sync or 15h of continuous peak agent bursts.
@@ -16,17 +18,16 @@ const REV_LOG_WINDOW = 4000;
 export function liteState(state) {
   if (!state) return null;
   const { activity = [], notifs = [] } = state.data;
-  let unread = 0,
-    read = 0;
+  const sortedNotifs = queryInbox(state.data);
   return {
     ...state,
     data: {
       ...state.data,
       activity: [...activity].sort((a, b) => b.at - a.at).slice(0, LITE_ACTIVITY_LIMIT),
       activityTotal: activity.length,
-      notifs: queryInbox(state.data).filter(n => (n.read ? ++read <= 100 : ++unread <= 300)),
+      notifs: sortedNotifs.slice(0, LITE_NOTIFS_LIMIT),
       notifTotal: notifs.length,
-      unreadInboxCount: unread,
+      unreadInboxCount: sortedNotifs.filter(n => !n.read).length,
     },
   };
 }
