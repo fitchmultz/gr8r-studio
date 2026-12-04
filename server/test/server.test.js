@@ -652,7 +652,7 @@ test('domain API applies atomic project, task, subtask, comment, search, and act
   assert.equal(promoted.json.task.key, 'PID-203');
   assert.equal(promoted.json.parentTask.subtaskCount, 0);
 
-  // Atomic PATCH /tasks/:ref with comment bumps rev once, emits only one inbox notif, and validates empty comments.
+  // Atomic PATCH /tasks/:ref with comment bumps rev once, records a completion receipt without routine agent inbox noise, and validates empty comments.
   const badComment = await call('PATCH', '/api/tasks/PID-202', { status: 'done', comment: '   ' });
   assert.equal(badComment.status, 400);
   assert.equal(badComment.json.error, 'Comment text cannot be empty');
@@ -668,11 +668,11 @@ test('domain API applies atomic project, task, subtask, comment, search, and act
   assert.equal(atomicJson.rev, revBeforePatch + 1);
   assert.equal(atomicJson.task.status, 'done');
   assert.equal(atomicJson.task.commentCount, 1);
+  assert.equal(atomicJson.task.receipt.summary, 'Merged PR #77 and verified');
+  assert.equal(atomicJson.task.receipt.agent, 'pi:atomic-worker');
   assert.equal(atomicJson.comment.text, 'Merged PR #77 and verified');
   const pid202Inbox = await call('GET', `/api/inbox?task=PID-202`);
-  assert.equal(pid202Inbox.json.notifications.length, 1);
-  assert.equal(pid202Inbox.json.notifications[0].type, 'comment');
-  assert.equal(pid202Inbox.json.notifications[0].snippet, 'Merged PR #77 and verified');
+  assert.equal(pid202Inbox.json.notifications.length, 0);
 
   // needsOwner + comment in one PATCH emits a single blocker notification with the comment snippet.
   const atomicBlocker = await fetch(base + '/api/tasks/PID-203', {
@@ -686,12 +686,24 @@ test('domain API applies atomic project, task, subtask, comment, search, and act
   assert.equal(pid203Inbox.json.notifications[0].type, 'blocker');
   assert.equal(pid203Inbox.json.notifications[0].snippet, 'Need API key rotation sign-off');
 
+  const wsForMember = await call('GET', '/api/workspace');
+  await call('PATCH', '/api/workspace', {
+    baseRev: wsForMember.json.rev,
+    patch: {
+      members: {
+        created: [{ id: 'm2', name: 'Alex Teammate', email: 'alex@example.com', role: 'Member', team: '', title: '', c: '#38A169', status: 'active' }],
+        updated: {},
+        deleted: [],
+      },
+    },
+  });
+
   // Assigning owner + plain comment in one PATCH preserves both the assign notification and the comment notification.
   await call('POST', '/api/tasks', { project: 'PID', title: 'Assign plus comment slice', assignee: null });
   const assignComment = await fetch(base + '/api/tasks/PID-204', {
     method: 'PATCH',
-    headers: { ...auth, 'content-type': 'application/json', 'x-gr8r-agent': 'pi:atomic-worker' },
-    body: JSON.stringify({ assignee: 'me', comment: 'Please review the handoff diff' }),
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ by: 'm2', assignee: 'me', comment: 'Please review the handoff diff' }),
   });
   assert.equal(assignComment.status, 200);
   const pid204Inbox = await call('GET', '/api/inbox?task=PID-204');
@@ -716,8 +728,8 @@ test('domain API applies atomic project, task, subtask, comment, search, and act
   });
   const mentionMutedDone = await fetch(base + `/api/tasks/${depCreate.json.task.key}`, {
     method: 'PATCH',
-    headers: { ...auth, 'content-type': 'application/json', 'x-gr8r-agent': 'pi:atomic-worker' },
-    body: JSON.stringify({ status: 'done', comment: '@Mitch finished and verified' }),
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ by: 'm2', status: 'done', comment: '@Mitch finished and verified' }),
   });
   assert.equal(mentionMutedDone.status, 200);
   const mutedInbox = await call('GET', `/api/inbox?task=${depCreate.json.task.key}`);
@@ -730,11 +742,6 @@ test('domain API applies atomic project, task, subtask, comment, search, and act
     baseRev: latestWs.json.rev,
     patch: {
       notifPrefs: { set: { push_mention: true }, deleted: [] },
-      members: {
-        created: [{ id: 'm2', name: 'Alex Teammate', email: 'alex@example.com', role: 'Member', team: '', title: '', c: '#38A169', status: 'active' }],
-        updated: {},
-        deleted: [],
-      },
     },
   });
 

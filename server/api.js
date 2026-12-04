@@ -137,7 +137,8 @@ function commentWillPushNotif(data, taskAssignee, { by, agent, needsOwner, text 
   const isExternal = Boolean(agent) || by !== data.me;
   if (!isExternal) return false;
   if (mentionsWorkspaceOwner(data, text)) return data.notifPrefs?.push_mention !== false;
-  return data.notifPrefs?.push_comment !== false && (Boolean(agent) || taskAssignee === data.me);
+  if (agent) return false;
+  return data.notifPrefs?.push_comment !== false && taskAssignee === data.me;
 }
 
 function parseJsonBody(raw) {
@@ -596,11 +597,17 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
                 by,
                 agent,
                 needsOwner: !!(item.needsOwner ?? body.needsOwner),
+                sessionId: item.sessionId ?? body.sessionId,
               }),
             );
             return { tasks: created.map(t => formatTaskForApi(data, t)) };
           }
-          const t = createTask(data, mapApiTaskInput(body, { mode: 'create' }), { by, agent, needsOwner: !!body.needsOwner });
+          const t = createTask(data, mapApiTaskInput(body, { mode: 'create' }), {
+            by,
+            agent,
+            needsOwner: !!body.needsOwner,
+            sessionId: body.sessionId,
+          });
           return { task: formatTaskForApi(data, t) };
         });
         if (result) send(res, 201, result);
@@ -670,9 +677,10 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
               by,
               agent,
               needsOwner: !!body.needsOwner,
+              sessionId: body.sessionId,
               skipNeedsOwnerNotif: hasComment ? true : !!body.skipNeedsOwnerNotif,
               skipStatusNotif: hasComment ? Boolean(body.skipStatusNotif || willCommentNotify) : !!body.skipStatusNotif,
-              ...(hasComment ? { snippet: trimmedComment } : {}),
+              ...(hasComment ? { comment: trimmedComment, snippet: trimmedComment } : {}),
             });
             const addedNotifs = (data.notifs || []).slice(0, (data.notifs || []).length - notifsBeforePatch);
             const statusFoldedComment =
