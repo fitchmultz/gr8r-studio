@@ -137,7 +137,8 @@ function commentWillPushNotif(data, taskAssignee, { by, agent, needsOwner, text 
   const isExternal = Boolean(agent) || by !== data.me;
   if (!isExternal) return false;
   if (mentionsWorkspaceOwner(data, text)) return data.notifPrefs?.push_mention !== false;
-  return data.notifPrefs?.push_comment !== false && (Boolean(agent) || taskAssignee === data.me);
+  if (agent) return false;
+  return data.notifPrefs?.push_comment !== false && taskAssignee === data.me;
 }
 
 function parseJsonBody(raw) {
@@ -275,11 +276,11 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
       }
       const draft = structuredClone(cur.state);
       const prevCounts = blobRefCounts(cur.state?.data);
-      const { rekeyed } = applyWorkspacePatch(draft, body.patch);
+      const { rekeyed, reconciled } = applyWorkspacePatch(draft, body.patch);
       const { changed: blobSanitized, droppedFiles } = sanitizeStateBlobs(draft.data, prevCounts, hasBlob);
-      const merged = baseRev !== cur.rev || rekeyed || blobSanitized;
-      const committed = commitState(draft);
       const lite = url.searchParams.get('lite') === '1';
+      const merged = baseRev !== cur.rev || rekeyed || blobSanitized || (!lite && Boolean(reconciled));
+      const committed = commitState(draft);
       const deltas = lite && !merged ? changesSince(baseRev)?.deltas : undefined;
       return send(res, 200, {
         rev: committed.rev,
@@ -318,7 +319,8 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
     if (segments.length === 1 && segments[0] === 'search' && method === 'GET') {
       const { rev, state } = readView();
       const q = url.searchParams.get('q') || '';
-      const r = searchWorkspace(state.data, q);
+      const limit = url.searchParams.has('limit') ? Math.max(1, Number(url.searchParams.get('limit')) || 30) : null;
+      const r = searchWorkspace(state.data, q, { limit });
       return send(res, 200, {
         rev,
         query: q,
@@ -596,11 +598,17 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
                 by,
                 agent,
                 needsOwner: !!(item.needsOwner ?? body.needsOwner),
+                sessionId: item.sessionId ?? body.sessionId,
               }),
             );
             return { tasks: created.map(t => formatTaskForApi(data, t)) };
           }
-          const t = createTask(data, mapApiTaskInput(body, { mode: 'create' }), { by, agent, needsOwner: !!body.needsOwner });
+          const t = createTask(data, mapApiTaskInput(body, { mode: 'create' }), {
+            by,
+            agent,
+            needsOwner: !!body.needsOwner,
+            sessionId: body.sessionId,
+          });
           return { task: formatTaskForApi(data, t) };
         });
         if (result) send(res, 201, result);
@@ -670,9 +678,10 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
               by,
               agent,
               needsOwner: !!body.needsOwner,
+              sessionId: body.sessionId,
               skipNeedsOwnerNotif: hasComment ? true : !!body.skipNeedsOwnerNotif,
               skipStatusNotif: hasComment ? Boolean(body.skipStatusNotif || willCommentNotify) : !!body.skipStatusNotif,
-              ...(hasComment ? { snippet: trimmedComment } : {}),
+              ...(hasComment ? { comment: trimmedComment, snippet: trimmedComment } : {}),
             });
             const addedNotifs = (data.notifs || []).slice(0, (data.notifs || []).length - notifsBeforePatch);
             const statusFoldedComment =

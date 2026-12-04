@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
-import { queryInbox } from '../src/core/domain.js';
+import { MAX_SUMMARY_CHARS, queryInbox } from '../src/core/domain.js';
 
 const tables = ['projects', 'tasks', 'comments', 'docs', 'files', 'activity', 'notifs'];
 const feeds = ['activity', 'notifs'];
@@ -13,8 +13,6 @@ const LITE_NOTIFS_LIMIT = 400;
 // Matches LITE_ACTIVITY_LIMIT (200 rows per "Load older" step, ~11 inbox viewports) and `/api/activity`'s 500-row HTTP page cap.
 export const FEED_PAGE_SIZE = 200;
 export const MAX_FEED_PAGE_SIZE = 500;
-// CLI `gr8r inbox` clips table rows at 120 chars and Web Inbox renders a 1-line `.trunc` preview; 240 (2x CLI width) avoids duplicating 4.5 KB comment bodies across 2,919 rows.
-const MAX_NOTIF_SNIPPET = 240;
 // Measured on m1-mbp: 7,928 revisions across 21 days (15.7/hr avg, 266/hr peak burst); 4,000 covers ~10 days of normal sync or 15h of continuous peak agent bursts.
 const REV_LOG_WINDOW = 4000;
 
@@ -135,7 +133,7 @@ export class SqliteWorkspaceStore {
 
   commit(state, previous, { rev = previous.rev + 1, isFullSync = false, verify = false } = {}) {
     for (const n of state?.data.notifs || [])
-      if (typeof n.snippet === 'string' && n.snippet.length > MAX_NOTIF_SNIPPET) n.snippet = n.snippet.slice(0, MAX_NOTIF_SNIPPET);
+      if (typeof n.snippet === 'string' && n.snippet.length > MAX_SUMMARY_CHARS) n.snippet = n.snippet.slice(0, MAX_SUMMARY_CHARS);
     const delta = { upserts: {}, deletes: {} };
     const db = this.db;
     db.exec('BEGIN IMMEDIATE');

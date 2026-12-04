@@ -1,7 +1,7 @@
 /* Pure DOM-free workspace domain rules shared by browser actions and server API. */
 import { LABELS, PCOLORS, PICONS, PR, PSTAT, ST, STATUSES, TEAMS_SEED, isClosedStatus } from './constants.js';
-import { addD, dOff, diffD, formatDateWith, isIsoDate, iso, parse, todayDate, uid } from './dates.js';
-import { htmlToMarkdown, markdownToHtml, stripHtml } from './markdown.js';
+import { addD, dOff, diffD, formatDateWith, isIsoDate, iso, minsAgo, parse, todayDate, uid } from './dates.js';
+import { htmlToMarkdown, markdownToHtml, normalizeDescriptionMarkdown, stripHtml, stripMarkdownCodeAndComments } from './markdown.js';
 import { seed } from '../data/seed.js';
 
 export class DomainError extends Error {
@@ -29,6 +29,12 @@ export const DEFAULT_PREFS = {
 };
 
 export const RECUR_DAYS = { Daily: 1, Weekly: 7, 'Every 2 weeks': 14, Monthly: 30 };
+// Measured across 42 completed agent claims on m1-mbp: p50 = 39.7m, p95 = 164.6m, max = 175.8m (2.93h),
+// vs orphaned claims (e.g. ABR-203 at 73.3h). 4h clears abandoned claims same-day without expiring real runs.
+export const DEFAULT_CLAIM_TTL_MS = 4 * 60 * 60 * 1000;
+// CLI `gr8r inbox` truncates table snippets at 120 chars and Web Inbox/Home render a 1-line `.trunc` summary;
+// 240 (2x CLI width) preserves 1-line summaries while preventing 4.5 KB comment bloat across 2,919 notif rows.
+export const MAX_SUMMARY_CHARS = 240;
 
 export function createDefaultState(now = Date.now()) {
   return {
@@ -56,8 +62,18 @@ export const childrenOfTask = (data, tid) => data.tasks.filter(t => !t.archived 
 export const isTaskOverdue = (t, now = Date.now()) => !!(t.due && !isClosedStatus(t.status) && diffD(parse(t.due), todayDate(now)) < 0);
 export const openDepsOfTask = (data, t) => (t.deps || []).map(id => findTask(data, id)).filter(d => d && !d.archived && !isClosedStatus(d.status));
 export const isTaskBlocked = (data, t) => openDepsOfTask(data, t).length > 0;
-export const isTaskReady = (data, t) =>
-  !!t && !t.archived && !findProject(data, t.project)?.archived && (t.status === 'backlog' || t.status === 'todo') && !t.claimedBy && !isTaskBlocked(data, t);
+export const isClaimActive = (task, now = Date.now()) => {
+  if (!task?.claimedBy) return false;
+  const expiresAt = task.claimExpiresAt ?? (typeof task.claimedAt === 'number' ? task.claimedAt + DEFAULT_CLAIM_TTL_MS : 0);
+  return expiresAt ? expiresAt > now : true;
+};
+export const isTaskReady = (data, t, now = Date.now()) =>
+  !!t &&
+  !t.archived &&
+  !findProject(data, t.project)?.archived &&
+  (t.status === 'backlog' || t.status === 'todo') &&
+  !isClaimActive(t, now) &&
+  !isTaskBlocked(data, t);
 
 export function projectProgress(data, pid) {
   const active = tasksOfProject(data, pid).filter(t => t.status !== 'canceled');
@@ -336,12 +352,15 @@ function validateRecur(val) {
   if (!RECUR_DAYS[val]) throw new DomainError(`Invalid recur "${val}". Expected one of: ${Object.keys(RECUR_DAYS).join(', ')}`);
   return val;
 }
-function resolveDepIds(data, projectId, selfId, deps) {
+function resolveDepIds(data, projectId, deps, creating) {
   if (!Array.isArray(deps)) throw new DomainError('deps must be an array');
   const out = [];
   for (const ref of deps) {
-    const dep = requireTask(data, ref, { includeArchived: false });
-    if (selfId && dep.id === selfId) throw new DomainError('A task cannot depend on itself');
+    const key = String(ref?.id ?? ref ?? '').trim();
+    const dep =
+      creating && (key === creating.id || key.toUpperCase() === String(creating.key).toUpperCase())
+        ? creating
+        : requireTask(data, ref, { includeArchived: false });
     if (projectId && dep.project !== projectId) throw new DomainError(`Dependency ${dep.key} belongs to a different project`);
     if (!out.includes(dep.id)) out.push(dep.id);
   }
@@ -357,6 +376,57 @@ function activeProjectDeps(data, projectId, deps = [], selfId = null) {
     }
   }
   return out;
+}
+
+// An edge creates a cycle if its dependency already reaches the dependent task.
+function dependencyCycle(tasks, task, dependencyId) {
+  const pending = [dependencyId];
+  const from = new Map([[dependencyId, null]]);
+  while (pending.length) {
+    const id = pending.pop();
+    if (id === task.id) {
+      const path = [task.key];
+      for (let prev = from.get(id); prev != null; prev = from.get(prev)) path.push(tasks.get(prev)?.key || prev);
+      return [task.key, ...path.reverse()];
+    }
+    const dep = tasks.get(id);
+    if (!dep || dep.archived || dep.project !== task.project) continue;
+    for (const next of dep.deps || []) {
+      if (from.has(next)) continue;
+      from.set(next, id);
+      pending.push(next);
+    }
+  }
+  return null;
+}
+
+function assertAcyclicDeps(data, task) {
+  const tasks = new Map(data.tasks.map(t => [t.id, t]));
+  for (const dep of task.deps) {
+    const cycle = dependencyCycle(tasks, task, dep);
+    if (cycle) throw new DomainError(`Dependency cycle detected: ${cycle.join(' -> ')}`);
+  }
+}
+
+function dropDependencyCycles(tasks, previousDeps) {
+  const graph = new Map(tasks.map(t => [t.id, { ...t, deps: [] }]));
+  // Keep existing edges ahead of edges from the incoming patch.
+  for (const existing of [true, false]) {
+    for (const t of tasks) {
+      const node = graph.get(t.id);
+      for (const dep of t.deps) {
+        if (Boolean(previousDeps.get(t.id)?.has(dep)) === existing && !dependencyCycle(graph, node, dep)) node.deps.push(dep);
+      }
+    }
+  }
+  let changed = false;
+  for (const t of tasks) {
+    const accepted = new Set(graph.get(t.id).deps);
+    if (accepted.size === t.deps.length) continue;
+    t.deps = t.deps.filter(dep => accepted.has(dep));
+    changed = true;
+  }
+  return changed;
 }
 
 export function isDescendantTask(data, candidateId, ancestorId) {
@@ -396,10 +466,40 @@ function activeProjectParent(data, projectId, rawParentId, selfId = null) {
 }
 
 function resolveDescInput(fields) {
-  if (fields.descHtml !== undefined) return String(fields.descHtml ?? '');
-  if (fields.descMarkdown !== undefined) return markdownToHtml(fields.descMarkdown);
-  if (fields.desc !== undefined) return String(fields.desc ?? '');
+  if (fields.descMd !== undefined) return String(fields.descMd ?? '');
+  if (fields.descHtml !== undefined) return htmlToMarkdown(fields.descHtml);
+  if (fields.descMarkdown !== undefined) return String(fields.descMarkdown ?? '');
+  if (fields.description !== undefined) return normalizeDescriptionMarkdown(fields.description);
+  if (fields.desc !== undefined) return normalizeDescriptionMarkdown(fields.desc);
   return undefined;
+}
+
+const taskDescription = task => (task.descMd == null ? htmlToMarkdown(task.desc) : String(task.descMd));
+const discoveredFromId = (data, ref) => resolveTask(data, ref?.id ?? ref)?.id ?? null;
+const RECEIPT_FIELDS = ['summary', 'commit', 'pr', 'verified', 'sessionId', 'agent', 'at'];
+const RECEIPT_SHORTCUTS = ['commit', 'pr', 'verified', 'sessionId'];
+
+function resolveTaskReceipt(previous, input, { completed, comment, agent, sessionId, now }) {
+  const receipt = input.receipt;
+  if (receipt != null && !isPlainObject(receipt)) throw new DomainError('receipt must be an object');
+  const shortcuts = RECEIPT_SHORTCUTS.filter(key => input[key] !== undefined);
+  const summary = String(comment ?? '')
+    .trim()
+    .split(/\r?\n/, 1)[0]
+    .slice(0, MAX_SUMMARY_CHARS);
+  if (!receipt && !shortcuts.length && !(completed && summary)) return receipt === null ? null : undefined;
+  const next = { ...(receipt !== null ? previous : null) };
+  for (const key of shortcuts) next[key] = input[key];
+  for (const key of RECEIPT_FIELDS) {
+    if (receipt?.[key] !== undefined) next[key] = receipt[key];
+  }
+  if (completed) {
+    next.at = now;
+    if (receipt?.agent ?? agent) next.agent = receipt?.agent ?? agent;
+    if (next.sessionId == null && sessionId) next.sessionId = sessionId;
+    if (receipt?.summary === undefined && summary) next.summary = summary;
+  }
+  return next;
 }
 
 export function normalizeAgentName(raw) {
@@ -409,14 +509,34 @@ export function normalizeAgentName(raw) {
   return s;
 }
 
+const releasesClaim = status => status === 'review' || isClosedStatus(status);
+
+function clearClaim(task, agent = null, previousClaim = task.claimedBy) {
+  const hadClaim = Boolean(task.claimedBy || task.claimedAt != null || task.claimedSessionId != null || task.claimExpiresAt != null);
+  const lastAgent = previousClaim || agent || task.lastAgent;
+  const changed = hadClaim || lastAgent !== task.lastAgent;
+  if (lastAgent) task.lastAgent = lastAgent;
+  if (hadClaim) Object.assign(task, { claimedBy: null, claimedAt: null, claimedSessionId: null, claimExpiresAt: null });
+  return changed;
+}
+
+function setClaim(task, agent, now, sessionId, expiresAt = now + DEFAULT_CLAIM_TTL_MS) {
+  Object.assign(task, {
+    claimedBy: agent,
+    claimedAt: now,
+    claimedSessionId: sessionId == null ? null : String(sessionId).trim() || null,
+    claimExpiresAt: expiresAt,
+  });
+}
+
 /* ---------- live inbox & notifications ---------- */
 export const NOTIF_TYPES = ['blocker', 'mention', 'assign', 'comment', 'update'];
 
 export function mentionsWorkspaceOwner(data, rawText) {
   const np = data.notifPrefs || {};
   if (np.mention_all === false && !np.mention_ws && np.mention_team === false) return false;
-  const stripped = stripCodeAndComments(String(rawText ?? ''));
-  const tokens = [...stripped.matchAll(/(?:^|[^\w])@([a-z0-9._-]+)/gi)].map(m => m[1].replace(/[._-]+$/, '').toLowerCase()).filter(Boolean);
+  const stripped = stripMarkdownCodeAndComments(rawText);
+  const tokens = [...stripped.matchAll(/(?:^|[^\w/])@([a-z0-9._-]+)(?![a-z0-9._/-])/gi)].map(m => m[1].replace(/[._-]+$/, '').toLowerCase()).filter(Boolean);
   if (!tokens.length) return false;
   const owner = findMember(data, data.me);
   const ownerTokens = new Set(['me', 'owner']);
@@ -456,6 +576,7 @@ export function pushNotif(data, fields = {}, opts = {}) {
   const now = opts.now ?? Date.now();
   const type = NOTIF_TYPES.includes(fields.type) ? fields.type : 'update';
   const agent = normalizeAgentName(fields.agent ?? opts.agent);
+  if (opts.agent && opts.source !== 'github' && type !== 'blocker' && type !== 'mention') return null;
   const by = fields.by !== undefined ? validMemberId(data, fields.by) : null;
   const taskObj = fields.task ? (typeof fields.task === 'object' ? fields.task : findTask(data, fields.task)) : null;
   const projId = fields.project ? (typeof fields.project === 'object' ? fields.project.id : fields.project) : (taskObj?.project ?? null);
@@ -470,7 +591,8 @@ export function pushNotif(data, fields = {}, opts = {}) {
     text: String(fields.text ?? ''),
     snippet: String(fields.snippet ?? '')
       .replace(/\s+/g, ' ')
-      .trim(),
+      .trim()
+      .slice(0, MAX_SUMMARY_CHARS),
     at: now,
     read: !!fields.read,
   };
@@ -546,6 +668,47 @@ export function deleteNotif(data, notifId) {
 }
 
 /* ---------- activity ---------- */
+// Early releases stored minutes ago for project.last; real workspace timestamps are epoch milliseconds.
+const hasProjectTimestamp = last => Number.isFinite(last) && last >= 1e12;
+
+function touchProject(data, projectId, now) {
+  const project = findProject(data, projectId);
+  if (!project || !Number.isFinite(now)) return false;
+  const next = hasProjectTimestamp(project.last) ? Math.max(project.last, now) : now;
+  if (project.last === next) return false;
+  project.last = next;
+  return true;
+}
+
+export function projectLastAt(data, project, now = Date.now()) {
+  if (hasProjectTimestamp(project.last)) return project.last;
+  let last = 0;
+  for (const t of data.tasks) {
+    if (t.project === project.id && !t.archived) last = Math.max(last, t.updated || t.created || 0);
+  }
+  for (const doc of data.docs || []) {
+    if (doc.project === project.id) last = Math.max(last, doc.updated || doc.created || 0);
+  }
+  return last || (Number.isFinite(project.last) && project.last > 0 ? Math.max(0, minsAgo(project.last, now)) : 0);
+}
+
+export function sortProjects(data, projects, sort = 'recent', now = Date.now()) {
+  const key =
+    sort === 'name'
+      ? p => p.name
+      : sort === 'due'
+        ? p => p.due || '9999-12-31'
+        : sort === 'progress'
+          ? p => -projectProgress(data, p.id)
+          : p => -projectLastAt(data, p, now);
+  return [...projects].sort((a, b) => (key(a) > key(b) ? 1 : key(a) < key(b) ? -1 : 0));
+}
+
+function touchTask(data, task, now) {
+  task.updated = now;
+  touchProject(data, task.project, now);
+}
+
 export function logActivity(data, verb, task = null, extra = '', opts = {}) {
   const now = opts.now ?? Date.now();
   const by = opts.by ?? data.me;
@@ -562,7 +725,8 @@ export function logActivity(data, verb, task = null, extra = '', opts = {}) {
     extra,
   };
   data.activity.unshift(entry);
-  if (task) task.updated = now;
+  if (task) touchTask(data, task, now);
+  else if (project) touchProject(data, project, now);
 }
 
 /* ---------- projects ---------- */
@@ -626,7 +790,7 @@ export function createProject(data, fields = {}, opts = {}) {
     desc: String(fields.desc ?? '').trim() || 'No description yet.',
     milestones,
     seq: typeof fields.seq === 'number' ? fields.seq : 200,
-    last: 0,
+    last: now,
   };
   data.projects.push(p);
   data.projOrder = [p.id, ...(data.projOrder || []).filter(id => id !== p.id)];
@@ -722,10 +886,7 @@ export function updateProject(data, projectOrRef, patch = {}, opts = {}) {
     p.archivedAt = p.archived ? now : null;
     if (p.archived) {
       for (const t of data.tasks) {
-        if (t.project === p.id && (t.claimedBy || t.claimedAt)) {
-          t.claimedBy = null;
-          t.claimedAt = null;
-        }
+        if (t.project === p.id) clearClaim(t);
       }
     }
   }
@@ -1204,7 +1365,59 @@ export function normalizeTaskPrLink(raw) {
   if (state === 'merged' && raw.mergedAtExact) {
     out.mergedAtExact = true;
   }
+  if (raw.source === 'mention') out.source = 'mention';
   return out;
+}
+
+const pullRequestKey = (repo, number) => `${repo.toLowerCase()}#${number}`;
+
+function* mentionedPullRequests(text) {
+  const urls = /(?<![\w/:.])https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)(?![\w-])/gi;
+  for (const [, repo, digits] of String(text ?? '').matchAll(urls)) {
+    const number = Number(digits);
+    yield { key: pullRequestKey(repo, number), repo, number };
+  }
+}
+
+function attachMentionedPullRequests(task, text) {
+  const prs = Array.isArray(task.prs) ? task.prs : [];
+  const linked = new Set(prs.map(pr => pullRequestKey(pr.repo, pr.number)));
+  const previousCount = prs.length;
+  for (const { key, repo, number } of mentionedPullRequests(text)) {
+    if (linked.has(key)) continue;
+    const link = normalizeTaskPrLink({ repo, number, state: task.status === 'done' ? 'merged' : 'open', closing: false, source: 'mention' });
+    if (!link) continue;
+    task.prs = prs;
+    prs.push(link);
+    linked.add(key);
+  }
+  return prs.length !== previousCount;
+}
+
+const isMentionStub = link => link?.source === 'mention' && !link.linkedSeq;
+
+function mergeMentionStubs(previous, incoming) {
+  if (!Array.isArray(previous) || !Array.isArray(incoming) || !incoming.some(isMentionStub)) return incoming;
+  // Browser comments can generate a stub while GitHub sync adds metadata for the same PR.
+  const merged = new Map(incoming.map(link => [pullRequestKey(link.repo, link.number), link]));
+  for (const pr of previous) {
+    const key = pullRequestKey(pr.repo, pr.number);
+    const next = merged.get(key);
+    if (!next) merged.set(key, pr);
+    else if ((isMentionStub(next) && !isMentionStub(pr)) || pr.updatedAt > next.updatedAt) {
+      merged.set(key, next.source === 'mention' ? { ...pr, source: 'mention' } : pr);
+    }
+  }
+  return [...merged.values()];
+}
+
+function reconcileTaskDescription(t, legacyHtml = false) {
+  const md = legacyHtml ? htmlToMarkdown(t.desc) : taskDescription(t);
+  const html = markdownToHtml(md);
+  const changed = t.descMd !== md || t.desc !== html;
+  t.descMd = md;
+  t.desc = html;
+  return attachMentionedPullRequests(t, md) || changed;
 }
 
 export function createTask(data, fields = {}, opts = {}) {
@@ -1225,12 +1438,22 @@ export function createTask(data, fields = {}, opts = {}) {
   const recur = validateRecur(fields.recur);
   const subtasks = Array.isArray(fields.subtasks) ? fields.subtasks.map(s => normalizeSubtaskInput(data, s)) : [];
   const prs = Array.isArray(fields.prs) ? fields.prs.map(normalizeTaskPrLink).filter(Boolean) : [];
-  const deps = fields.deps ? resolveDepIds(data, p.id, fields.id, fields.deps) : [];
+  const id = fields.id || uid('t');
+  const candidate = { id, key: fields.key ?? findTask(data, id)?.key ?? id, project: p.id };
+  const deps = fields.deps !== undefined ? resolveDepIds(data, p.id, fields.deps, candidate) : [];
+  if (deps.length) assertAcyclicDeps(data, { ...candidate, deps });
   const parent = fields.parent !== undefined ? resolveParentId(data, p.id, fields.id, fields.parent) : null;
-  const desc = resolveDescInput(fields) ?? '';
+  const descMd = resolveDescInput(fields) ?? '';
+  const receipt = resolveTaskReceipt(null, fields, {
+    completed: status === 'done',
+    comment: fields.comment ?? opts.comment,
+    agent,
+    sessionId: opts.sessionId,
+    now,
+  });
   const maxO = Math.max(0, ...data.tasks.map(t => t.order || 0));
   const t = {
-    id: fields.id || uid('t'),
+    id,
     key: fields.key || nextTaskKey(data, p),
     project: p.id,
     parent,
@@ -1245,7 +1468,10 @@ export function createTask(data, fields = {}, opts = {}) {
     prs,
     attachments: Array.isArray(fields.attachments) ? fields.attachments : [],
     deps,
-    desc,
+    descMd,
+    desc: markdownToHtml(descMd),
+    ...(fields.discoveredFrom !== undefined ? { discoveredFrom: discoveredFromId(data, fields.discoveredFrom) } : {}),
+    ...(receipt !== undefined ? { receipt } : {}),
     estimate: fields.estimate != null && fields.estimate !== '' ? String(fields.estimate) : null,
     created: fields.created ?? now,
     updated: fields.updated ?? now,
@@ -1258,22 +1484,20 @@ export function createTask(data, fields = {}, opts = {}) {
   if (status === 'canceled') t.canceledAt = fields.canceledAt ?? now;
   if (fields.canceledAt === null) t.canceledAt = null;
   const initClaim = normalizeAgentName(fields.claimedBy);
-  if (initClaim && !isClosedStatus(status)) {
-    t.claimedBy = initClaim;
-    t.claimedAt = fields.claimedAt ?? now;
-  }
+  if (initClaim && !releasesClaim(status)) setClaim(t, initClaim, fields.claimedAt ?? now, fields.claimedSessionId, fields.claimExpiresAt ?? undefined);
+  attachMentionedPullRequests(t, descMd);
+  attachMentionedPullRequests(t, fields.comment ?? opts.comment);
   data.tasks.push(t);
   logActivity(data, 'created', t, '', { by, agent, now });
   const isExternalCreate = Boolean(agent) || by !== data.me;
   if (!opts.skipNotifs) {
     if (opts.needsOwner) {
-      pushNotif(data, { type: 'blocker', by, agent, task: t, text: 'needs your input on', snippet: stripHtml(t.desc) || t.title }, { now });
+      pushNotif(data, { type: 'blocker', by, task: t, text: 'needs your input on', snippet: stripHtml(t.desc) || t.title }, { now, agent });
     } else if (isExternalCreate && !isClosedStatus(status)) {
-      const descMd = htmlToMarkdown(t.desc || '');
       if (data.notifPrefs?.push_mention !== false && descMd && mentionsWorkspaceOwner(data, descMd)) {
-        pushNotif(data, { type: 'mention', by, agent, task: t, text: 'mentioned you in', snippet: stripHtml(t.desc) || t.title }, { now });
+        pushNotif(data, { type: 'mention', by, task: t, text: 'mentioned you in', snippet: stripHtml(t.desc) || t.title }, { now, agent });
       } else if (assignee && assignee === data.me && data.notifPrefs?.assign_self !== false && data.notifPrefs?.push_assign !== false) {
-        pushNotif(data, { type: 'assign', by, agent, task: t, text: 'assigned you', snippet: '' }, { now });
+        pushNotif(data, { type: 'assign', by, task: t, text: 'assigned you', snippet: '' }, { now, agent });
       }
     }
   }
@@ -1311,6 +1535,9 @@ export function duplicateTask(data, taskOrRef, opts = {}) {
       })),
       attachments: clonedAttachments,
       prs: [],
+      receipt: undefined,
+      discoveredFrom: undefined,
+      descMd: taskDescription(src),
       deps: opts.deps !== undefined ? opts.deps : activeProjectDeps(data, targetProject.id, src.deps, src.id),
       parent: opts.parent !== undefined ? opts.parent : targetProject.id === src.project ? activeProjectParent(data, targetProject.id, src.parent, null) : null,
       created: now,
@@ -1351,6 +1578,8 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
   const agent = normalizeAgentName(opts.agent);
   const fmt = opts.fmtDate || (s => formatDateWith(s, 'MMM d', false, todayDate(now)));
   const t = requireTask(data, taskOrRef);
+  const previousDescription = taskDescription(t);
+  const comment = rawPatch.comment ?? opts.comment;
   const patch = {};
 
   if (rawPatch.project !== undefined) patch.project = requireProject(data, rawPatch.project).id;
@@ -1389,14 +1618,15 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
     patch.parent = activeProjectParent(data, targetProject, t.parent, t.id);
   }
   if (rawPatch.deps !== undefined || rawPatch.addDeps !== undefined || rawPatch.removeDeps !== undefined) {
-    let next = rawPatch.deps !== undefined ? resolveDepIds(data, targetProject, t.id, rawPatch.deps) : activeProjectDeps(data, targetProject, t.deps, t.id);
+    let next = rawPatch.deps !== undefined ? resolveDepIds(data, targetProject, rawPatch.deps) : activeProjectDeps(data, targetProject, t.deps, t.id);
     if (rawPatch.addDeps !== undefined) {
-      for (const d of resolveDepIds(data, targetProject, t.id, rawPatch.addDeps)) if (!next.includes(d)) next.push(d);
+      for (const d of resolveDepIds(data, targetProject, rawPatch.addDeps)) if (!next.includes(d)) next.push(d);
     }
     if (rawPatch.removeDeps !== undefined) {
       const rm = new Set(rawPatch.removeDeps.map(r => resolveTask(data, r)?.id || String(r).trim()));
       next = next.filter(d => !rm.has(d));
     }
+    assertAcyclicDeps(data, { ...t, project: targetProject, deps: next });
     patch.deps = next;
   }
   if (rawPatch.recur !== undefined) patch.recur = validateRecur(rawPatch.recur);
@@ -1415,19 +1645,31 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
     patch.prs = rawPatch.prs.map(normalizeTaskPrLink).filter(Boolean);
   }
   const resolvedDesc = resolveDescInput(rawPatch);
-  if (resolvedDesc !== undefined) patch.desc = resolvedDesc;
-  else if (rawPatch.appendDesc !== undefined) {
-    const extraHtml = markdownToHtml(rawPatch.appendDesc);
-    if (extraHtml) patch.desc = (t.desc || '') + extraHtml;
+  if (resolvedDesc !== undefined) patch.descMd = resolvedDesc;
+  else if (String(rawPatch.appendDesc ?? '').trim()) {
+    const separator = !previousDescription || /\n[ \t]*\r?\n$/.test(previousDescription) ? '' : previousDescription.endsWith('\n') ? '\n' : '\n\n';
+    patch.descMd = previousDescription + separator + rawPatch.appendDesc;
   }
+  if (patch.descMd !== undefined) patch.desc = markdownToHtml(patch.descMd);
+  if (rawPatch.discoveredFrom !== undefined) patch.discoveredFrom = discoveredFromId(data, rawPatch.discoveredFrom);
   if (rawPatch.archived !== undefined) patch.archived = !!rawPatch.archived;
   if (rawPatch.status !== undefined) patch.status = validateStatus(rawPatch.status);
+  const reopening = t.status === 'done' && patch.status !== undefined && patch.status !== 'done';
+  const receipt = resolveTaskReceipt(reopening ? null : t.receipt, rawPatch, {
+    completed: patch.status === 'done' && t.status !== 'done',
+    comment,
+    agent: agent || t.claimedBy,
+    sessionId: opts.sessionId ?? t.claimedSessionId,
+    now,
+  });
+  if (receipt !== undefined) patch.receipt = receipt;
+  else if (reopening) patch.receipt = null;
   if (rawPatch.claimedBy !== undefined) {
     const nextClaim = normalizeAgentName(rawPatch.claimedBy);
     const nextStatus = patch.status ?? t.status;
     const nextArchived = patch.archived ?? !!t.archived;
-    if (nextClaim && (nextArchived || isClosedStatus(nextStatus) || findProject(data, patch.project ?? t.project)?.archived)) {
-      throw new DomainError(`Cannot claim closed or archived task ${t.key}`, 409);
+    if (nextClaim && (nextArchived || releasesClaim(nextStatus) || findProject(data, targetProject)?.archived)) {
+      throw new DomainError(`Cannot claim task ${t.key} in ${nextArchived || findProject(data, targetProject)?.archived ? 'archived' : nextStatus} state`, 409);
     }
     patch.claimedBy = nextClaim;
   }
@@ -1445,10 +1687,8 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
     changed = true;
     t[k] = nv;
     if (k === 'status') {
-      if ((isClosedStatus(nv) || nv === 'backlog' || nv === 'todo') && rawPatch.claimedBy === undefined) {
-        t.claimedBy = null;
-        t.claimedAt = null;
-      }
+      if (releasesClaim(nv)) clearClaim(t, agent);
+      else if ((nv === 'backlog' || nv === 'todo') && rawPatch.claimedBy === undefined) clearClaim(t);
       if (nv === 'done') {
         t.completedAt = now;
         t.canceledAt = null;
@@ -1467,11 +1707,15 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
       }
       if (isExternalActor && data.notifPrefs?.assign_status !== false && !opts.needsOwner && !opts.skipStatusNotif) {
         if (nv === 'review') {
-          pushNotif(data, { type: 'update', by, agent, task: t, text: 'moved to In Review:', snippet: opts.snippet || 'Ready for review' }, { now });
+          pushNotif(
+            data,
+            { type: 'update', by, task: t, text: 'moved to In Review:', snippet: opts.snippet || 'Ready for review' },
+            { now, agent, source: opts.source },
+          );
         } else if (nv === 'done') {
-          pushNotif(data, { type: 'update', by, agent, task: t, text: 'completed', snippet: opts.snippet || '' }, { now });
+          pushNotif(data, { type: 'update', by, task: t, text: 'completed', snippet: opts.snippet || '' }, { now, agent, source: opts.source });
         } else if (nv === 'canceled') {
-          pushNotif(data, { type: 'update', by, agent, task: t, text: 'canceled', snippet: opts.snippet || '' }, { now });
+          pushNotif(data, { type: 'update', by, task: t, text: 'canceled', snippet: opts.snippet || '' }, { now, agent, source: opts.source });
         }
       }
       if (nv === 'done' && t.recur && t.due) {
@@ -1500,6 +1744,9 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
             claimedAt: null,
             attachments: [],
             prs: [],
+            receipt: undefined,
+            discoveredFrom: undefined,
+            descMd: taskDescription(t),
           },
           { by, agent, now, skipNotifs: true },
         );
@@ -1509,7 +1756,11 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
         messages.push(`Next “${t.title}” scheduled for ${fmt(nd)}`);
       }
     } else if (k === 'claimedBy') {
-      t.claimedAt = nv ? now : null;
+      if (nv) setClaim(t, nv, now, rawPatch.claimedSessionId ?? opts.sessionId);
+      else {
+        t.claimedBy = old;
+        clearClaim(t, agent);
+      }
       logActivity(data, nv ? 'claimed' : 'released', t, nv ? `(${nv})` : '', { by, agent: nv || agent, now });
     } else if (k === 'assignee') {
       logActivity(data, 'assigned', t, nv ? `to ${findMember(data, nv)?.name}` : '(unassigned)', { by, agent, now });
@@ -1522,20 +1773,17 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
         data.notifPrefs?.push_assign !== false &&
         !opts.needsOwner
       ) {
-        pushNotif(data, { type: 'assign', by, agent, task: t, text: 'assigned you', snippet: '' }, { now });
+        pushNotif(data, { type: 'assign', by, task: t, text: 'assigned you', snippet: '' }, { now, agent });
       }
-    } else if (k === 'desc') {
-      const prevMd = htmlToMarkdown(old || '');
-      const nextMd = htmlToMarkdown(nv || '');
-      const nextPlain = stripHtml(nv || '');
+    } else if (k === 'descMd') {
       if (
         isExternalActor &&
         !opts.needsOwner &&
         data.notifPrefs?.push_mention !== false &&
-        !mentionsWorkspaceOwner(data, prevMd) &&
-        mentionsWorkspaceOwner(data, nextMd)
+        !mentionsWorkspaceOwner(data, previousDescription) &&
+        mentionsWorkspaceOwner(data, nv)
       ) {
-        pushNotif(data, { type: 'mention', by, agent, task: t, text: 'mentioned you in', snippet: nextPlain }, { now });
+        pushNotif(data, { type: 'mention', by, task: t, text: 'mentioned you in', snippet: stripHtml(patch.desc) }, { now, agent });
       }
     } else if (k === 'priority') logActivity(data, 'changed priority of', t, `to ${PR[nv].name}`, { by, agent, now });
     else if (k === 'due') logActivity(data, 'changed due date of', t, nv ? `to ${fmt(nv)}` : '(cleared)', { by, agent, now });
@@ -1568,8 +1816,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
     else if (k === 'archived') {
       t.archivedAt = nv ? now : null;
       if (nv) {
-        t.claimedBy = null;
-        t.claimedAt = null;
+        clearClaim(t, agent);
         for (const other of data.tasks) {
           if (other.id !== t.id) {
             if (other.deps?.includes(t.id)) other.deps = other.deps.filter(d => d !== t.id);
@@ -1581,10 +1828,12 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
       }
       logActivity(data, nv ? 'archived' : 'restored', t, '', { by, agent, now });
     }
-    t.updated = now;
   }
+  if (patch.descMd !== undefined && attachMentionedPullRequests(t, t.descMd)) changed = true;
+  if (comment && attachMentionedPullRequests(t, comment)) changed = true;
+  if (changed) touchTask(data, t, now);
   if (opts.needsOwner && !opts.skipNeedsOwnerNotif) {
-    pushNotif(data, { type: 'blocker', by, agent, task: t, text: 'needs your input on', snippet: opts.snippet || stripHtml(t.desc) || t.title }, { now });
+    pushNotif(data, { type: 'blocker', by, task: t, text: 'needs your input on', snippet: opts.snippet || stripHtml(t.desc) || t.title }, { now, agent });
   }
 
   return { task: t, changed, completed, spawned, messages };
@@ -1595,10 +1844,15 @@ export function claimTask(data, taskOrRef, opts = {}) {
   const by = opts.by ?? data.me;
   const agent = normalizeAgentName(opts.agent);
   if (!agent) throw new DomainError('Agent identifier is required to claim a task');
+  const ttlMs = opts.ttlMs ?? DEFAULT_CLAIM_TTL_MS;
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0 || !Number.isFinite(now + ttlMs)) throw new DomainError('ttlMs must be a positive number of milliseconds');
   const t = requireTask(data, taskOrRef);
   if (t.archived || findProject(data, t.project)?.archived) throw new DomainError(`Cannot claim archived task ${t.key}`, 409);
-  if (opts.status !== undefined && isClosedStatus(validateStatus(opts.status))) {
-    throw new DomainError('Cannot claim a task into a closed status', 400);
+  if (opts.status !== undefined && releasesClaim(validateStatus(opts.status))) {
+    throw new DomainError('Cannot claim a task into review or a closed status');
+  }
+  if (t.status === 'review' && opts.status === undefined) {
+    throw new DomainError(`Cannot claim task ${t.key} in review without changing its status`, 409);
   }
   if (isClosedStatus(t.status) && !opts.force) {
     throw new DomainError(`Cannot claim closed task ${t.key} (${t.status})`, 409);
@@ -1607,10 +1861,12 @@ export function claimTask(data, taskOrRef, opts = {}) {
   if (openDeps.length && !opts.force) {
     throw new DomainError(`Task ${t.key} is blocked by ${openDeps.map(d => d.key).join(', ')}; pass --force to claim anyway`, 409);
   }
-  if (t.claimedBy && t.claimedBy !== agent && !opts.force) {
-    throw new DomainError(`Task ${t.key} is already claimed by ${t.claimedBy}`, 409);
+  const prevClaim = isClaimActive(t, now) ? t.claimedBy : null;
+  if (prevClaim && prevClaim !== agent && !opts.force) {
+    throw new DomainError(`Task ${t.key} is already claimed by ${prevClaim}`, 409);
   }
-  const prevClaim = t.claimedBy || null;
+  const sessionId = opts.sessionId === undefined && prevClaim === agent ? (t.claimedSessionId ?? null) : String(opts.sessionId ?? '').trim() || null;
+  const sameClaim = prevClaim === agent && sessionId === (t.claimedSessionId ?? null) && !opts.force;
   const patch = {};
   if (opts.status !== undefined) {
     patch.status = opts.status;
@@ -1623,16 +1879,10 @@ export function claimTask(data, taskOrRef, opts = {}) {
   } else if (!t.assignee) {
     patch.assignee = validMemberId(data, by) || data.me;
   }
-  if (prevClaim === agent && !opts.force && !Object.keys(patch).length) {
-    return t;
-  }
   const patchRes = Object.keys(patch).length ? applyTaskPatch(data, t, patch, { by, agent, now, skipAssignNotif: autoAssigned }) : { changed: false };
-  if (prevClaim === agent && !opts.force && !patchRes.changed) {
-    return t;
-  }
-  t.claimedBy = agent;
-  t.claimedAt = now;
-  t.updated = now;
+  if (sameClaim && !patchRes.changed && t.claimExpiresAt) return t;
+  setClaim(t, agent, now, sessionId, now + ttlMs);
+  touchTask(data, t, now);
   if (prevClaim !== agent) {
     logActivity(data, prevClaim ? 'reclaimed' : 'claimed', t, prevClaim ? `from ${prevClaim}` : `(${agent})`, { by, agent, now });
   }
@@ -1645,13 +1895,11 @@ export function releaseTask(data, taskOrRef, opts = {}) {
   const agent = normalizeAgentName(opts.agent);
   const t = requireTask(data, taskOrRef);
   const prevClaim = t.claimedBy || null;
-  t.claimedBy = null;
-  t.claimedAt = null;
   if (opts.status !== undefined) {
     applyTaskPatch(data, t, { status: opts.status }, { by, agent, now });
   }
+  clearClaim(t);
   if (prevClaim) {
-    t.updated = now;
     logActivity(data, 'released', t, `(${prevClaim})`, { by, agent, now });
   }
   return t;
@@ -1671,6 +1919,7 @@ export function deleteTasks(data, idsOrRefs) {
   data.tasks.forEach(t => {
     t.deps = (t.deps || []).filter(d => !set.has(d));
     if (t.parent && set.has(t.parent)) t.parent = null;
+    if (t.discoveredFrom && set.has(t.discoveredFrom)) t.discoveredFrom = null;
   });
   data.comments = data.comments.filter(c => !set.has(c.task));
   if (data.files) {
@@ -1706,7 +1955,7 @@ export function updateSubtask(data, taskOrRef, subRef, patch = {}, opts = {}) {
     if (!v) throw new DomainError('Subtask title cannot be empty');
     if (v !== s.title) {
       s.title = v;
-      t.updated = now;
+      touchTask(data, t, now);
     }
   }
   if (patch.done !== undefined && !!patch.done !== !!s.done) {
@@ -1729,7 +1978,7 @@ export function updateSubtask(data, taskOrRef, subRef, patch = {}, opts = {}) {
   }
   if (patch.note !== undefined) {
     s.note = String(patch.note ?? '');
-    t.updated = now;
+    touchTask(data, t, now);
   }
   return s;
 }
@@ -1739,7 +1988,7 @@ export function removeSubtask(data, taskOrRef, subRef, opts = {}) {
   const t = requireTask(data, taskOrRef);
   const s = requireSubtask(t, subRef);
   t.subtasks = t.subtasks.filter(x => x.id !== s.id);
-  t.updated = now;
+  touchTask(data, t, now);
   return s;
 }
 
@@ -1770,13 +2019,18 @@ export function promoteSubtask(data, taskOrRef, subRef, opts = {}) {
 }
 
 /* ---------- comments ---------- */
+function commentText(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) throw new DomainError('Comment text cannot be empty');
+  return text;
+}
+
 export function addComment(data, taskOrRef, text, opts = {}) {
   const now = opts.now ?? Date.now();
   const by = opts.by !== undefined ? resolveMember(data, opts.by) || data.me : data.me;
   const agent = normalizeAgentName(opts.agent);
   const t = requireTask(data, taskOrRef);
-  const txt = String(text ?? '').trim();
-  if (!txt) throw new DomainError('Comment text cannot be empty');
+  const txt = commentText(text);
   const needsOwner = !!opts.needsOwner;
   const c = {
     id: uid('c'),
@@ -1789,18 +2043,48 @@ export function addComment(data, taskOrRef, text, opts = {}) {
     re: {},
   };
   data.comments.push(c);
+  attachMentionedPullRequests(t, txt);
   logActivity(data, 'commented on', t, '', { by, agent, now });
   const isExternal = Boolean(agent) || by !== data.me;
   if (!opts.skipNotif) {
     if (needsOwner) {
-      pushNotif(data, { type: 'blocker', by, agent, task: t, text: 'needs your input on', snippet: txt }, { now });
+      pushNotif(data, { type: 'blocker', by, task: t, text: 'needs your input on', snippet: txt }, { now, agent });
     } else if (isExternal && mentionsWorkspaceOwner(data, txt)) {
       if (data.notifPrefs?.push_mention !== false) {
-        pushNotif(data, { type: 'mention', by, agent, task: t, text: 'mentioned you in', snippet: txt }, { now });
+        pushNotif(data, { type: 'mention', by, task: t, text: 'mentioned you in', snippet: txt }, { now, agent });
       }
     } else if (isExternal && data.notifPrefs?.push_comment !== false && (Boolean(agent) || t.assignee === data.me)) {
-      pushNotif(data, { type: 'comment', by, agent, task: t, text: 'commented on', snippet: txt }, { now });
+      pushNotif(data, { type: 'comment', by, task: t, text: 'commented on', snippet: txt }, { now, agent });
     }
+  }
+  return c;
+}
+
+export function updateComment(data, taskOrRef, commentId, patch = {}, opts = {}) {
+  const t = requireTask(data, taskOrRef);
+  const c = data.comments.find(comment => comment.id === commentId && comment.task === t.id);
+  if (!c) throw new DomainError(`Comment not found: ${commentId}`, 404);
+  const text = patch.text !== undefined ? commentText(patch.text) : c.text;
+  const needsOwner = patch.needsOwner !== undefined ? !!patch.needsOwner : !!c.needsOwner;
+  if (text === c.text && needsOwner === !!c.needsOwner) return c;
+  const now = opts.now ?? Date.now();
+  const by = opts.by !== undefined ? resolveMember(data, opts.by) || data.me : data.me;
+  const agent = normalizeAgentName(opts.agent);
+  const newBlocker = needsOwner && !c.needsOwner;
+  const newMention =
+    !needsOwner &&
+    (agent || by !== data.me) &&
+    data.notifPrefs?.push_mention !== false &&
+    !mentionsWorkspaceOwner(data, c.text) &&
+    mentionsWorkspaceOwner(data, text);
+  c.text = text;
+  c.needsOwner = needsOwner;
+  c.editedAt = now;
+  attachMentionedPullRequests(t, text);
+  logActivity(data, 'edited a comment on', t, '', { by, agent, now });
+  if (!opts.skipNotif && (newBlocker || newMention)) {
+    const type = newBlocker ? 'blocker' : 'mention';
+    pushNotif(data, { type, by, task: t, text: newBlocker ? 'needs your input on' : 'mentioned you in', snippet: text }, { now, agent });
   }
   return c;
 }
@@ -1822,12 +2106,16 @@ export function toggleReaction(data, commentId, emoji, actor = data.me) {
 }
 
 /* ---------- queries & search ---------- */
-export function formatTaskForApi(data, t) {
+export function formatTaskForApi(data, t, now = Date.now()) {
   const p = findProject(data, t.project);
   const parentTask = t.parent ? findTask(data, t.parent) : null;
+  const source = t.discoveredFrom ? findTask(data, t.discoveredFrom) : null;
+  const discoveredFrom = canSeeProject(data, findProject(data, source?.project)) ? source : null;
   const children = childrenOfTask(data, t.id);
   const activeChildren = children.filter(c => c.status !== 'canceled');
   const openDeps = openDepsOfTask(data, t);
+  const description = taskDescription(t);
+  const activeClaim = isClaimActive(t, now);
   return {
     ...t,
     parent: t.parent || null,
@@ -1836,17 +2124,27 @@ export function formatTaskForApi(data, t) {
     childKeys: children.map(c => c.key),
     childCount: activeChildren.length,
     childDoneCount: activeChildren.filter(c => c.status === 'done').length,
-    claimedBy: t.claimedBy || null,
-    claimedAt: t.claimedAt || null,
+    claimedBy: activeClaim ? t.claimedBy : null,
+    claimedAt: activeClaim ? (t.claimedAt ?? null) : null,
+    claimedSessionId: activeClaim ? (t.claimedSessionId ?? null) : null,
+    claimExpiresAt: activeClaim ? (t.claimExpiresAt ?? null) : null,
+    claimExpired: Boolean(t.claimedBy && !activeClaim),
     blocked: openDeps.length > 0,
-    ready: isTaskReady(data, t),
+    ready: isTaskReady(data, t, now),
     openDepKeys: openDeps.map(d => d.key),
     projectKey: p?.key || null,
     projectName: p?.name || null,
     assigneeName: findMember(data, t.assignee)?.name || null,
     depKeys: (t.deps || []).map(id => findTask(data, id)?.key).filter(Boolean),
     blocksKeys: (data.tasks || []).filter(other => !other.archived && (other.deps || []).includes(t.id)).map(other => other.key),
-    descMarkdown: htmlToMarkdown(t.desc),
+    description,
+    descMarkdown: description,
+    discoveredFrom: discoveredFrom?.id ?? null,
+    discoveredFromKey: discoveredFrom?.key ?? null,
+    spawnedTasks: data.tasks
+      .filter(other => other.discoveredFrom === t.id && canSeeProject(data, findProject(data, other.project)))
+      .map(({ id, key, title, status }) => ({ id, key, title, status })),
+    receipt: t.receipt ?? null,
     subtaskDoneCount: (t.subtasks || []).filter(s => s.done).length,
     subtaskCount: (t.subtasks || []).length,
     commentCount: commentsOfTask(data, t.id).length,
@@ -1859,6 +2157,7 @@ export function formatProjectForApi(data, p, now = Date.now()) {
   const canceledCount = ts.filter(t => t.status === 'canceled').length;
   return {
     ...p,
+    last: projectLastAt(data, p, now),
     leadName: findMember(data, p.lead)?.name || null,
     taskCount: ts.length,
     openCount: ts.filter(t => !isClosedStatus(t.status)).length,
@@ -1935,17 +2234,17 @@ export function queryTasks(data, filters = {}, opts = {}) {
   }
   const readyFlag = filters.ready === true || (typeof filters.ready === 'string' && ['1', 'true', 'yes'].includes(filters.ready.trim().toLowerCase()));
   if (readyFlag) {
-    out = out.filter(t => isTaskReady(data, t));
+    out = out.filter(t => isTaskReady(data, t, now));
   }
   if (filters.claimed !== undefined && filters.claimed !== '') {
     const raw = String(filters.claimed).trim();
     const lower = raw.toLowerCase();
     if (['none', 'null', 'false', '0', 'unclaimed'].includes(lower)) {
-      out = out.filter(t => !t.claimedBy);
+      out = out.filter(t => !isClaimActive(t, now));
     } else if (['true', '1', 'any', 'claimed'].includes(lower)) {
-      out = out.filter(t => !!t.claimedBy);
+      out = out.filter(t => isClaimActive(t, now));
     } else {
-      out = out.filter(t => (t.claimedBy || '').toLowerCase().includes(lower));
+      out = out.filter(t => isClaimActive(t, now) && t.claimedBy.toLowerCase().includes(lower));
     }
   }
   if (filters.due) {
@@ -2018,6 +2317,7 @@ export function queryTasks(data, filters = {}, opts = {}) {
 
 export function searchWorkspace(data, query, opts = {}) {
   const actor = opts.actor ?? data.me;
+  const taskLimit = opts.limit === null ? Infinity : (opts.limit ?? 30);
   const q = String(query || '')
     .trim()
     .toLowerCase();
@@ -2029,7 +2329,7 @@ export function searchWorkspace(data, query, opts = {}) {
         t =>
           has(t.title) || has(t.key) || has(stripHtml(t.desc)) || (t.prs || []).some(pr => has(`${pr.repo}#${pr.number}`) || has(pr.title) || has(pr.headRef)),
       )
-      .slice(0, 30),
+      .slice(0, taskLimit),
     projects: visibleProjectsOf(data, actor).filter(p => has(p.name) || has(p.key) || has(p.desc)),
     people: (data.members || []).filter(m => has(m.name) || has(m.email) || has(m.title)),
     files: (data.files || []).filter(f => has(f.name) && canSeeProject(data, findProject(data, f.project), actor)),
@@ -2326,13 +2626,14 @@ export function isWorkspacePatchEmpty(patch) {
   return !isPlainObject(patch) || Object.keys(patch).length === 0;
 }
 
-export function applyWorkspacePatch(targetState, patch) {
+export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {}) {
   if (!isPlainObject(patch)) throw new DomainError('patch must be an object', 400);
   if (!isPlainObject(targetState) || !isPlainObject(targetState.data)) {
     throw new DomainError('Invalid target workspace state', 500);
   }
   const d = targetState.data;
   let rekeyed = false;
+  let reconciled = false;
   const prevDocLoc = new Map((Array.isArray(d.docs) ? d.docs : []).filter(doc => doc?.id).map(doc => [doc.id, `${doc.project}:${doc.slug}`]));
 
   const deletedProjIds = new Set(Array.isArray(patch.projects?.deleted) ? patch.projects.deleted : []);
@@ -2401,7 +2702,7 @@ export function applyWorkspacePatch(targetState, patch) {
           rekeyed = true;
           continue;
         }
-        applyPlainFields(p, pDiff, { monotonicKeys: ['seq'] });
+        applyPlainFields(p, pDiff, { monotonicKeys: ['seq', 'last'] });
         if (d.projects.some(other => other.id !== p.id && other.key?.toUpperCase() === String(p.key || '').toUpperCase())) {
           p.key = makeProjectKey(d, p.name);
           rekeyed = true;
@@ -2451,6 +2752,7 @@ export function applyWorkspacePatch(targetState, patch) {
       const existingIds = patch.tasks.deleted.filter(id => !!findTask(d, id));
       if (existingIds.length) deleteTasks(d, existingIds);
     }
+    const previousDeps = new Map(d.tasks.map(t => [t.id, new Set(t.deps || [])]));
     if (isPlainObject(patch.tasks.updated)) {
       for (const [tid, tDiff] of Object.entries(patch.tasks.updated)) {
         if (UNSAFE_KEYS.has(tid) || !isPlainObject(tDiff)) continue;
@@ -2461,6 +2763,8 @@ export function applyWorkspacePatch(targetState, patch) {
         }
         if (tDiff.fields) {
           if (!isPlainObject(tDiff.fields)) throw new DomainError('Invalid task fields patch', 400);
+          const previousClaim = t.claimedBy;
+          const previousPrs = t.prs;
           const nextProjId = tDiff.fields.set?.project;
           if (nextProjId !== undefined && !findProject(d, nextProjId)) {
             rekeyed = true;
@@ -2473,12 +2777,23 @@ export function applyWorkspacePatch(targetState, patch) {
           } else {
             applyPlainFields(t, tDiff.fields, { monotonicKeys: ['updated'] });
           }
+          if (tDiff.fields.set?.prs !== undefined) {
+            const prs = mergeMentionStubs(previousPrs, t.prs);
+            if (!deepEqual(prs, t.prs)) {
+              t.prs = prs;
+              rekeyed = true;
+            }
+          }
           const patchedStatus = tDiff.fields.set?.status;
-          if ((patchedStatus === 'todo' || patchedStatus === 'backlog') && tDiff.fields.set?.claimedBy === undefined && (t.claimedBy || t.claimedAt)) {
-            t.claimedBy = null;
-            t.claimedAt = null;
+          if (releasesClaim(t.status) && patchedStatus !== undefined) {
+            if (clearClaim(t, null, previousClaim || t.claimedBy)) rekeyed = true;
+          } else if ((patchedStatus === 'todo' || patchedStatus === 'backlog') && tDiff.fields.set?.claimedBy === undefined && clearClaim(t)) {
             rekeyed = true;
           }
+          const deletedFields = Array.isArray(tDiff.fields.deleted) ? tDiff.fields.deleted : [];
+          const descChanged = tDiff.fields.set?.desc !== undefined || deletedFields.includes('desc');
+          const mdChanged = tDiff.fields.set?.descMd !== undefined || deletedFields.includes('descMd');
+          if ((descChanged || mdChanged) && reconcileTaskDescription(t, descChanged && tDiff.fields.set?.descMd === undefined)) reconciled = true;
           const p = findProject(d, t.project);
           if (p && (!t.key || typeof t.key !== 'string' || !t.key.startsWith(p.key + '-') || d.tasks.some(other => other.id !== t.id && other.key === t.key))) {
             t.key = nextTaskKey(d, p);
@@ -2495,6 +2810,7 @@ export function applyWorkspacePatch(targetState, patch) {
             },
           });
         }
+        if (tDiff.fields || tDiff.subtasks) touchProject(d, t.project, tDiff.fields?.set?.updated ?? now);
       }
     }
     if (Array.isArray(patch.tasks.created)) {
@@ -2514,6 +2830,8 @@ export function applyWorkspacePatch(targetState, patch) {
           const num = Number(t.key.slice(p.key.length + 1));
           if (Number.isInteger(num) && num > (p.seq || 200)) p.seq = num;
         }
+        if (reconcileTaskDescription(t)) reconciled = true;
+        touchProject(d, t.project, t.updated ?? t.created ?? now);
         d.tasks.push(t);
       }
     }
@@ -2527,7 +2845,13 @@ export function applyWorkspacePatch(targetState, patch) {
       const nextParent = activeProjectParent(d, t.project, rawParent, t.id);
       if (rawParent !== nextParent) rekeyed = true;
       t.parent = nextParent;
+      if (t.discoveredFrom != null) {
+        const source = discoveredFromId(d, t.discoveredFrom);
+        if (source !== t.discoveredFrom) rekeyed = true;
+        t.discoveredFrom = source;
+      }
     }
+    if (dropDependencyCycles(d.tasks, previousDeps)) rekeyed = true;
   }
 
   // Ensure member references across surviving tasks/projects remain valid if a member was concurrently removed.
@@ -2574,7 +2898,14 @@ export function applyWorkspacePatch(targetState, patch) {
           rekeyed = true;
           continue;
         }
-        if (cDiff.fields) applyPlainFields(c, cDiff.fields);
+        if (cDiff.fields) {
+          applyPlainFields(c, cDiff.fields);
+          const task = findTask(d, c.task);
+          if (task) {
+            if (attachMentionedPullRequests(task, c.text)) rekeyed = true;
+            touchProject(d, task.project, cDiff.fields.set?.editedAt ?? now);
+          }
+        }
         if (cDiff.re) c.re = applyObjectMap(c.re || {}, cDiff.re);
       }
     }
@@ -2582,10 +2913,13 @@ export function applyWorkspacePatch(targetState, patch) {
       const existing = new Set((d.comments || []).map(c => c.id));
       for (const raw of patch.comments.created) {
         if (!isPlainObject(raw) || typeof raw.id !== 'string' || !raw.id || existing.has(raw.id)) continue;
-        if (!findTask(d, raw.task)) {
+        const task = findTask(d, raw.task);
+        if (!task) {
           rekeyed = true;
           continue;
         }
+        if (attachMentionedPullRequests(task, raw.text)) rekeyed = true;
+        touchProject(d, task.project, raw.at ?? now);
         d.comments.push(structuredClone(raw));
         existing.add(raw.id);
       }
@@ -2630,11 +2964,7 @@ export function applyWorkspacePatch(targetState, patch) {
     }
   }
   for (const t of d.tasks) {
-    if ((t.archived || isClosedStatus(t.status) || findProject(d, t.project)?.archived) && (t.claimedBy || t.claimedAt)) {
-      t.claimedBy = null;
-      t.claimedAt = null;
-      rekeyed = true;
-    }
+    if ((t.archived || releasesClaim(t.status) || findProject(d, t.project)?.archived) && clearClaim(t)) rekeyed = true;
   }
   if (Array.isArray(d.files)) {
     const keptFiles = [];
@@ -2664,6 +2994,7 @@ export function applyWorkspacePatch(targetState, patch) {
   }
   if (Array.isArray(d.docs)) {
     const keptDocs = [];
+    const createdDocIds = new Set(Array.isArray(patch.docs?.created) ? patch.docs.created.map(doc => doc?.id) : []);
     for (const doc of d.docs) {
       if (!doc || !findProject(d, doc.project)) {
         rekeyed = true;
@@ -2676,6 +3007,10 @@ export function applyWorkspacePatch(targetState, patch) {
       if (doc.updatedBy && !findMember(d, doc.updatedBy)) {
         doc.updatedBy = d.me;
         rekeyed = true;
+      }
+      const update = patch.docs?.updated?.[doc.id];
+      if (update || createdDocIds.has(doc.id)) {
+        touchProject(d, doc.project, update ? (update.set?.updated ?? now) : (doc.updated ?? doc.created ?? now));
       }
       keptDocs.push(doc);
     }
@@ -2783,7 +3118,7 @@ export function applyWorkspacePatch(targetState, patch) {
   }
   if (patch.collapsed !== undefined) targetState.collapsed = Boolean(patch.collapsed);
 
-  return { state: targetState, rekeyed };
+  return { state: targetState, rekeyed, reconciled };
 }
 
 /* =====================================================================
@@ -2796,13 +3131,6 @@ function parseTimestampMs(val) {
     if (Number.isFinite(ms) && ms > 0) return ms;
   }
   return 0;
-}
-
-function stripCodeAndComments(markdown) {
-  return String(markdown ?? '')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/(?:```|~~~)[\s\S]*?(?:```|~~~)/g, ' ')
-    .replace(/`[^`\n]*`/g, ' ');
 }
 
 function parseStackPart(title) {
@@ -2872,10 +3200,12 @@ export function extractPullRequestTaskRefs(data, pr) {
   }
 
   if (pr.body) {
-    const cleanBody = stripCodeAndComments(pr.body);
-    const listChunk = `(?:(?:${keyAlt})-\\d+(?:\\s*(?:,|and|&)\\s*)?)+`;
-    const closingClauseRe = new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|complete[sd]?)\\s*:?\\s+(${listChunk})`, 'gi');
-    const refClauseRe = new RegExp(`\\b(?:refs?|references?|part\\s+of|relates?\\s+to|task|issue|tracks?)\\s*:?\\s+(${listChunk})`, 'gi');
+    const cleanBody = stripMarkdownCodeAndComments(pr.body, { inline: false });
+    const key = `[*_\u0060]*(?:${keyAlt})-\\d+(?![A-Za-z0-9])[*_\u0060]*`;
+    const listChunk = `${key}(?:\\s*(?:,\\s*(?:and\\s+)?|and\\s+|&\\s*)${key})*`;
+    const gap = '(?:\\s*:\\s*|\\s+)';
+    const closingClauseRe = new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|complete[sd]?)${gap}(?:gr8r${gap})?(${listChunk})`, 'gi');
+    const refClauseRe = new RegExp(`\\b(?:refs?|references?|part\\s+of|relates?\\s+to|task|issue|tracks?|gr8r)${gap}(${listChunk})`, 'gi');
     for (const clause of cleanBody.matchAll(closingClauseRe)) {
       for (const m of clause[1].matchAll(tokenRe)) record(`${m[1]}-${m[2]}`, true);
     }
@@ -2901,7 +3231,7 @@ function isIncompleteStackMerge(taskPrs, mergedLink, preExistingMergedKeys = new
     if (mergedLink.createdAt) return Boolean(other.mergedAt && other.mergedAt >= mergedLink.createdAt);
     if (mergedLink.observedOpenAt && other.mergedAt) return other.mergedAt >= mergedLink.observedOpenAt;
     if (other.mergedSeq && mergedLink.linkedSeq) return other.mergedSeq > mergedLink.linkedSeq;
-    const otherKey = `${other.repo.toLowerCase()}#${other.number}`;
+    const otherKey = pullRequestKey(other.repo, other.number);
     return !preExistingMergedKeys.has(otherKey);
   });
 }
@@ -2918,13 +3248,28 @@ function unsatisfiedMergedPartials(taskPrs, preExistingMergedKeys) {
   return taskPrs.filter(p => p.state === 'merged' && p.closing && isIncompleteStackMerge(taskPrs, p, preExistingMergedKeys));
 }
 
+function findPullRequestMentions(data, incomingKeys) {
+  const tasksByPr = new Map();
+  const record = (taskId, text) => {
+    for (const { key } of mentionedPullRequests(text)) {
+      if (!incomingKeys.has(key)) continue;
+      if (!tasksByPr.has(key)) tasksByPr.set(key, new Set());
+      tasksByPr.get(key).add(taskId);
+    }
+  };
+  for (const t of data.tasks) record(t.id, t.descMd ?? t.desc);
+  for (const c of data.comments || []) record(c.task, c.text);
+  return tasksByPr;
+}
+
 export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
   const now = opts.now ?? Date.now();
   const by = opts.by ?? data.me;
   const list = Array.isArray(rawInputs) ? rawInputs : [rawInputs];
   const normalized = list.map(normalizeIncomingPullRequest).sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+  const mentions = findPullRequestMentions(data, new Set(normalized.map(pr => pullRequestKey(pr.repo, pr.number))));
   const preExistingMergedByTask = new Map(
-    (data.tasks || []).map(t => [t.id, new Set((t.prs || []).filter(p => p.state === 'merged').map(p => `${p.repo.toLowerCase()}#${p.number}`))]),
+    (data.tasks || []).map(t => [t.id, new Set((t.prs || []).filter(p => p.state === 'merged').map(p => pullRequestKey(p.repo, p.number)))]),
   );
   const hasSatisfiedPostCancelMerge = taskObj => {
     if (taskObj.status !== 'canceled' || (taskObj.prs || []).some(x => x.state === 'open')) return false;
@@ -2945,25 +3290,27 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
   let changed = false;
 
   for (const incoming of normalized) {
-    const prKey = `${incoming.repo.toLowerCase()}#${incoming.number}`;
+    const prKey = pullRequestKey(incoming.repo, incoming.number);
     const prevWatermark = isPlainObject(data.prWatermarks) ? data.prWatermarks[prKey] || 0 : 0;
     if (prevWatermark > 0 && incoming.updatedAt > 0 && incoming.updatedAt < prevWatermark) continue;
 
     const refs = extractPullRequestTaskRefs(data, incoming);
-    const samePr = x => x.repo.toLowerCase() === incoming.repo.toLowerCase() && x.number === incoming.number;
+    const samePr = x => pullRequestKey(x.repo, x.number) === prKey;
     let unlinkedAny = false;
 
-    if (incoming.bodyProvided) {
-      for (const t of data.tasks) {
-        if (!Array.isArray(t.prs) || !t.prs.length || refs.has(t.id)) continue;
-        const prev = t.prs.find(samePr);
-        if (!prev) continue;
+    for (const t of data.tasks) {
+      const ref = refs.get(t.id);
+      const prev = t.prs?.find(samePr);
+      const fromMention = prev?.source === 'mention' || mentions.get(prKey)?.has(t.id);
+      if (fromMention || (prev && !incoming.bodyProvided)) {
+        refs.set(t.id, { closing: ref?.closing ?? prev?.closing ?? false, ...(fromMention ? { source: 'mention', explicitRef: Boolean(ref) } : {}) });
+      } else if (prev && !ref) {
         if (prev.updatedAt > 0 && incoming.updatedAt > 0 && incoming.updatedAt < prev.updatedAt) continue;
         t.prs = t.prs.filter(x => !samePr(x));
         if (prev.state === 'open' && hasSatisfiedPostCancelMerge(t)) {
           applyTaskPatch(data, t, { status: 'done' }, { by, agent: opts.agent, now, source: 'github' });
         }
-        t.updated = Math.max(t.updated || 0, now);
+        touchTask(data, t, Math.max(t.updated || 0, now));
         touchedIds.add(t.id);
         changed = true;
         unlinkedAny = true;
@@ -2990,6 +3337,7 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
         state: incoming.state,
         draft: incoming.draft,
         closing: refInfo.closing,
+        source: refInfo.source,
         updatedAt: incoming.updatedAt,
         createdAt: incoming.createdAt || prev?.createdAt,
         observedOpenAt: prev?.observedOpenAt || (incoming.state === 'open' ? incoming.createdAt || now : undefined),
@@ -3033,16 +3381,18 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
         else if (prev.draft && !nextLink.draft) logActivity(data, 'marked PR ready on', t, quotedPrLabel, { by, now });
       }
 
-      const becameOpenDraft = nextLink.state === 'open' && nextLink.draft && (!prev || prev.state !== 'open');
+      const mentionOnly = refInfo.source === 'mention' && !refInfo.explicitRef;
+      const firstMetadata = !prev || isMentionStub(prev);
+      const becameOpenDraft = nextLink.state === 'open' && nextLink.draft && (firstMetadata || prev.state !== 'open');
       const becameOpenReady =
-        nextLink.state === 'open' && !nextLink.draft && (!prev || prev.state !== 'open' || prev.draft || (!prev.closing && nextLink.closing));
+        nextLink.state === 'open' && !nextLink.draft && (firstMetadata || prev.state !== 'open' || prev.draft || (!prev.closing && nextLink.closing));
       const becameMerged = nextLink.state === 'merged' && (!prev || prev.state !== 'merged' || (!prev.closing && nextLink.closing));
       const becameClosedUnmerged = nextLink.state === 'closed' && prev?.state === 'open';
       const allowMergeComplete =
         t.status !== 'done' && (t.status !== 'canceled' || Boolean(incoming.mergedAt && (!t.canceledAt || incoming.mergedAt > t.canceledAt)));
 
       if (becameOpenDraft) {
-        if (t.status === 'backlog' || t.status === 'todo') {
+        if (!mentionOnly && (t.status === 'backlog' || t.status === 'todo')) {
           applyTaskPatch(data, t, { status: 'progress' }, { by, agent: opts.agent, now, source: 'github', snippet: prSnippet });
         }
       } else if (becameOpenReady) {
@@ -3053,7 +3403,7 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
           if (['backlog', 'todo', 'progress'].includes(t.status) || reopenCompleted) {
             applyTaskPatch(data, t, { status: 'review' }, { by, agent: opts.agent, now, source: 'github', snippet: prSnippet });
           }
-        } else if (t.status === 'backlog' || t.status === 'todo') {
+        } else if (!mentionOnly && (t.status === 'backlog' || t.status === 'todo')) {
           applyTaskPatch(data, t, { status: 'progress' }, { by, agent: opts.agent, now, source: 'github', snippet: prSnippet });
         }
       } else if (becameMerged && nextLink.closing) {
@@ -3073,8 +3423,8 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
         const hasOpenPr = t.prs.some(x => x.state === 'open');
         if (!hasOpenPr) {
           const nowUnsatisfied = unsatisfiedMergedPartials(t.prs, preMerged);
-          const nowKeys = new Set(nowUnsatisfied.map(p => `${p.repo.toLowerCase()}#${p.number}`));
-          const newlySatisfied = prevUnsatisfied.some(p => !nowKeys.has(`${p.repo.toLowerCase()}#${p.number}`));
+          const nowKeys = new Set(nowUnsatisfied.map(p => pullRequestKey(p.repo, p.number)));
+          const newlySatisfied = prevUnsatisfied.some(p => !nowKeys.has(pullRequestKey(p.repo, p.number)));
           if (newlySatisfied && !nowUnsatisfied.some(p => isNewerPartialThan(p, nextLink)) && allowMergeComplete) {
             applyTaskPatch(data, t, { status: 'done' }, { by, agent: opts.agent, now, source: 'github', snippet: prSnippet });
           }
@@ -3090,7 +3440,7 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
         applyTaskPatch(data, t, { status: 'done' }, { by, agent: opts.agent, now, source: 'github', snippet: prSnippet });
       }
 
-      t.updated = Math.max(t.updated || 0, now);
+      touchTask(data, t, Math.max(t.updated || 0, now));
       touchedIds.add(t.id);
       changed = true;
     }

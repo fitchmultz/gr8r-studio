@@ -287,9 +287,9 @@ test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is disabled,
   });
   assert.match(cancelOut.stdout, /Updated PID-201 -> canceled/);
   const cancelInbox = JSON.parse((await invoke(['inbox', '-t', 'PID-201', '--json'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } })).stdout);
-  assert.equal(cancelInbox.notifications.length, beforeCancelNotifs + 1);
-  assert.equal(cancelInbox.notifications[0].type, 'comment');
-  assert.equal(cancelInbox.notifications[0].snippet, 'Superseded by PID-202');
+  assert.equal(cancelInbox.notifications.length, beforeCancelNotifs);
+  const canceledView = await invoke(['task', 'view', 'PID-201'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } });
+  assert.match(canceledView.stdout, /Superseded by PID-202/);
   const openAfterCancel = await invoke(['tasks', '-p', 'PID', '-s', 'open', '--json'], {
     env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' },
   });
@@ -442,8 +442,8 @@ test('gr8r CLI resolves Pi session identity, supports task create deps, validate
 
   // Inbox table clips overly long summaries while preserving full text in --json, and omits " — " when snippet is empty.
   const longComment = 'Detailed verification log: ' + 'x'.repeat(140);
-  await invoke(['task', 'done', 'DOG-201'], { env: { ...env, PI_SESSION_FILE: sessionFile } });
-  await invoke(['comment', 'add', 'DOG-202', longComment], { env: { ...env, PI_SESSION_FILE: sessionFile } });
+  await invoke(['task', 'update', 'DOG-201', '--needs-owner'], { env: { ...env, PI_SESSION_FILE: sessionFile } });
+  await invoke(['comment', 'add', 'DOG-202', longComment, '--needs-owner'], { env: { ...env, PI_SESSION_FILE: sessionFile } });
 
   const inboxTable = await invoke(['inbox', '-p', 'DOG'], { env });
   assert.match(inboxTable.stdout, /pi:latest-dogfood-session/);

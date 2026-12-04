@@ -12,9 +12,9 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { applyWorkspacePatch, createDefaultState, createProject, deleteTasks, diffWorkspacePatch, applyTaskPatch, createTask } from '../../src/core/domain.js';
 import { SqliteWorkspaceStore, liteState } from '../store-sqlite.js';
-import { adoptDeltas } from '../../src/core/store.js';
 import {
   S,
+  adoptDeltas,
   adoptSyncedState,
   appendFeedPage,
   applyDeltas,
@@ -192,8 +192,22 @@ test('lite state, ETags, gzip, paged activity and contiguous changes preserve fu
     );
     assert.deepEqual(applyDeltas(lite.state, changes.deltas), (await json('/state?lite=1')).state);
     assert.deepEqual(applyDeltas(full, changes.deltas), (await json('/state')).state);
-    await write('/sync', 'POST', { baseRev: 3, state: full });
-    assert.deepEqual(await json('/changes?since=2'), { rev: 4, reset: true });
+    const beforeEdit = await json('/state');
+    const editedFromBrowser = structuredClone(beforeEdit);
+    const nextUpdated = Date.now() + 60_000;
+    editedFromBrowser.state.data.tasks[0].title = 'Browser task delta edit';
+    editedFromBrowser.state.data.tasks[0].updated = nextUpdated;
+    const patchResp = await (
+      await write('/workspace?lite=1', 'PATCH', {
+        baseRev: beforeEdit.rev,
+        patch: diffWorkspacePatch(beforeEdit.state, editedFromBrowser.state),
+      })
+    ).json();
+    assert.equal(patchResp.merged, false);
+    assert.ok(Array.isArray(patchResp.deltas) && patchResp.deltas.length === 1);
+    assert.ok(patchResp.deltas[0].upserts.projects?.some(p => p.id === 'p1' && p.last === nextUpdated));
+    await write('/sync', 'POST', { baseRev: 4, state: full });
+    assert.deepEqual(await json('/changes?since=2'), { rev: 5, reset: true });
   } finally {
     await srv.close();
   }
@@ -652,7 +666,7 @@ test('domain API applies atomic project, task, subtask, comment, search, and act
   assert.equal(promoted.json.task.key, 'PID-203');
   assert.equal(promoted.json.parentTask.subtaskCount, 0);
 
-  // Atomic PATCH /tasks/:ref with comment bumps rev once, emits only one inbox notif, and validates empty comments.
+  // Atomic PATCH /tasks/:ref with comment bumps rev once, records a completion receipt without routine agent inbox noise, and validates empty comments.
   const badComment = await call('PATCH', '/api/tasks/PID-202', { status: 'done', comment: '   ' });
   assert.equal(badComment.status, 400);
   assert.equal(badComment.json.error, 'Comment text cannot be empty');
@@ -668,11 +682,11 @@ test('domain API applies atomic project, task, subtask, comment, search, and act
   assert.equal(atomicJson.rev, revBeforePatch + 1);
   assert.equal(atomicJson.task.status, 'done');
   assert.equal(atomicJson.task.commentCount, 1);
+  assert.equal(atomicJson.task.receipt.summary, 'Merged PR #77 and verified');
+  assert.equal(atomicJson.task.receipt.agent, 'pi:atomic-worker');
   assert.equal(atomicJson.comment.text, 'Merged PR #77 and verified');
   const pid202Inbox = await call('GET', `/api/inbox?task=PID-202`);
-  assert.equal(pid202Inbox.json.notifications.length, 1);
-  assert.equal(pid202Inbox.json.notifications[0].type, 'comment');
-  assert.equal(pid202Inbox.json.notifications[0].snippet, 'Merged PR #77 and verified');
+  assert.equal(pid202Inbox.json.notifications.length, 0);
 
   // needsOwner + comment in one PATCH emits a single blocker notification with the comment snippet.
   const atomicBlocker = await fetch(base + '/api/tasks/PID-203', {
@@ -686,12 +700,24 @@ test('domain API applies atomic project, task, subtask, comment, search, and act
   assert.equal(pid203Inbox.json.notifications[0].type, 'blocker');
   assert.equal(pid203Inbox.json.notifications[0].snippet, 'Need API key rotation sign-off');
 
+  const wsForMember = await call('GET', '/api/workspace');
+  await call('PATCH', '/api/workspace', {
+    baseRev: wsForMember.json.rev,
+    patch: {
+      members: {
+        created: [{ id: 'm2', name: 'Alex Teammate', email: 'alex@example.com', role: 'Member', team: '', title: '', c: '#38A169', status: 'active' }],
+        updated: {},
+        deleted: [],
+      },
+    },
+  });
+
   // Assigning owner + plain comment in one PATCH preserves both the assign notification and the comment notification.
   await call('POST', '/api/tasks', { project: 'PID', title: 'Assign plus comment slice', assignee: null });
   const assignComment = await fetch(base + '/api/tasks/PID-204', {
     method: 'PATCH',
-    headers: { ...auth, 'content-type': 'application/json', 'x-gr8r-agent': 'pi:atomic-worker' },
-    body: JSON.stringify({ assignee: 'me', comment: 'Please review the handoff diff' }),
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ by: 'm2', assignee: 'me', comment: 'Please review the handoff diff' }),
   });
   assert.equal(assignComment.status, 200);
   const pid204Inbox = await call('GET', '/api/inbox?task=PID-204');
@@ -716,8 +742,8 @@ test('domain API applies atomic project, task, subtask, comment, search, and act
   });
   const mentionMutedDone = await fetch(base + `/api/tasks/${depCreate.json.task.key}`, {
     method: 'PATCH',
-    headers: { ...auth, 'content-type': 'application/json', 'x-gr8r-agent': 'pi:atomic-worker' },
-    body: JSON.stringify({ status: 'done', comment: '@Mitch finished and verified' }),
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ by: 'm2', status: 'done', comment: '@Mitch finished and verified' }),
   });
   assert.equal(mentionMutedDone.status, 200);
   const mutedInbox = await call('GET', `/api/inbox?task=${depCreate.json.task.key}`);
@@ -730,11 +756,6 @@ test('domain API applies atomic project, task, subtask, comment, search, and act
     baseRev: latestWs.json.rev,
     patch: {
       notifPrefs: { set: { push_mention: true }, deleted: [] },
-      members: {
-        created: [{ id: 'm2', name: 'Alex Teammate', email: 'alex@example.com', role: 'Member', team: '', title: '', c: '#38A169', status: 'active' }],
-        updated: {},
-        deleted: [],
-      },
     },
   });
 
@@ -1074,6 +1095,33 @@ test('PATCH /api/workspace merges concurrent browser deltas with domain API writ
   });
   assert.equal(delHttp.status, 200);
   assert.deepEqual(await delHttp.json(), { rev: 6, merged: false });
+
+  // Browser description-only edit on ?lite=1 returns incremental deltas (merged: false) with reconciled descMd.
+  const liteSrv = await withServer(t, { dataFile: path.join(sqliteDir(t), 'state.sqlite') });
+  const liteSeed = createDefaultState();
+  const liteProj = createProject(liteSeed.data, { name: 'Lite Desc', key: 'LTD' });
+  createTask(liteSeed.data, { project: liteProj.id, title: 'Incremental desc' });
+  await fetch(liteSrv.base + '/api/sync', {
+    method: 'POST',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ baseRev: 0, state: liteSeed }),
+  });
+  const curLite = await (await fetch(liteSrv.base + '/api/state?lite=1', { headers: auth })).json();
+  const descDraft = structuredClone(curLite.state);
+  const targetTask = descDraft.data.tasks[0];
+  targetTask.desc = '<p>Updated <b>rich</b> note</p>';
+  const descPatchRes = await (
+    await fetch(liteSrv.base + '/api/workspace?lite=1', {
+      method: 'PATCH',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ baseRev: curLite.rev, patch: diffWorkspacePatch(curLite.state, descDraft) }),
+    })
+  ).json();
+  assert.equal(descPatchRes.rev, 2);
+  assert.equal(descPatchRes.merged, false);
+  assert.equal(descPatchRes.state, undefined);
+  assert.equal(descPatchRes.deltas?.length, 1);
+  assert.equal(descPatchRes.deltas[0].upserts?.tasks?.[0]?.descMd, 'Updated **rich** note');
 });
 
 test('POST /api/github/pull-requests and HMAC POST /api/webhooks/github link PRs idempotently', async t => {

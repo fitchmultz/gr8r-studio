@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { htmlToMarkdown, markdownToHtml, stripHtml } from '../../src/core/markdown.js';
+import { htmlToMarkdown, markdownToHtml, normalizeDescriptionMarkdown, stripHtml } from '../../src/core/markdown.js';
 import {
+  DEFAULT_CLAIM_TTL_MS,
   DomainError,
   addComment,
   addSubtask,
@@ -26,10 +27,12 @@ import {
   duplicateProject,
   duplicateTask,
   ensureLabels,
+  extractPullRequestTaskRefs,
   fileTypeFromName,
   formatDocForApi,
   formatProjectForApi,
   formatTaskForApi,
+  isClaimActive,
   isTaskBlocked,
   isTaskOverdue,
   isTaskReady,
@@ -46,6 +49,7 @@ import {
   searchWorkspace,
   setNotifRead,
   syncGitHubPullRequests,
+  updateComment,
   updateDoc,
   updateLabel,
   updateProject,
@@ -112,6 +116,79 @@ test('nested inline code round-trips through drawer HTML', async t => {
 test('drawer HTML preserves inline code across repeated nested emphasis tags', () => {
   const html = '<p><strong>Outer <em>italic <b><a href="https://example.com"><code>foo</code></a></b> text</em> end</strong></p>';
   assert.equal(htmlToMarkdown(html), '**Outer *italic **[`foo`](https://example.com)** text* end**');
+});
+
+test('GFM tables, headings, lists, quotes, and code render and survive drawer HTML conversion', () => {
+  const headings = ['# One', '## Two', '### Three', '#### Four', '##### Five', '###### Six'];
+  const table = [
+    '| Left | Center | Right | Plain |',
+    '| :--- | :---: | ---: | --- |',
+    '| **Bold** | `a|b` | a\\|b | [spec](https://example.org/a_(b)) |',
+    '| A | `a\\|b` | B | C |',
+  ].join('\n');
+  const list = ['3. Parent', '  Continuation', '  - Nested', '    1. Deep', '  ```ts', '  const x = `<b>`;', '  ```', '4. Next'].join('\n');
+  const quote = ['> Quote', '>', '> > A nested quote', '>', '> - [x] Shipped', '> - [ ] Pending'].join('\n');
+  const md = [...headings, table, list, quote, '---', '***', '~~~C++ extra info\n<span>\n~~~', '``code with `backticks` ``'].join('\n\n');
+  const html = markdownToHtml(md);
+  assert.ok(html.startsWith('<h1>One</h1><h2>Two</h2><h3>Three</h3><h4>Four</h4><h5>Five</h5><h6>Six</h6>'));
+  assert.ok(
+    html.includes(
+      '<table><thead><tr><th style="text-align:left">Left</th><th style="text-align:center">Center</th><th style="text-align:right">Right</th><th>Plain</th></tr></thead>' +
+        '<tbody><tr><td style="text-align:left"><b>Bold</b></td><td style="text-align:center"><code>a|b</code></td><td style="text-align:right">a|b</td>' +
+        '<td><a href="https://example.org/a_(b)">spec</a></td></tr><tr><td style="text-align:left">A</td><td style="text-align:center"><code>a|b</code></td>' +
+        '<td style="text-align:right">B</td><td>C</td></tr></tbody></table>',
+    ),
+  );
+  assert.ok(
+    html.includes(
+      '<ol start="3"><li>Parent<br>Continuation<ul><li>Nested<ol><li>Deep</li></ol></li></ul>' +
+        '<pre data-lang="ts"><code class="language-ts">const x = `&lt;b&gt;`;</code></pre></li><li>Next</li></ol>',
+    ),
+  );
+  assert.ok(
+    html.includes(
+      '<blockquote><p>Quote</p><blockquote><p>A nested quote</p></blockquote><ul>' +
+        '<li class="task-li"><input type="checkbox" disabled checked> Shipped</li>' +
+        '<li class="task-li"><input type="checkbox" disabled> Pending</li></ul></blockquote><hr><hr>',
+    ),
+  );
+  assert.ok(html.endsWith('<pre data-lang="c++"><code class="language-c++">&lt;span&gt;</code></pre><p><code>code with `backticks` </code></p>'));
+  const restored = htmlToMarkdown(html);
+  assert.ok(restored.startsWith(headings.join('\n\n')));
+  assert.match(restored, /```c\+\+\n<span>\n```/);
+  assert.match(restored, /^3\. Parent[\s\S]+^4\. Next$/m);
+  assert.equal(markdownToHtml(restored), html);
+  assert.equal(markdownToHtml('```ts"onload="bad\n<x>\n```'), '<pre><code>&lt;x&gt;</code></pre>');
+  assert.equal(markdownToHtml('[unsafe](javascript:alert(1))'), '<p>[unsafe](javascript:alert(1))</p>');
+});
+
+test('tasks retain exact Markdown while displaying rich HTML, including after legacy client edits', () => {
+  const state = createDefaultState(FIXED_NOW);
+  const md = ' \r\n# Plan\r\n\r\n| A | B |\r\n| --- | --- |\r\n| 1 | `a|b` |\r\n\r\n~~~js\r\nconst a = 1;\r\n~~~\r\n';
+  const task = createTask(state.data, { title: 'Preserve the source', description: md }, { now: FIXED_NOW });
+  assert.equal(task.descMd, md);
+  assert.match(task.desc, /<h1>Plan<\/h1><table>/);
+  assert.equal(formatTaskForApi(state.data, task).description, md);
+  assert.equal(formatTaskForApi(state.data, task).descMarkdown, md);
+
+  applyTaskPatch(state.data, task, { appendDesc: '> Next step' }, { now: FIXED_NOW + 1 });
+  assert.equal(task.descMd, `${md}\n> Next step`);
+  assert.match(task.desc, /<blockquote><p>Next step<\/p><\/blockquote>$/);
+  assert.equal(normalizeDescriptionMarkdown('<h2>Legacy</h2><p>More</p>'), '## Legacy\n\nMore');
+  const startsWithHtml = '<p>This is literal Markdown.</p>\n\n```html\n<p>Example</p>\n```';
+  assert.equal(normalizeDescriptionMarkdown(startsWithHtml), startsWithHtml);
+
+  const legacy = { ...task, desc: '<h5>Old drawer</h5><p><b>Old text</b></p>' };
+  delete legacy.descMd;
+  assert.equal(formatTaskForApi(state.data, legacy).description, '##### Old drawer\n\n**Old text**');
+
+  const legacyEdit = structuredClone(state);
+  legacyEdit.data.tasks.find(t => t.id === task.id).desc = '<h3>Changed in the drawer</h3><pre data-lang="ts"><code>a &lt; b</code></pre>';
+  const legacyApplied = applyWorkspacePatch(state, diffWorkspacePatch(state, legacyEdit), { now: FIXED_NOW + 2 });
+  assert.equal(legacyApplied.rekeyed, false);
+  assert.equal(legacyApplied.reconciled, true);
+  assert.equal(task.descMd, '### Changed in the drawer\n\n```ts\na < b\n```');
+  assert.equal(task.desc, '<h3>Changed in the drawer</h3><pre data-lang="ts"><code class="language-ts">a &lt; b</code></pre>');
 });
 
 test('task creation enforces sequential keys, date clamping, validation, and markdown descriptions', () => {
@@ -205,15 +282,15 @@ test('duplicating projects/tasks and moving+completing recurring tasks preserve 
   const alpha = createProject(data, { name: 'Alpha Service', key: 'ALP', status: 'active' }, { now: FIXED_NOW });
   const beta = createProject(data, { name: 'Beta Service', key: 'BET', status: 'active' }, { now: FIXED_NOW });
 
-  const t1 = createTask(data, { project: alpha.id, title: 'Base', desc: 'Research &amp; <b>development</b>' }, { now: FIXED_NOW });
+  const t1 = createTask(data, { project: alpha.id, title: 'Base', descHtml: 'Research &amp; <b>development</b>' }, { now: FIXED_NOW });
   const t2 = createTask(
     data,
-    { project: alpha.id, title: 'Dependent', deps: [t1.key], due: '2026-11-14', recur: 'Weekly', desc: 'Hello &amp; world' },
+    { project: alpha.id, title: 'Dependent', deps: [t1.key], due: '2026-11-14', recur: 'Weekly', descHtml: 'Hello &amp; world' },
     { now: FIXED_NOW },
   );
 
   const dupT1 = duplicateTask(data, t1.id, { now: FIXED_NOW + 100 });
-  assert.equal(dupT1.desc, 'Research &amp; <b>development</b>');
+  assert.equal(dupT1.desc, '<p>Research &amp; <b>development</b></p>');
   assert.equal(dupT1.key, 'ALP-203');
 
   const alphaCopy = duplicateProject(data, alpha.id, { now: FIXED_NOW + 200 });
@@ -223,7 +300,7 @@ test('duplicating projects/tasks and moving+completing recurring tasks preserve 
   assert.equal(copiedTasks.length, 3);
   const copiedBase = copiedTasks.find(t => t.title === 'Base');
   const copiedDep = copiedTasks.find(t => t.title === 'Dependent');
-  assert.equal(copiedBase.desc, 'Research &amp; <b>development</b>');
+  assert.equal(copiedBase.desc, '<p>Research &amp; <b>development</b></p>');
   assert.deepEqual(copiedDep.deps, [copiedBase.id]);
 
   const moveDone = applyTaskPatch(data, t2.id, { project: beta.id, status: 'done' }, { now: FIXED_NOW + 300 });
@@ -232,7 +309,7 @@ test('duplicating projects/tasks and moving+completing recurring tasks preserve 
   assert.ok(moveDone.spawned);
   assert.equal(moveDone.spawned.project, beta.id);
   assert.equal(moveDone.spawned.key, 'BET-202');
-  assert.equal(moveDone.spawned.desc, 'Hello &amp; world');
+  assert.equal(moveDone.spawned.desc, '<p>Hello &amp; world</p>');
 });
 
 test('stale dependencies, removed members, and archived project queries preserve invariants cleanly', () => {
@@ -1488,7 +1565,7 @@ test('agent claims, --ready queue ordering, dependency unblocking, and claim cle
   assert.equal(state.data.activity[1].agent, 'pi:worker-9');
 });
 
-test('live inbox fires on --needs-owner, @mentions, agent comments, and PR/agent review/done transitions without self-noise', () => {
+test('live inbox keeps blockers, mentions, and human or GitHub updates without routine agent noise', () => {
   const state = createDefaultState(FIXED_NOW);
   const p = createProject(state.data, { name: 'Inbox Flow', key: 'IBX' }, { now: FIXED_NOW });
   const t = createTask(state.data, { project: p.id, title: 'Rotate webhook secret', assignee: state.data.me }, { now: FIXED_NOW });
@@ -1500,13 +1577,18 @@ test('live inbox fires on --needs-owner, @mentions, agent comments, and PR/agent
 
   // Code-fenced `@owner` does not trigger a false mention; real `@owner` does.
   assert.equal(mentionsWorkspaceOwner(state.data, 'Run `@owner` in shell'), false);
+  assert.equal(mentionsWorkspaceOwner(state.data, 'Install @fitchmultz/pi-subagents, @earendil-works/pi-ai, or @mitch.tools/package'), false);
   assert.equal(mentionsWorkspaceOwner(state.data, 'Please confirm, @owner.'), true);
   createTask(state.data, { project: p.id, title: 'Code span desc', descMarkdown: 'Run `@owner` in shell' }, { agent: 'pi:worker-1', now: FIXED_NOW + 25 });
   assert.equal(queryInbox(state.data, { type: 'mention' }).length, 0);
   addComment(state.data, t, 'Please confirm, @owner.', { agent: 'pi:worker-1', now: FIXED_NOW + 30 });
   assert.equal(queryInbox(state.data, { type: 'mention', unread: true }).length, 1);
+  addComment(state.data, t, 'Installed @fitchmultz/pi-subagents', { agent: 'pi:worker-1', now: FIXED_NOW + 31 });
+  assert.equal(queryInbox(state.data, { task: t.id }).length, 1);
+  assert.equal(state.data.activity[0].verb, 'commented on');
+  assert.equal(state.data.activity[0].agent, 'pi:worker-1');
 
-  // Completing a recurring task as an agent emits only completion update, not a spurious assign for next occurrence.
+  // Completing a recurring task as an agent emits neither a routine update nor an assign for the next occurrence.
   const rec = createTask(
     state.data,
     { project: p.id, title: 'Weekly audit', assignee: state.data.me, due: '2026-04-20', recur: 'Weekly' },
@@ -1514,6 +1596,7 @@ test('live inbox fires on --needs-owner, @mentions, agent comments, and PR/agent
   );
   applyTaskPatch(state.data, rec, { status: 'done' }, { agent: 'pi:worker-1', now: FIXED_NOW + 32 });
   assert.equal(queryInbox(state.data, { type: 'assign' }).length, 0);
+  assert.equal(queryInbox(state.data, { type: 'update' }).length, 0);
 
   // push_mention and push_assign preferences gate mention and assign Inbox notifications consistently.
   state.data.notifPrefs = { ...state.data.notifPrefs, push_mention: false, push_assign: false };
@@ -1529,17 +1612,17 @@ test('live inbox fires on --needs-owner, @mentions, agent comments, and PR/agent
     { agent: 'pi:worker-1', now: FIXED_NOW + 36.5 },
   );
   const assignNotifs = queryInbox(state.data, { type: 'assign', task: assignedWithMention.id });
-  assert.equal(assignNotifs.length, 1);
-  assert.equal(assignNotifs[0].snippet, '');
+  assert.equal(assignNotifs.length, 0);
   deleteTasks(state.data, [assignedWithMention.id]);
   state.data.notifPrefs = { ...state.data.notifPrefs, push_mention: true, push_assign: true };
 
-  // skipStatusNotif suppresses status update notification; default done/canceled omit redundant snippets.
+  // Member-authored updates still notify; skipStatusNotif and default snippets behave as before.
+  state.data.members.push({ id: 'm2', name: 'Sam Rivera' });
   const tNoStatusNotif = createTask(state.data, { project: p.id, title: 'Atomic comment close' }, { now: FIXED_NOW + 36.7 });
-  applyTaskPatch(state.data, tNoStatusNotif, { status: 'done' }, { agent: 'pi:worker-1', skipStatusNotif: true, now: FIXED_NOW + 36.8 });
+  applyTaskPatch(state.data, tNoStatusNotif, { status: 'done' }, { by: 'm2', skipStatusNotif: true, now: FIXED_NOW + 36.8 });
   assert.equal(queryInbox(state.data, { task: tNoStatusNotif.id }).length, 0);
   const tCleanDone = createTask(state.data, { project: p.id, title: 'Clean done snippet' }, { now: FIXED_NOW + 36.85 });
-  applyTaskPatch(state.data, tCleanDone, { status: 'done' }, { agent: 'pi:worker-1', now: FIXED_NOW + 36.9 });
+  applyTaskPatch(state.data, tCleanDone, { status: 'done' }, { by: 'm2', now: FIXED_NOW + 36.9 });
   assert.equal(queryInbox(state.data, { task: tCleanDone.id })[0].snippet, '');
   deleteTasks(state.data, [tNoStatusNotif.id, tCleanDone.id]);
 
@@ -1551,10 +1634,13 @@ test('live inbox fires on --needs-owner, @mentions, agent comments, and PR/agent
   assert.equal(queryInbox(state.data, { type: 'assign' }).length, 0);
 
   // Explicit --needs-owner creates a blocker notification.
-  addComment(state.data, t, 'Blocked on production DNS approval', { agent: 'pi:worker-1', needsOwner: true, now: FIXED_NOW + 40 });
+  const blockerText = 'Blocked on production DNS approval. '.repeat(10).trim();
+  const blockerComment = addComment(state.data, t, blockerText, { agent: 'pi:worker-1', needsOwner: true, now: FIXED_NOW + 40 });
   const blockers = queryInbox(state.data, { type: 'blocker', unread: true });
   assert.equal(blockers.length, 1);
   assert.equal(blockers[0].agent, 'pi:worker-1');
+  assert.equal(blockers[0].snippet, blockerText.slice(0, 240));
+  assert.equal(blockerComment.text, blockerText);
 
   // GitHub PR opening ready -> moves task to review AND notifies Inbox with PR snippet.
   syncGitHubPullRequests(
@@ -1568,14 +1654,265 @@ test('live inbox fires on --needs-owner, @mentions, agent comments, and PR/agent
 
   // Marking individual and all notifications read updates unread counts; deleting the task cascades its notifications.
   setNotifRead(state.data, blockers[0].id, true);
-  assert.equal(queryInbox(state.data, { unread: true }).length, 3);
-  assert.equal(markAllNotifsRead(state.data, { project: p.id }), 3);
+  assert.equal(queryInbox(state.data, { unread: true }).length, 2);
+  assert.equal(markAllNotifsRead(state.data, { project: p.id }), 2);
   assert.equal(queryInbox(state.data, { unread: true }).length, 0);
   deleteTasks(
     state.data,
     state.data.tasks.map(x => x.id),
   );
   assert.equal(queryInbox(state.data).length, 0);
+});
+
+test('dependency writes reject cycles and sync drops only the concurrent edge that closes a cycle', () => {
+  const state = createDefaultState(FIXED_NOW);
+  const p = createProject(state.data, { name: 'Cycle test', key: 'CYC' }, { now: FIXED_NOW });
+  const [a, b, c] = ['A', 'B', 'C'].map(title => createTask(state.data, { project: p.id, title }, { now: FIXED_NOW }));
+  const cycle = keys => ({ name: 'DomainError', status: 400, message: `Dependency cycle detected: ${keys.join(' -> ')}` });
+  assert.throws(() => createTask(state.data, { id: 'self', project: p.id, key: 'CYC-999', title: 'Self', deps: ['self'] }), cycle(['CYC-999', 'CYC-999']));
+  applyTaskPatch(state.data, a, { deps: [b.id] }, { now: FIXED_NOW + 1 });
+  assert.throws(() => applyTaskPatch(state.data, b, { addDeps: [a.key] }), cycle([b.key, a.key, b.key]));
+  applyTaskPatch(state.data, b, { deps: [c.id] }, { now: FIXED_NOW + 2 });
+  assert.throws(() => applyTaskPatch(state.data, c, { deps: [a.key], title: 'No partial update' }), cycle([c.key, a.key, b.key, c.key]));
+  assert.equal(c.title, 'C');
+  assert.deepEqual(c.deps, []);
+
+  applyTaskPatch(state.data, b, { deps: [] }, { now: FIXED_NOW + 3 });
+  const client = structuredClone(state);
+  const server = structuredClone(state);
+  applyTaskPatch(client.data, b.key, { addDeps: [c.id] }, { now: FIXED_NOW + 4 });
+  applyTaskPatch(server.data, c.key, { addDeps: [a.id] }, { now: FIXED_NOW + 5 });
+  const { rekeyed } = applyWorkspacePatch(server, diffWorkspacePatch(state, client), { now: FIXED_NOW + 6 });
+  assert.equal(rekeyed, true);
+  assert.deepEqual(
+    queryTasks(server.data, { project: p.id }).map(t => t.deps),
+    [[b.id], [], [a.id]],
+  );
+});
+
+test('cross-project follow-ups, structured completion receipts, and comment editing share the task domain', () => {
+  const { data } = createDefaultState(FIXED_NOW);
+  const origin = createProject(data, { name: 'Overwatch', key: 'OVR' }, { now: FIXED_NOW });
+  const target = createProject(data, { name: 'Pi Fork', key: 'PIF' }, { now: FIXED_NOW });
+  const task = createTask(data, { project: origin.id, title: 'Main task' }, { now: FIXED_NOW });
+  const followup = createTask(
+    data,
+    { project: target.id, title: 'Follow-up', discoveredFrom: task.key.toLowerCase(), receipt: { verified: false } },
+    { now: FIXED_NOW },
+  );
+  assert.equal(followup.discoveredFrom, task.id);
+  assert.equal(formatTaskForApi(data, followup).discoveredFromKey, task.key);
+  assert.deepEqual(formatTaskForApi(data, task).spawnedTasks, [{ id: followup.id, key: followup.key, title: followup.title, status: 'todo' }]);
+  applyTaskPatch(data, followup, { discoveredFrom: null }, { now: FIXED_NOW + 1 });
+  assert.deepEqual(formatTaskForApi(data, task).spawnedTasks, []);
+  applyTaskPatch(data, followup, { discoveredFrom: task.id, receipt: { commit: 'abc123' } }, { now: FIXED_NOW + 2 });
+  assert.equal(followup.discoveredFrom, task.id);
+  assert.deepEqual(followup.receipt, { commit: 'abc123', verified: false });
+
+  const completion = 'Verified the follow-up. '.repeat(15).trim();
+  applyTaskPatch(
+    data,
+    followup,
+    { status: 'done', verified: true, pr: 'https://github.com/fitchmultz/pi/pull/6', sessionId: 'run-1' },
+    { agent: 'pi:worker', comment: `${completion}\nLogs and additional context.`, now: FIXED_NOW + 3 },
+  );
+  assert.deepEqual(formatTaskForApi(data, followup).receipt, {
+    summary: completion.slice(0, 240),
+    commit: 'abc123',
+    pr: 'https://github.com/fitchmultz/pi/pull/6',
+    verified: true,
+    sessionId: 'run-1',
+    agent: 'pi:worker',
+    at: FIXED_NOW + 3,
+  });
+  applyTaskPatch(data, followup, { status: 'todo' }, { agent: 'pi:worker', now: FIXED_NOW + 3.5 });
+  assert.equal(followup.receipt, null);
+  applyTaskPatch(data, followup, { status: 'done', commit: 'def456' }, { agent: 'pi:worker-2', comment: 'Second completion summary', now: FIXED_NOW + 3.8 });
+  assert.deepEqual(formatTaskForApi(data, followup).receipt, {
+    summary: 'Second completion summary',
+    commit: 'def456',
+    agent: 'pi:worker-2',
+    at: FIXED_NOW + 3.8,
+  });
+
+  const started = performance.now();
+  const longUnmatched = markdownToHtml('int a = *p; int b = *q; '.repeat(4000));
+  assert.ok(longUnmatched.includes('int a = *p;'));
+  assert.ok(performance.now() - started < 150);
+  const imported = createTask(
+    data,
+    { project: origin.id, title: 'Completed import', status: 'done', receipt: { summary: 'Preserve the supplied summary' }, comment: 'Other text' },
+    { agent: 'pi:importer', now: FIXED_NOW + 4 },
+  );
+  assert.deepEqual(imported.receipt, { summary: 'Preserve the supplied summary', agent: 'pi:importer', at: FIXED_NOW + 4 });
+
+  const comment = addComment(data, followup, 'Draft notes', { agent: 'pi:worker', now: FIXED_NOW + 5 });
+  assert.throws(() => updateComment(data, task, comment.id, { text: 'Wrong task' }), { status: 404 });
+  assert.throws(() => updateComment(data, followup, comment.id, { text: '  ' }), /Comment text cannot be empty/);
+  updateComment(data, followup, comment.id, { text: 'Needs review', needsOwner: true }, { agent: 'pi:worker', now: FIXED_NOW + 6 });
+  assert.equal(comment.text, 'Needs review');
+  assert.equal(comment.agent, 'pi:worker');
+  assert.equal(comment.at, FIXED_NOW + 5);
+  assert.equal(comment.editedAt, FIXED_NOW + 6);
+  assert.equal(comment.needsOwner, true);
+  assert.equal(queryInbox(data, { task: followup.id, type: 'blocker' })[0].snippet, 'Needs review');
+  updateComment(data, followup, comment.id, { needsOwner: false }, { now: FIXED_NOW + 7 });
+  assert.equal(comment.needsOwner, false);
+});
+
+test('claims expire at their TTL and clear on review, completion, cancellation, and a closing PR merge', () => {
+  const state = createDefaultState(FIXED_NOW);
+  const p = createProject(state.data, { name: 'Expiring claims', key: 'TTL' }, { now: FIXED_NOW });
+  const t = createTask(state.data, { project: p.id, title: 'Expiring ready claim' }, { now: FIXED_NOW });
+  claimTask(state.data, t, { agent: 'pi:one', sessionId: 'run-1', status: 'todo', ttlMs: 10, now: FIXED_NOW });
+  assert.equal(t.claimExpiresAt, FIXED_NOW + 10);
+  assert.equal(t.claimedSessionId, 'run-1');
+  assert.equal(isClaimActive(t, FIXED_NOW + 9), true);
+  assert.equal(isTaskReady(state.data, t, FIXED_NOW + 9), false);
+  assert.throws(() => claimTask(state.data, t, { agent: 'pi:two', now: FIXED_NOW + 9 }), { status: 409 });
+  assert.equal(isClaimActive(t, FIXED_NOW + 10), false);
+  assert.equal(isTaskReady(state.data, t, FIXED_NOW + 10), true);
+  assert.deepEqual(queryTasks(state.data, { project: p.id, ready: true, claimed: 'none' }, { now: FIXED_NOW + 10 }), [t]);
+  const expired = formatTaskForApi(state.data, t, FIXED_NOW + 10);
+  assert.equal(expired.claimExpired, true);
+  assert.equal(expired.claimedBy, null);
+  assert.equal(expired.claimedSessionId, null);
+  assert.equal(expired.ready, true);
+  claimTask(state.data, t, { agent: 'pi:two', now: FIXED_NOW + 10 });
+  assert.equal(t.claimedBy, 'pi:two');
+  assert.equal(t.claimExpiresAt, FIXED_NOW + 10 + DEFAULT_CLAIM_TTL_MS);
+  assert.equal(t.claimedSessionId, null);
+
+  function assertReleased(task, claimant) {
+    assert.equal(task.claimedBy, null);
+    assert.equal(task.claimedAt, null);
+    assert.equal(task.claimExpiresAt, null);
+    assert.equal(task.claimedSessionId, null);
+    assert.equal(task.lastAgent, claimant);
+  }
+  applyTaskPatch(state.data, t, { status: 'review' }, { agent: 'pi:reviewer', now: FIXED_NOW + 11 });
+  assertReleased(t, 'pi:two');
+
+  for (const status of ['done', 'canceled']) {
+    const slice = createTask(state.data, { project: p.id, title: status }, { now: FIXED_NOW });
+    claimTask(state.data, slice, { agent: 'pi:one', sessionId: 'run-1', now: FIXED_NOW });
+    applyTaskPatch(state.data, slice, { status }, { now: FIXED_NOW + 1 });
+    assertReleased(slice, 'pi:one');
+  }
+  const offline = createTask(state.data, { project: p.id, title: 'Offline review' }, { now: FIXED_NOW });
+  claimTask(state.data, offline, { agent: 'pi:one', sessionId: 'run-1', now: FIXED_NOW });
+  applyWorkspacePatch(state, { tasks: { updated: { [offline.id]: { fields: { set: { status: 'review', claimedBy: null } } } } } }, { now: FIXED_NOW + 1 });
+  assertReleased(offline, 'pi:one');
+
+  const merge = createTask(state.data, { project: p.id, title: 'Merge release' }, { now: FIXED_NOW });
+  claimTask(state.data, merge, { agent: 'pi:one', sessionId: 'run-1', now: FIXED_NOW });
+  syncGitHubPullRequests(state.data, { repo: 'fitchmultz/app', number: 19, title: `Fix ${merge.key}`, state: 'merged' }, { now: FIXED_NOW + 1 });
+  assert.equal(merge.status, 'done');
+  assertReleased(merge, 'pi:one');
+});
+
+test('GitHub refs recognize Gr8r and decorated keys outside fenced code and comments', () => {
+  const { data } = createDefaultState(FIXED_NOW);
+  const p = createProject(data, { name: 'Personal Skills', key: 'PAS' }, { now: FIXED_NOW });
+  const t = createTask(data, { project: p.id, title: 'Reference', key: 'PAS-220' }, { now: FIXED_NOW });
+  for (const [body, closing] of [
+    ['Gr8r: **PAS-220**', false],
+    ['Closes `PAS-220`', true],
+    ['Completes Gr8r: PAS-220', true],
+  ]) {
+    assert.deepEqual(extractPullRequestTaskRefs(data, { body }).get(t.id), { closing });
+  }
+  const fenced = '````md\n```\nCloses `PAS-220`\n````\n<!-- Completes Gr8r: PAS-220 -->\n~~~\nGr8r: **PAS-220**\n~~~\n> ```\n> Closes PAS-220\n> ```';
+  assert.equal(extractPullRequestTaskRefs(data, { body: fenced }).size, 0);
+});
+
+test('pasted PR links deduplicate, enrich without a task key in GitHub, and backfill older comments', () => {
+  const { data } = createDefaultState(FIXED_NOW);
+  const url = 'https://github.com/fitchmultz/gr8r-studio/pull/';
+  const task = createTask(data, { title: 'Track delivery', description: `See [PR](${url}1).` }, { now: FIXED_NOW });
+  applyTaskPatch(data, task, { appendDesc: `See also ${url}2.` }, { now: FIXED_NOW + 1 });
+  const comment = addComment(data, task, `New ${url}3) and duplicate ${url.toUpperCase()}1.`, { now: FIXED_NOW + 2 });
+  updateComment(data, task, comment.id, { text: `Added ${url}4#discussion` }, { now: FIXED_NOW + 3 });
+  assert.deepEqual(
+    task.prs.map(pr => pr.number),
+    [1, 2, 3, 4],
+  );
+  assert.ok(task.prs.every(pr => pr.source === 'mention' && !pr.closing && pr.state === 'open' && pr.title === ''));
+  assert.equal(task.prs[0].url, `${url}1`);
+
+  const repo = 'fitchmultz/gr8r-studio';
+  syncGitHubPullRequests(data, { repo, number: 1, title: 'PR without a key', body: 'No task ref', draft: true, state: 'open' }, { now: FIXED_NOW + 4 });
+  assert.equal(task.prs[0].title, 'PR without a key');
+  assert.equal(task.prs[0].draft, true);
+  assert.equal(task.prs[0].source, 'mention');
+  syncGitHubPullRequests(
+    data,
+    { repo, number: 1, title: 'Merged without a key', state: 'merged', createdAt: FIXED_NOW, mergedAt: FIXED_NOW + 5, updatedAt: FIXED_NOW + 5 },
+    { now: FIXED_NOW + 5 },
+  );
+  assert.equal(task.prs[0].title, 'Merged without a key');
+  assert.equal(task.prs[0].state, 'merged');
+  assert.equal(task.prs[0].mergedAt, FIXED_NOW + 5);
+  assert.equal(task.prs[0].createdAt, FIXED_NOW);
+  assert.equal(task.prs[0].updatedAt, FIXED_NOW + 5);
+  assert.equal(task.prs[0].source, 'mention');
+  assert.equal(task.prs[0].closing, false);
+  assert.equal(task.status, 'todo');
+
+  const oldTask = createTask(data, { title: 'Old delivery', status: 'done' }, { now: FIXED_NOW });
+  data.comments.push({ id: 'legacy-comment', task: oldTask.id, text: `Merged ${url}5.` });
+  syncGitHubPullRequests(data, { repo, number: 5, title: 'Old PR without a key', body: '', state: 'merged' }, { now: FIXED_NOW + 6 });
+  assert.equal(oldTask.prs[0].title, 'Old PR without a key');
+  assert.equal(oldTask.prs[0].source, 'mention');
+  assert.equal(oldTask.prs[0].closing, false);
+  addComment(data, oldTask, `Another delivery: ${url}6`, { now: FIXED_NOW + 7 });
+  assert.equal(oldTask.prs[1].state, 'merged');
+});
+
+test('project last activity uses epoch milliseconds for tasks, subtasks, comments, and docs', () => {
+  const { data } = createDefaultState(FIXED_NOW);
+  const p = createProject(data, { name: 'Activity', key: 'ACT' }, { now: FIXED_NOW });
+  const task = createTask(data, { project: p.id, title: 'Task' }, { now: FIXED_NOW + 1 });
+  assert.equal(p.last, FIXED_NOW + 1);
+  applyTaskPatch(data, task, { title: 'Updated title' }, { now: FIXED_NOW + 2 });
+  assert.equal(p.last, FIXED_NOW + 2);
+  const subtask = addSubtask(data, task, 'Step', { now: FIXED_NOW + 3 });
+  assert.equal(p.last, FIXED_NOW + 3);
+  updateSubtask(data, task, subtask.id, { note: 'Updated note' }, { now: FIXED_NOW + 4 });
+  assert.equal(p.last, FIXED_NOW + 4);
+  const comment = addComment(data, task, 'Log', { now: FIXED_NOW + 5 });
+  assert.equal(p.last, FIXED_NOW + 5);
+  updateComment(data, task, comment.id, { text: 'Corrected log' }, { now: FIXED_NOW + 6 });
+  assert.equal(p.last, FIXED_NOW + 6);
+  const doc = createDoc(data, { project: p.id, title: 'Runbook' }, { now: FIXED_NOW + 7 });
+  assert.equal(p.last, FIXED_NOW + 7);
+  updateDoc(data, doc.id, { body: 'Updated runbook' }, { now: FIXED_NOW + 8 });
+  assert.equal(formatProjectForApi(data, p, FIXED_NOW + 9).last, FIXED_NOW + 8);
+  assert.equal(formatProjectForApi(data, { ...p, last: 0 }, FIXED_NOW + 9).last, FIXED_NOW + 8);
+});
+
+test('syncing a browser PR mention does not overwrite GitHub metadata received in the meantime', () => {
+  const base = createDefaultState(FIXED_NOW);
+  const task = createTask(base.data, { title: 'PR sync race' }, { now: FIXED_NOW });
+  const server = structuredClone(base);
+  const client = structuredClone(base);
+  const repo = 'fitchmultz/gr8r-studio';
+  addComment(client.data, task.id, `https://github.com/${repo}/pull/7`, { now: FIXED_NOW + 1 });
+  syncGitHubPullRequests(
+    server.data,
+    [
+      { repo, number: 7, title: `Ship the fix (${task.key})`, state: 'open', updatedAt: FIXED_NOW + 2 },
+      { repo, number: 8, title: `Follow-up (${task.key})`, state: 'open', updatedAt: FIXED_NOW + 2 },
+    ],
+    { now: FIXED_NOW + 2 },
+  );
+  applyWorkspacePatch(server, diffWorkspacePatch(base, client), { now: FIXED_NOW + 3 });
+  const merged = server.data.tasks.find(t => t.id === task.id);
+  assert.equal(merged.prs.length, 2);
+  assert.equal(merged.prs[0].source, 'mention');
+  assert.equal(merged.prs[0].closing, true);
+  assert.equal(merged.prs[0].title, `Ship the fix (${task.key})`);
+  assert.equal(merged.prs[1].title, `Follow-up (${task.key})`);
 });
 
 test('persisted attachment records and Markdown Project Docs round-trip, search, sync, and cascade cleanly', () => {
@@ -1700,5 +2037,70 @@ test('persisted attachment records and Markdown Project Docs round-trip, search,
   assert.equal(
     pCopyFiles.some(f => f.task && f.name === 'qa-shot.png' && f.id !== origAttach.id),
     true,
+  );
+});
+
+test('markdown stays linear on unmatched link parens and bounded on deep block nesting; legacy claims and agent PR sync preserve contracts', () => {
+  const t0 = performance.now();
+  const unclosedLinks = markdownToHtml('[x]('.repeat(40000));
+  assert.ok(performance.now() - t0 < 200);
+  assert.ok(unclosedLinks.includes('[x]('));
+
+  assert.ok(markdownToHtml('> '.repeat(10000) + 'deep-quote').includes('deep-quote'));
+  assert.ok(markdownToHtml('- '.repeat(2000) + 'deep-list').includes('deep-list'));
+
+  const state = createDefaultState();
+  const proj = createProject(state.data, { name: 'PR Sync', key: 'PRS' }, { now: FIXED_NOW });
+  const task = createTask(state.data, { project: proj.id, title: 'Ship PR', status: 'todo' }, { now: FIXED_NOW });
+
+  // Pre-TTL persisted claim without claimExpiresAt expires after DEFAULT_CLAIM_TTL_MS (4h).
+  task.claimedBy = 'pi:legacy-orphan';
+  task.claimedAt = FIXED_NOW - 73 * 60 * 60 * 1000;
+  delete task.claimExpiresAt;
+  assert.equal(
+    queryTasks(state.data, { ready: true, now: FIXED_NOW }).some(x => x.id === task.id),
+    true,
+  );
+
+  // Running syncGitHubPullRequests with an agent identity still emits Inbox milestone notifications for review/merge.
+  state.data.notifs = [];
+  syncGitHubPullRequests(state.data, [{ repo: 'fitchmultz/gr8r-studio', number: 99, title: `${task.key}: ship it`, state: 'open', draft: false }], {
+    now: FIXED_NOW + 1000,
+    agent: 'pi:sync-worker',
+  });
+  assert.equal(task.status, 'review');
+  assert.equal(
+    state.data.notifs.some(n => n.task === task.id && n.text.includes('In Review')),
+    true,
+  );
+});
+
+test('htmlToMarkdown preserves literal block-marker paragraphs and sortProjects orders newest epoch-ms activity first', async () => {
+  const { sortProjects } = await import('../../src/core/domain.js');
+  const state = createDefaultState(FIXED_NOW);
+  const pOld = createProject(state.data, { name: 'Older Project', key: 'OLD' }, { now: FIXED_NOW - 3_600_000 });
+  const pNew = createProject(state.data, { name: 'Newer Project', key: 'NEW' }, { now: FIXED_NOW });
+  const literalHtml =
+    '<p>Steps:</p><p>- rotate the secret</p><p>+ plus line</p><p>&gt; quoted note</p><p>1. first</p><p>2) second</p><p># tag</p><p>---</p><p>| Name | <code>a|b</code> |<br>| --- | --- |<br>| a | 1 |</p>';
+  const tLiteral = createTask(state.data, { project: pNew.id, title: 'Literal markers', descHtml: literalHtml }, { now: FIXED_NOW });
+  assert.equal(tLiteral.desc, literalHtml);
+
+  // Drawer desc-only patch on a legacy task without descMd keeps literal paragraph lines literal.
+  const legacyBase = structuredClone(state);
+  const legacyTask = legacyBase.data.tasks.find(x => x.id === tLiteral.id);
+  delete legacyTask.descMd;
+  legacyTask.desc = '<p>- keep literal</p>';
+  const legacyEdited = structuredClone(legacyBase);
+  legacyEdited.data.tasks.find(x => x.id === tLiteral.id).desc = '<p>- keep literal</p><p>&gt; still quote char</p>';
+  const patchedRes = applyWorkspacePatch(legacyBase, diffWorkspacePatch(state, legacyEdited));
+  assert.equal(patchedRes.rekeyed, false);
+  assert.equal(patchedRes.reconciled, true);
+  assert.equal(legacyBase.data.tasks.find(x => x.id === tLiteral.id).desc, '<p>- keep literal</p><p>&gt; still quote char</p>');
+
+  // Projects page default 'recent' sort lists newest epoch-ms project ahead of older project.
+  const sorted = sortProjects(state.data, [pOld, pNew], 'recent', FIXED_NOW);
+  assert.deepEqual(
+    sorted.map(p => p.id),
+    [pNew.id, pOld.id],
   );
 });
