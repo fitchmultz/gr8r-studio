@@ -45,7 +45,6 @@ import {
   makeProjectKey,
   nextTaskKey,
   releaseTask as domainReleaseTask,
-  removeMember as domainRemoveMember,
   removeSubtask as domainRemoveSubtask,
   toggleReaction as domainToggleReaction,
   updateDoc as domainUpdateDoc,
@@ -55,6 +54,7 @@ import {
 } from '../core/domain.js';
 import { isSyncEnabled, loadMoreFeed, markAllInboxReadRemote, uploadBlobToServer } from '../core/sync.js';
 import { dismissOlder } from '../features/needs-inbox.js';
+import { hiddenMissionProjectIds } from '../features/mission-control.js';
 import { specSource } from '../components/spec-reader.js';
 import { fileType, formatAgentLabel, fsize } from '../ui/helpers.js';
 import { effectiveDark } from '../core/theme.js';
@@ -113,19 +113,6 @@ function renderUndo(undo) {
     undo();
     render();
   };
-}
-// Team deletion lives in actions/teams.js. It changes only the team record and
-// the team field on its members and projects.
-export function snapshot() {
-  const finish = captureUndo({ teams: () => true, members: () => ['team'], projects: () => ['team'] });
-  let undo;
-  queueMicrotask(() => {
-    undo = renderUndo(finish());
-  });
-  return () => undo?.();
-}
-export function restore(undo) {
-  undo();
 }
 export async function copy(text, msg = 'Link copied') {
   try {
@@ -635,9 +622,11 @@ A.delTask = el => {
 A.editTask = el => {
   const t = task(el.dataset.id);
   if (!t) return;
+  const desc = specSource(t);
   S.ui.form = {
     title: t.title,
-    desc: specSource(t),
+    desc,
+    baseDesc: desc,
     project: t.project,
     parent: t.parent || null,
     status: t.status,
@@ -739,16 +728,37 @@ A.submitTask = () => {
   };
   if (m.edit) {
     const t = task(m.edit);
-    if (
-      !mutate(() => {
-        applyPatch(t, { ...base, descMarkdown: f.desc });
-      })
-    )
+    if (!t) {
+      S.ui.modals.pop();
+      render();
       return;
-    S.ui.modals.pop();
-    if (rawFiles.length) handleFiles(rawFiles, { project: t.project, task: t.id });
-    render();
-    toast('Changes saved');
+    }
+    const descEdited = f.desc !== f.baseDesc;
+    const commitEdit = () => {
+      const cur = task(m.edit);
+      if (!cur) return;
+      if (
+        !mutate(() => {
+          applyPatch(cur, { ...base, ...(descEdited ? { descMarkdown: f.desc } : {}) });
+        })
+      )
+        return;
+      S.ui.modals = S.ui.modals.filter(item => item !== m);
+      if (rawFiles.length) handleFiles(rawFiles, { project: cur.project, task: cur.id });
+      render();
+      toast('Changes saved');
+    };
+    if (descEdited && f.baseDesc !== undefined && specSource(t) !== f.baseDesc && specSource(t) !== f.desc) {
+      confirmDlg({
+        title: 'Overwrite newer specification?',
+        body: 'This task’s specification was updated while you were editing. Saving will replace the newer text.',
+        ok: 'Overwrite',
+        danger: true,
+        run: commitEdit,
+      });
+      return;
+    }
+    commitEdit();
     return;
   }
   let t;
@@ -1071,7 +1081,9 @@ A.react = el => {
 
 A.editSpec = el => {
   const t = task(el.dataset.id);
-  S.ui.specEdit = { id: t.id, value: specSource(t) };
+  if (!t) return;
+  const value = specSource(t);
+  S.ui.specEdit = { id: t.id, value, base: value };
   render();
   $('#spec-editor')?.focus();
 };
@@ -1085,9 +1097,29 @@ A.cancelSpec = () => {
 };
 A.saveSpec = KEY.saveSpec = () => {
   const draft = S.ui.specEdit;
-  if (!draft || !mutate(() => applyTaskPatch(D(), task(draft.id), { descMarkdown: draft.value }, { by: D().me }))) return;
-  A.cancelSpec();
-  toast('Specification saved');
+  if (!draft) return;
+  const t = task(draft.id);
+  if (!t) {
+    A.cancelSpec();
+    return;
+  }
+  const commitSpec = () => {
+    const cur = task(draft.id);
+    if (!cur || !mutate(() => applyTaskPatch(D(), cur, { descMarkdown: draft.value }, { by: D().me }))) return;
+    A.cancelSpec();
+    toast('Specification saved');
+  };
+  if (draft.base !== undefined && specSource(t) !== draft.base && specSource(t) !== draft.value) {
+    confirmDlg({
+      title: 'Overwrite newer specification?',
+      body: 'This task’s specification was updated while you were editing. Saving will replace the newer text.',
+      ok: 'Overwrite',
+      danger: true,
+      run: commitSpec,
+    });
+    return;
+  }
+  commitSpec();
 };
 A.dismissNeeds = async el => {
   const n = D().notifs.find(n => n.id === el.dataset.id);
@@ -1102,7 +1134,30 @@ A.dismissNeeds = async el => {
   }
 };
 A.copyClaim = el => copy('gr8r task claim ' + task(el.dataset.id).key, 'Copied claim command');
+A.toggleHideProj = el => {
+  const p = proj(el.dataset.id);
+  if (!p) return;
+  const cur = new Set(hiddenMissionProjectIds(visibleProjects(), S.prefs));
+  const nowHidden = !cur.has(p.id);
+  if (nowHidden) {
+    cur.add(p.id);
+    S.prefs.hidePersonal = true;
+  } else {
+    cur.delete(p.id);
+    if (!cur.size) S.prefs.hidePersonal = false;
+  }
+  S.prefs.hiddenProjects = [...cur];
+  S.ui.pop = null;
+  save();
+  render();
+  toast(nowHidden ? `Hidden ${p.name} on Mission Control` : `Showing ${p.name} on Mission Control`);
+};
 A.togglePersonal = () => {
+  const ids = hiddenMissionProjectIds(visibleProjects(), S.prefs);
+  if (!ids.size) {
+    toast('Open any project menu (⋯ → Hide on Mission Control) to choose projects to hide.', { kind: 'info' });
+    return;
+  }
   S.prefs.hidePersonal = !S.prefs.hidePersonal;
   save();
   render();
@@ -1550,43 +1605,6 @@ A.delProject = el => {
 A.requestAccess = el => {
   const p = proj(el.dataset.id);
   toast(`Access requested. We'll notify you when ${mem(p?.lead)?.name || 'the owner'} responds.`);
-};
-
-/* sharing & invites */
-A.viewProfile = el => go('member', { id: el.dataset.id });
-A.assignToMember = el => {
-  S.ui.pop = null;
-  A.newTask({ dataset: { assignee: el.dataset.id } });
-};
-A.removeMember = el => {
-  const m = mem(el.dataset.id);
-  S.ui.pop = null;
-  const n = allTasks().filter(t => t.assignee === m.id && !isClosedStatus(t.status)).length;
-  confirmDlg({
-    title: `Remove ${m.name}?`,
-    body: `${esc(m.name)} will lose access to ${esc(D().ws.name)} immediately.${n ? ` Their <b>${n} open task${n > 1 ? 's' : ''}</b> will become unassigned.` : ''}`,
-    ok: 'Remove member',
-    danger: true,
-    icon: 'user-minus',
-    run: () => {
-      const finish = captureUndo({
-        members: isId(m.id),
-        tasks: t => (t.assignee === m.id || t.subtasks?.some(s => s.assignee === m.id)) && ['assignee', 'subtasks'],
-        projects: p => (p.lead === m.id || p.members?.includes(m.id)) && ['lead', 'members'],
-        notifs: n => n.by === m.id && ['by'],
-        files: f => f.by === m.id && ['by'],
-        docs: d => (d.by === m.id || d.updatedBy === m.id) && ['by', 'updatedBy'],
-      });
-      if (
-        mutate(() => {
-          domainRemoveMember(D(), m);
-        })
-      ) {
-        if (S.ui.route === 'member') go('members');
-        toast(`Removed ${m.name}`, { action: 'Undo', onAction: renderUndo(finish()) });
-      }
-    },
-  });
 };
 IN.memQ = el => {
   S.ui.memQ = el.value;

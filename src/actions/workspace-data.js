@@ -1,7 +1,7 @@
 import { A, IN, confirmDlg } from './actions.js';
 import { D, S, getPendingSave, save } from '../core/store.js';
 import { workspaceApi as base, workspaceHeaders } from '../features/workspace-api.js';
-import { createDefaultState } from '../core/domain.js';
+import { validateWorkspaceImport } from '../core/domain.js';
 import { go } from '../shell/render.js';
 import { toast } from '../ui/toast.js';
 
@@ -31,16 +31,7 @@ IN.importWorkspace = async el => {
   const file = el.files?.[0];
   if (!file) return;
   try {
-    const json = JSON.parse(await file.text()),
-      state = json.state ?? json;
-    const template = createDefaultState().data;
-    if (
-      !state.data?.ws?.name ||
-      !state.data.members?.some(m => m.id === state.data.me) ||
-      Object.keys(template).some(k => Array.isArray(template[k]) && !Array.isArray(state.data[k])) ||
-      'activityTotal' in state.data
-    )
-      throw new Error('Choose a full Gr8r workspace JSON export.');
+    const state = validateWorkspaceImport(JSON.parse(await file.text()));
     const current = base ? await serverSnapshot() : null;
     confirmDlg({
       title: 'Replace workspace records?',

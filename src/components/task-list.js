@@ -5,7 +5,7 @@ import { ago, esc, relDate } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { PR, ST, isClosedStatus } from '../core/constants.js';
 import { openDepsOfTask } from '../core/domain.js';
-import { D, S, childrenOf, commentsOf, isOver, mem, pColor, proj, task } from '../core/store.js';
+import { D, S, canSee, childrenOf, commentsOf, isOver, mem, pColor, proj, task } from '../core/store.js';
 import { agentBadge, av, dueHtml, empty, lbl, prIcon, prPill, stIcon, stPill } from '../ui/helpers.js';
 import { soloAssignee, taskSignals } from '../ui/execution.js';
 import { fxc } from '../shell/render.js';
@@ -139,12 +139,14 @@ export function actHtml(a, opt = {}) {
   const authorIcon = author
     ? av(a.by, 'sm')
     : `<span class="av sm" style="--c:${m.c}" aria-label="${esc(m.name)}">${ic(a.agent ? 'bot' : 'activity', 12)}</span>`;
-  const t = a.task ? task(a.task) : null;
-  const p = a.project ? proj(a.project) : null;
+  const rawTask = a.task ? task(a.task) : null;
+  const t = rawTask && (!proj(rawTask.project) || canSee(proj(rawTask.project))) ? rawTask : null;
+  const rawProj = a.project ? proj(a.project) : t ? proj(t.project) : null;
+  const p = rawProj && canSee(rawProj) ? rawProj : null;
   const obj = t
-    ? `<span class="obj" data-a="openTask" data-id="${t.id}">${esc(t.title)}</span>`
+    ? `<span class="obj" data-a="openTask" data-id="${esc(t.id)}">${esc(t.title)}</span>`
     : p
-      ? `<span class="obj" data-a="go" data-r="project" data-id="${p.id}">${esc(p.name)}</span>`
+      ? `<span class="obj" data-a="go" data-r="project" data-id="${esc(p.id)}">${esc(p.name)}</span>`
       : '';
   return `<div class="fitem">${authorIcon}<div class="grow">${!author && a.agent ? '' : `<b>${esc(m.id === D().me ? 'You' : m.name)}</b>`} ${a.agent ? agentBadge(a.agent) + ' ' : ''}<span class="muted">${esc(a.verb)}</span> ${obj} ${a.extra ? `<span class="muted">${esc(a.extra)}</span>` : ''}${opt.proj && p && t ? ` <span class="faint">in ${esc(p.name)}</span>` : ''}</div><time>${ago(a.at)}</time></div>`;
 }

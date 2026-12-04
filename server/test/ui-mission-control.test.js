@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { seed } from '../../src/data/seed.js';
-import { boardColumn, missionLanes, projectWork } from '../../src/features/mission-control.js';
+import { createDefaultState, validateWorkspaceImport } from '../../src/core/domain.js';
+import { boardColumn, hiddenMissionProjectIds, missionLanes, projectWork, recentProject } from '../../src/features/mission-control.js';
 
 function workspace() {
   const data = seed();
@@ -47,6 +48,33 @@ test('mission lanes rank unassigned ready work, respect expiring claims, and sco
     ['recent', 'old'],
   );
   assert.ok(missionLanes(data, false, 50).ready.some(t => t.id === 'money'));
+
+  // Explicit hiddenProjects in prefs hides arbitrary project IDs/keys instead of hardcoding 'FIN'.
+  const customLanes = missionLanes(data, { hidePersonal: true, hiddenProjects: ['ENG'] }, 50);
+  assert.deepEqual(
+    customLanes.ready.map(t => t.id),
+    ['money'],
+  );
+  assert.deepEqual([...hiddenMissionProjectIds(data.projects, { hiddenProjects: ['IDLE'] })], ['IDLE']);
+});
+
+test('recentProject normalizes legacy minutes-ago last values and validateWorkspaceImport rejects malformed records', () => {
+  const data = workspace();
+  const legacyProj = { ...data.projects[0], id: 'LEG', key: 'LEG', last: 45 };
+  data.projects.push(legacyProj);
+  const normalizedAt = recentProject(legacyProj, data);
+  assert.ok(normalizedAt > 1e12);
+
+  const valid = createDefaultState();
+  assert.equal(validateWorkspaceImport(valid).data.ws.name, valid.data.ws.name);
+
+  const badTask = structuredClone(valid);
+  badTask.data.tasks.push({ id: 't_bad', project: 'missing_proj', title: 'Orphan', status: 'todo' });
+  assert.throws(() => validateWorkspaceImport(badTask), /valid project, title, and status/);
+
+  const badDup = structuredClone(valid);
+  badDup.data.projects.push({ ...badDup.data.projects[0] });
+  assert.throws(() => validateWorkspaceImport(badDup), /malformed or duplicate record/);
 });
 test('project work counts exclude canceled, completed, and archived work, preserving idle projects', () => {
   const data = workspace();

@@ -48,7 +48,6 @@ import './actions/keyboard.js';
 import './actions/drag-drop.js';
 import './features/subtasks.js';
 import './features/archive.js';
-import './actions/teams.js';
 import './actions/subtasks.js';
 import './actions/archive.js';
 import { initSync, isSyncEnabled } from './core/sync.js';

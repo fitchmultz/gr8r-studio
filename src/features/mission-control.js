@@ -1,8 +1,19 @@
 import { PR, isClosedStatus } from '../core/constants.js';
-import { isClaimActive, isTaskReady, queryInbox, visibleProjectsOf } from '../core/domain.js';
+import { isClaimActive, isTaskReady, projectLastAt, queryInbox, visibleProjectsOf } from '../core/domain.js';
 
 export const completedTime = t => t.completedAt || t.updated || 0;
-export const recentProject = p => (typeof p.last === 'number' ? p.last : 0);
+export const recentProject = (p, data) => (data ? projectLastAt(data, p) : typeof p.last === 'number' ? p.last : 0);
+
+const DEFAULT_PERSONAL_PROJECT_RE = /\b(finance|personal)\b/i;
+
+export function hiddenMissionProjectIds(projects, prefs) {
+  const configured = Array.isArray(prefs?.hiddenProjects) ? prefs.hiddenProjects : [];
+  if (configured.length) {
+    const set = new Set(configured);
+    return new Set(projects.filter(p => set.has(p.id) || set.has(p.key)).map(p => p.id));
+  }
+  return new Set(projects.filter(p => p.key === 'FIN' || DEFAULT_PERSONAL_PROJECT_RE.test(p.name || '')).map(p => p.id));
+}
 
 export const latestShipped = tasks => tasks.filter(t => t.status === 'done').sort((a, b) => completedTime(b) - completedTime(a));
 
@@ -22,12 +33,11 @@ export function projectWork(data) {
   return work;
 }
 
-export function missionLanes(data, hidePersonal, now = Date.now()) {
-  const projects = new Set(
-    visibleProjectsOf(data)
-      .filter(p => !(hidePersonal && p.key === 'FIN'))
-      .map(p => p.id),
-  );
+export function missionLanes(data, prefsOrHide = false, now = Date.now()) {
+  const prefs = typeof prefsOrHide === 'boolean' ? { hidePersonal: prefsOrHide } : prefsOrHide || {};
+  const visible = visibleProjectsOf(data);
+  const hidden = prefs.hidePersonal ? hiddenMissionProjectIds(visible, prefs) : new Set();
+  const projects = new Set(visible.filter(p => !hidden.has(p.id)).map(p => p.id));
   const tasks = data.tasks.filter(t => projects.has(t.project) && !t.archived);
   const byId = new Map(tasks.map(t => [t.id, t]));
   const needs = queryInbox(data, { type: 'blocker,mention', unread: true }).filter(n => (n.task ? byId.has(n.task) : !n.project || projects.has(n.project)));

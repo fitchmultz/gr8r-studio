@@ -26,6 +26,8 @@ export const DEFAULT_PREFS = {
   openTasks: 'drawer',
   name: 'Mitch Fultz',
   title: '',
+  hidePersonal: false,
+  hiddenProjects: [],
 };
 
 export const RECUR_DAYS = { Daily: 1, Weekly: 7, 'Every 2 weeks': 14, Monthly: 30 };
@@ -43,6 +45,64 @@ export function createDefaultState(now = Date.now()) {
     views: {},
     collapsed: false,
   };
+}
+
+const KEYED_IMPORT_COLLECTIONS = ['projects', 'tasks', 'members', 'teams', 'labels', 'comments', 'docs', 'files', 'notifs', 'activity', 'savedViews'];
+
+export function validateWorkspaceImport(raw) {
+  const root = isPlainObject(raw?.state) ? raw.state : raw;
+  if (!isPlainObject(root) || !isPlainObject(root.data) || 'activityTotal' in root.data) {
+    throw new DomainError('Choose a full Gr8r workspace JSON export.', 400);
+  }
+  const template = createDefaultState().data;
+  const data = root.data;
+  if (typeof data.ws?.name !== 'string' || !data.ws.name.trim()) {
+    throw new DomainError('Choose a full Gr8r workspace JSON export.', 400);
+  }
+  for (const k of Object.keys(template)) {
+    if (Array.isArray(template[k]) && !Array.isArray(data[k])) {
+      throw new DomainError(`Invalid workspace export: "${k}" must be an array.`, 400);
+    }
+  }
+  for (const k of KEYED_IMPORT_COLLECTIONS) {
+    if (!Array.isArray(data[k])) continue;
+    const seen = new Set();
+    for (const row of data[k]) {
+      if (!isPlainObject(row) || typeof row.id !== 'string' || !row.id.trim() || seen.has(row.id)) {
+        throw new DomainError(`Invalid workspace export: malformed or duplicate record in "${k}".`, 400);
+      }
+      seen.add(row.id);
+    }
+  }
+  if (typeof data.me !== 'string' || !data.members.some(m => m.id === data.me)) {
+    throw new DomainError('Invalid workspace export: active member "me" is missing.', 400);
+  }
+  const projIds = new Set();
+  for (const p of data.projects) {
+    if (typeof p.name !== 'string' || !p.name.trim() || typeof p.key !== 'string' || !p.key.trim()) {
+      throw new DomainError('Invalid workspace export: every project needs a name and key.', 400);
+    }
+    projIds.add(p.id);
+  }
+  for (const t of data.tasks) {
+    if (!projIds.has(t.project) || typeof t.title !== 'string' || !ST[t.status]) {
+      throw new DomainError('Invalid workspace export: every task needs a valid project, title, and status.', 400);
+    }
+    if (t.subtasks !== undefined && (!Array.isArray(t.subtasks) || t.subtasks.some(s => !isPlainObject(s) || typeof s.id !== 'string' || !s.id))) {
+      throw new DomainError('Invalid workspace export: malformed task subtasks.', 400);
+    }
+  }
+  const normalized = structuredClone(root);
+  for (const t of normalized.data.tasks) {
+    t.subtasks = Array.isArray(t.subtasks) ? t.subtasks : [];
+    t.labels = Array.isArray(t.labels) ? t.labels : [];
+    t.deps = Array.isArray(t.deps) ? t.deps : [];
+    t.attachments = Array.isArray(t.attachments) ? t.attachments : [];
+  }
+  normalized.prefs = { ...DEFAULT_PREFS, ...(isPlainObject(root.prefs) ? root.prefs : {}) };
+  normalized.views = isPlainObject(root.views) ? structuredClone(root.views) : {};
+  normalized.collapsed = Boolean(root.collapsed);
+  return normalized;
 }
 
 /* ---------- lookups & resolvers ---------- */

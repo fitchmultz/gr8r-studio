@@ -1,6 +1,6 @@
 import { dayBucket, esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
-import { canSeeProject } from '../core/domain.js';
+import { visibleProjectsOf } from '../core/domain.js';
 import { D, S } from '../core/store.js';
 import { filterSelect, taskLink } from '../ui/execution.js';
 import { empty } from '../ui/helpers.js';
@@ -8,9 +8,9 @@ import { completedTime, latestShipped } from '../features/mission-control.js';
 import { workRow } from '../components/work-row.js';
 
 export function pageShipped() {
-  const projects = D().projects.filter(p => canSeeProject(D(), p));
+  const projects = visibleProjectsOf(D());
   const ids = new Set(projects.map(p => p.id));
-  const records = D().tasks.filter(t => ids.has(t.project));
+  const records = D().tasks.filter(t => !t.archived && ids.has(t.project));
   const shipped = latestShipped(records);
   const followUps = new Map();
   for (const t of records) {

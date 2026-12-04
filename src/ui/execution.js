@@ -1,10 +1,13 @@
 import { ago, esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
-import { isClaimActive } from '../core/domain.js';
+import { isClaimActive, projectLastAt } from '../core/domain.js';
 import { D, S } from '../core/store.js';
 import { agentBadge, stIcon } from './helpers.js';
 
-export const projectAge = p => (typeof p.last === 'number' && p.last > 0 ? ago(p.last) : typeof p.last === 'string' && p.last.trim() ? esc(p.last) : '—');
+export const projectAge = p => {
+  const at = projectLastAt(D(), p);
+  return at ? ago(at) : typeof p?.last === 'string' && p.last.trim() ? esc(p.last) : '—';
+};
 export const needsPill = '<span class="exec-pill needs-pill">Needs you</span>';
 export const soloAssignee = t => t.assignee === D().me && !D().members.some(m => m.id !== D().me && m.status === 'active');
 export const taskLink = t =>

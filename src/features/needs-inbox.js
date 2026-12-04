@@ -19,13 +19,14 @@ export function inboxCoverage() {
 }
 export async function loadNeedsInbox() {
   if (S.ui.route !== 'home' || !partialInbox() || loading || revision === getRev()) return;
-  revision = getRev();
+  const targetRev = getRev();
   loading = true;
   failed = false;
   try {
     const r = await fetch(workspaceApi + '/inbox?type=blocker,mention&unread=true', { headers: await workspaceHeaders() });
     if (!r.ok) throw new Error('Cannot load older inbox items.');
     older = (await r.json()).notifications;
+    revision = targetRev;
   } catch {
     failed = true;
   } finally {

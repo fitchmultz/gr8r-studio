@@ -1,7 +1,8 @@
 /* ---------------- CONTEXT MENUS ---------------- */
 import { ic } from '../core/icons.js';
 import { ST, isClosedStatus } from '../core/constants.js';
-import { proj, task } from '../core/store.js';
+import { S, proj, task, visibleProjects } from '../core/store.js';
+import { hiddenMissionProjectIds } from '../features/mission-control.js';
 
 export function ctxMenu(p) {
   const I = (act, icon, label, extra = '', r = '') =>
@@ -32,9 +33,11 @@ export function ctxMenu(p) {
   if (p.ctx === 'project') {
     const pr = proj(p.id);
     if (!pr) return '';
+    const hiddenOnMc = hiddenMissionProjectIds(visibleProjects(), S.prefs).has(pr.id);
     return (
       I('openProject', 'arrow-up-right', 'Open') +
       I('toggleFavProj', 'star', pr.fav ? 'Remove from favorites' : 'Add to favorites') +
+      I('toggleHideProj', hiddenOnMc ? 'eye' : 'eye-off', hiddenOnMc ? 'Show on Mission Control' : 'Hide on Mission Control') +
       I('editProject', 'pencil', 'Rename & edit') +
       I('copyLink', 'link', 'Copy link') +
       I('dupProject', 'copy', 'Duplicate') +

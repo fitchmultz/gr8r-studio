@@ -76,7 +76,7 @@ export function renderSidebar() {
     d = D();
   const unreadInbox = unreadNotifCount();
   const projects = [...projectWork(d).values()];
-  const active = projects.filter(w => w.open || w.claimed).sort((a, b) => recentProject(b.project) - recentProject(a.project));
+  const active = projects.filter(w => w.open || w.claimed).sort((a, b) => recentProject(b.project, d) - recentProject(a.project, d));
   const idle = projects.filter(w => !w.open && !w.claimed).sort((a, b) => a.project.name.localeCompare(b.project.name));
   const idleOpen = !!S.views.sidebar?.idleOpen;
   const projectRow = ({ project: p, open, claimed }) =>
