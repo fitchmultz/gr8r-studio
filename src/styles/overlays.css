@@ -93,7 +93,7 @@
   top: 0;
   right: 0;
   bottom: 0;
-  width: min(620px, 100vw);
+  width: min(820px, 64vw);
   background: var(--surface);
   border-left: 1px solid var(--border);
   box-shadow: -18px 0 40px -24px rgba(0, 0, 0, 0.25);
@@ -117,7 +117,7 @@
   animation-delay: 0.1s;
 }
 .drawer.full {
-  width: min(980px, calc(100vw - 48px));
+  width: min(1080px, 86vw);
   right: 50%;
   transform: translateX(50%);
   top: 24px;

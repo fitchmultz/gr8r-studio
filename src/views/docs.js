@@ -54,7 +54,7 @@ export function docsHtml(pid) {
                 ${
                   isEditing
                     ? `<textarea class="input mono" id="doc-body" data-in="docBody" data-id="${sel.id}" placeholder="Write Markdown (# headings, - lists, \`\`\` code fences, [links](https://…))…" aria-label="Document Markdown" style="width:100%;min-height:360px;line-height:1.6;padding:14px;font-size:13px;resize:vertical">${esc(sel.body || '')}</textarea>`
-                    : `<div class="rte"><div class="rte-body" style="min-height:240px">${sel.body ? markdownToHtml(sel.body) : '<p class="faint">Empty document — click Edit to write Markdown.</p>'}</div></div>`
+                    : `<div><div class="md-prose" style="min-height:240px">${sel.body ? markdownToHtml(sel.body) : '<p class="faint">Empty document — click Edit to write Markdown.</p>'}</div></div>`
                 }
               </div>`
             : empty(

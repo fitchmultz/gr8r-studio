@@ -26,7 +26,7 @@ export function pageTasks() {
   else if (v.mode === 'table') body = tableHtml(ts, key);
   else body = `<div class="list-wrap">${listHtml(groupTasks(ts, v.group), key, { cols: ['status', 'assignee', 'priority', 'due', 'project'] })}</div>`;
   return `<div class="page flush">
-    <div class="ph"><div><h1>Tasks</h1><p>Every task across ${visibleProjects().filter(canSee).length} projects.</p></div><div class="acts"><button class="btn btn-primary" data-a="newTask">${ic('plus', 14)}New task</button></div></div>
+    <div class="ph"><div><h1>All tasks</h1><p>Every task across ${visibleProjects().filter(canSee).length} projects.</p></div><div class="acts"><button class="btn btn-primary" data-a="newTask">${ic('plus', 14)}New task</button></div></div>
     ${viewToolbar(key, { right, cols: v.mode === 'table', group: v.mode !== 'board' })}
     ${body}
   </div>`;

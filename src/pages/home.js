@@ -1,112 +1,75 @@
-/* ---------- HOME ---------- */
-import { DAY, MONL, TODAY, WDL, diffD, esc, fmtDate, parse } from '../core/utils.js';
+import { DAY, esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
-import { isClosedStatus } from '../core/constants.js';
-import { D, S, allTasks, canSee, isOver, pColor, progressOf, proj, visibleProjects } from '../core/store.js';
-import { av, avStack, empty, pIcon, pStatus, prIcon, progBar } from '../ui/helpers.js';
-import { sortTasks } from '../shell/view-engine.js';
-import { actHtml, miniRow } from '../components/task-list.js';
+import { visibleProjectsOf } from '../core/domain.js';
+import { S, proj } from '../core/store.js';
+import { agentBadge } from '../ui/helpers.js';
+import { workRow } from '../components/work-row.js';
+import { needsInboxData, inboxCoverage } from '../features/needs-inbox.js';
+import { completedTime, hiddenMissionProjectIds, missionLanes } from '../features/mission-control.js';
 
+function section(title, icon, items, empty, end = '', cls = '') {
+  return `<section class="mc-section ${cls}"><header><h2>${ic(icon, 16)}${title}</h2><span class="cnt">${items.length}</span>${end}</header>${items.join('') || `<p class="mc-empty">${empty}</p>`}</section>`;
+}
 export function pageHome() {
-  const h = new Date().getHours();
-  const greet = h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
-  const all = allTasks();
-  const mineAll = all.filter(t => t.assignee === D().me);
-  const activeP = visibleProjects().filter(p => canSee(p) && p.status !== 'complete');
-  const open = all.filter(t => !isClosedStatus(t.status));
-  const doneWk = all.filter(t => t.status === 'done' && t.completedAt && Date.now() - t.completedAt < 7 * DAY);
-  const over = all.filter(isOver);
-  const tab = S.ui.homeTab;
-  const lists = {
-    upcoming: sortTasks(
-      mineAll.filter(t => !isClosedStatus(t.status) && !isOver(t)),
-      { f: 'due', dir: 1 },
-    ),
-    overdue: mineAll.filter(isOver),
-    completed: sortTasks(
-      mineAll.filter(t => t.status === 'done'),
-      { f: 'updated', dir: 1 },
-    ),
-  };
-  const cur = lists[tab].slice(0, 7);
-  const dl = (lab, a, b) => {
-    const ts = sortTasks(
-      open.filter(t => t.due && diffD(parse(t.due), TODAY) >= a && diffD(parse(t.due), TODAY) <= b),
-      { f: 'priority', dir: 1 },
-    );
-    return { lab, ts };
-  };
-  const dls = [dl('Today', 0, 0), dl('Tomorrow', 1, 1), dl('This week', 2, 7)];
-  return `<div class="page">
-    <div class="ph"><div><h1>${greet}, ${esc(S.prefs.name.split(' ')[0])}</h1><p><span class="num">${WDL[TODAY.getDay()]}, ${MONL[TODAY.getMonth()]} ${TODAY.getDate()}</span> · Here's what's happening across your workspace.</p></div>
-      <div class="acts"><button class="btn btn-secondary hide-m" data-a="newProject">${ic('folder-plus', 14)}New project</button><button class="btn btn-primary" data-a="newTask">${ic('plus', 14)}New task</button></div></div>
-    <div class="stats" style="margin-bottom:16px">
-      <button class="stat" data-a="go" data-r="projects"><span class="k">${ic('folder-kanban', 14)}Active projects</span><span class="v">${activeP.length}</span><span class="d">${activeP.filter(p => p.status === 'risk').length} at risk</span></button>
-      <button class="stat" data-a="goTasks" data-f="open"><span class="k">${ic('circle-dashed', 14)}Open tasks</span><span class="v">${open.length}</span><span class="d">${open.filter(t => t.assignee === D().me).length} assigned to you</span></button>
-      <button class="stat" data-a="goTasks" data-f="done"><span class="k">${ic('circle-check', 14)}Completed</span><span class="v">${doneWk.length}</span><span class="d up">this week</span></button>
-      <button class="stat" data-a="goTasks" data-f="overdue"><span class="k">${ic('clock-alert', 14)}Overdue</span><span class="v" style="${over.length ? 'color:var(--red)' : ''}">${over.length}</span><span class="d ${over.length ? 'bad' : ''}">${over.length ? 'need attention' : 'all on track'}</span></button>
-    </div>
-    <div class="grid2">
-      <div class="stack">
-        <section class="panel" aria-labelledby="h-mytasks">
-          <div class="panel-h"><h2 id="h-mytasks">My tasks</h2>
-            <div class="acts"><div class="seg" role="tablist">${[
-              ['upcoming', 'Upcoming'],
-              ['overdue', 'Overdue'],
-              ['completed', 'Completed'],
-            ]
-              .map(
-                ([k, n]) =>
-                  `<button role="tab" class="${tab === k ? 'on' : ''}" data-a="set" data-k="homeTab" data-v="${k}">${n} <span class="faint">${lists[k].length}</span></button>`,
-              )
-              .join('')}</div>
-            <button class="ibtn ibtn-sm" data-a="go" data-r="mytasks" data-tip="Open My Tasks" aria-label="Open My Tasks">${ic('arrow-up-right', 15)}</button></div></div>
-          ${cur.length ? cur.map(t => miniRow(t, { av: false })).join('') : empty(tab === 'overdue' ? 'circle-check' : 'list-checks', tab === 'overdue' ? 'Nothing overdue' : 'No tasks here', tab === 'overdue' ? 'Every task assigned to you is on schedule.' : 'Add a task to get things moving.', '', 'sm')}
-          ${lists[tab].length > 7 ? `<button class="addrow" style="padding-left:14px;border-top:1px solid var(--divider);border-bottom:0" data-a="go" data-r="mytasks">View all ${lists[tab].length} tasks ${ic('arrow-right', 13)}</button>` : ''}
-        </section>
-        <section class="panel">
-          <div class="panel-h"><h2>Project progress</h2><div class="acts"><button class="btn btn-sm btn-ghost" data-a="go" data-r="projects">All projects</button></div></div>
-          <div style="overflow-x:auto"><table class="perm-t" style="min-width:560px"><thead><tr><th style="padding-left:14px">Project</th><th style="text-align:left">Status</th><th style="text-align:left;width:26%">Progress</th><th style="text-align:left">Due</th><th style="text-align:right;padding-right:14px">Team</th></tr></thead><tbody>
-          ${activeP
-            .filter(canSee)
-            .map(p => {
-              const pr = progressOf(p.id);
-              return `<tr style="cursor:pointer" data-a="go" data-r="project" data-id="${p.id}" data-tab="overview"><td style="padding-left:14px"><span class="row">${pIcon(p, '', 14)}<b style="font-weight:500">${esc(p.name)}</b></span></td><td style="text-align:left">${pStatus(p.status)}</td><td><span class="row">${progBar(pr, p.status === 'risk' ? 'red' : '')}<span class="num faint" style="font-size:11.5px;width:30px">${pr}%</span></span></td><td style="text-align:left" class="num muted">${fmtDate(p.due)}</td><td style="text-align:right;padding-right:14px">${avStack(p.members, 3)}</td></tr>`;
-            })
-            .join('')}
-          </tbody></table></div>
-        </section>
-      </div>
-      <div class="stack">
-        <section class="panel">
-          <div class="panel-h"><h2>Upcoming deadlines</h2><div class="acts"><button class="btn btn-sm btn-ghost" data-a="go" data-r="calendar">${ic('calendar', 13)}Calendar</button></div></div>
-          <div class="panel-b" style="padding-bottom:6px">
-          ${dls
-            .map(
-              g => `<div style="margin-bottom:10px"><div class="row" style="font-size:11.5px;font-weight:600;color:var(--text-2);margin-bottom:4px">${g.lab}<span class="faint" style="font-weight:500">${g.ts.length}</span></div>
-            ${
-              g.ts.length
-                ? g.ts
-                    .slice(0, 4)
-                    .map(
-                      t =>
-                        `<div class="row" style="height:30px;cursor:pointer;gap:8px;font-size:13px" data-a="openTask" data-id="${t.id}"><span class="pdot" style="--c:${pColor(proj(t.project))}"></span><span class="trunc grow">${esc(t.title)}</span>${prIcon(t.priority, 13)}${av(t.assignee, 'sm')}</div>`,
-                    )
-                    .join('') + (g.ts.length > 4 ? `<div class="faint" style="font-size:11.5px;padding-left:16px">+${g.ts.length - 4} more</div>` : '')
-                : `<div class="faint" style="font-size:12.5px;padding:4px 0 2px">Nothing due</div>`
-            }</div>`,
-            )
-            .join('')}
-          </div>
-        </section>
-        <section class="panel">
-          <div class="panel-h"><h2>Recent activity</h2><div class="acts"><button class="btn btn-sm btn-ghost" data-a="go" data-r="activity">View all</button></div></div>
-          <div class="panel-b feed lined">${D()
-            .activity.slice(0, 7)
-            .map(a => actHtml(a, { proj: true }))
-            .join('')}</div>
-        </section>
-      </div>
-    </div>
+  const inboxData = needsInboxData();
+  const hiddenIds = hiddenMissionProjectIds(visibleProjectsOf(inboxData), S.prefs);
+  const hiding = Boolean(S.prefs.hidePersonal && hiddenIds.size);
+  const hideLabel =
+    hiddenIds.size === 1
+      ? `Hide ${esc(proj([...hiddenIds][0])?.name || 'project')}`
+      : hiddenIds.size > 1
+        ? `Hide ${hiddenIds.size} projects`
+        : 'Hide personal projects';
+  const { active, needs, ready, shipped, byId } = missionLanes(inboxData, S.prefs);
+  const metrics = [
+    ['Active', active.length, 'active'],
+    ['Needs you', needs.length, 'needs'],
+    ['Ready', ready.length, 'ready'],
+    ['Shipped 7d', shipped.filter(t => completedTime(t) >= Date.now() - 7 * DAY).length, 'shipped'],
+  ];
+  const coverage = inboxCoverage();
+  const toggle = S.ui.allReady === 'yes';
+  return `<div class="page wide mission"><div class="ph"><div><div class="mc-kicker">Workspace / Operations</div><h1>Mission Control</h1></div><div class="acts"><button class="btn btn-secondary" aria-pressed="${hiding}" data-a="togglePersonal">${ic(hiding ? 'check' : 'list-filter', 14)}${hideLabel}</button><button class="btn btn-primary" data-a="newTask">${ic('plus', 14)}New task</button></div></div>
+  <div class="mc-metrics">${metrics.map(([label, n, cls]) => `<div class="metric ${cls}"><span>${label}</span><b>${n}</b></div>`).join('')}</div>
+  ${coverage ? `<p class="faint">${coverage}</p>` : ''}
+  ${
+    needs.length
+      ? section(
+          'Needs you',
+          'octagon-alert',
+          (S.ui.showNeeds === 'all' ? needs : needs.slice(0, 5)).map(n => {
+            const t = byId.get(n.task);
+            return `<div class="work-row"><div class="work-main"><div class="work-context"><span class="mono">${esc(t?.key || proj(n.project)?.key || 'Workspace')}</span>${agentBadge(n.agent)}</div><button class="work-title" ${t ? `data-a="openTask" data-id="${esc(t.id)}"` : 'data-a="go" data-r="inbox"'}>${esc(t?.title || n.text)}</button><div class="work-summary">${esc(n.snippet || n.text)}</div></div><button class="btn btn-ghost btn-sm" data-a="dismissNeeds" data-id="${esc(n.id)}">Dismiss</button></div>`;
+          }),
+          '',
+          needs.length > 5
+            ? `<button class="section-link" data-a="set" data-k="showNeeds" data-v="${S.ui.showNeeds === 'all' ? 'few' : 'all'}">${S.ui.showNeeds === 'all' ? 'Show latest 5' : `View all ${needs.length} →`}</button>`
+            : '',
+          'attention',
+        )
+      : ''
+  }
+  ${section(
+    'Active execution',
+    'activity',
+    active.map(t => workRow(t, 'active')),
+    'No active claims or tasks in progress or review.',
+  )}
+  ${section(
+    'Ready queue',
+    'list-checks',
+    (toggle ? ready : ready.slice(0, 15)).map(t => workRow(t, 'ready')),
+    'No unblocked tasks are waiting.',
+    ready.length > 15
+      ? `<button class="section-link" data-a="set" data-k="allReady" data-v="${toggle ? 'no' : 'yes'}">${toggle ? 'Show top 15' : 'View all ready tasks →'}</button>`
+      : '',
+  )}
+  ${section(
+    'Recently shipped',
+    'circle-check',
+    shipped.slice(0, 12).map(t => workRow(t, 'shipped')),
+    'Completed tasks will appear here.',
+    '<button class="section-link" data-a="go" data-r="shipped">View all shipped →</button>',
+  )}
   </div>`;
 }

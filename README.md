@@ -1,12 +1,9 @@
 # Gr8r Studio
 
-A calm, structured project management workspace: home dashboard, inbox, my tasks, projects with
-board / list / table / calendar / timeline / files views, members, teams, activity and settings.
+Mission Control for personal engineering projects and coding agents. Home surfaces blockers, active claims, ready tasks, and recent outcomes. Open Shipped (`#/shipped`) for the execution log, Inbox for notifications, All tasks for the backlog, Projects for specs and files, and Activity for the event feed.
 
 Built with plain JavaScript ES modules and CSS, bundled by [Vite](https://vite.dev). There is no
 UI framework and no runtime dependency.
-
-![Gr8r Studio home dashboard](docs/preview.png)
 
 ## Getting started
 
@@ -15,7 +12,7 @@ Requires Node.js 24.5+ (`.nvmrc` pins 26 Active LTS).
 ```bash
 npm install
 npm run dev          # http://localhost:5173 with hot reload
-npm run build        # standalone static build in dist/ (localStorage only, no sync)
+npm run build        # standalone static build in dist/ (IndexedDB cache, no sync)
 npm run build:server # self-hosted build in dist/ with sync enabled (VITE_SYNC_URL=/api)
 npm run preview      # serve the production build locally
 npm run lint         # ESLint
@@ -35,6 +32,7 @@ eslint.config.js        lint rules (ESLint flat config); formatting by Prettier 
 docs/preview.png        README screenshot
 cli/
   gr8r.js               zero-dependency CLI for the domain API
+extensions/gr8r.js      deferred gr8r tool for Pi agents (CLI-backed)
 skills/
   gr8r-studio/SKILL.md  agent skill documenting the gr8r CLI and workflows
 src/
@@ -71,6 +69,8 @@ Dependencies point downward:
 2. `ui/`, `shell/`, `components/`, `pages/`, `views/`, `overlays/` and `features/` render HTML from state.
 3. `actions/` change state and re-render. Each action module registers its handlers on the
    shared action table (`A`) when it loads, so `main.js` imports them after `actions/actions.js`.
+
+Task specifications use GitHub Flavored Markdown (`descMd`); the reader also renders legacy HTML descriptions and Markdown comments. Press **E** in the reader to edit the spec and **Cmd/Ctrl+Enter** to save.
 
 ## Conventions
 
@@ -116,7 +116,7 @@ npm run build:server    # equivalent to: VITE_SYNC_URL=/api npm run build
 cd server && GR8R_TOKEN=<secret> npm start    # app + sync API on 127.0.0.1:4180
 ```
 
-> **Important:** Self-hosted deployments must build with `npm run build:server` (or `VITE_SYNC_URL=/api npm run build`). A bare `npm run build` leaves `VITE_SYNC_URL` unset and builds a standalone localStorage-only frontend that does not sync with `/api`.
+> **Important:** Self-hosted deployments must build with `npm run build:server` (or `VITE_SYNC_URL=/api npm run build`). A bare `npm run build` leaves `VITE_SYNC_URL` unset and builds a standalone IndexedDB-backed frontend that does not sync with `/api`.
 
 - `GR8R_TOKEN` is the single shared bearer token. Clients on private loopback or
   Tailscale Serve routes fetch it from `GET /api/config` at startup, so rotating

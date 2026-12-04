@@ -14,7 +14,7 @@ export function av(id, cls = '', tip = true) {
     .map(x => x[0])
     .join('')
     .slice(0, 2);
-  return `<span class="av ${cls}" style="--c:${m.c}" ${tip ? `data-tip="${esc(m.name)}"` : ''} aria-label="${esc(m.name)}">${ini}</span>`;
+  return `<span class="av ${cls}" style="--c:${esc(m.c)}" ${tip ? `data-tip="${esc(m.name)}"` : ''} aria-label="${esc(m.name)}">${esc(ini)}</span>`;
 }
 export function avStack(ids, max = 4, cls = 'sm') {
   const v = ids.slice(0, max);
@@ -49,7 +49,7 @@ export const stPill = st => `${stIcon(st)}<span>${ST[st].name}</span>`;
 export const prPill = p => `${prIcon(p)}<span>${PR[p || 'none'].name}</span>`;
 export const lbl = id => {
   const l = labelOf(id) || LB[id];
-  return l ? `<span class="lbl" style="--c:${l.c}"><i></i>${esc(l.name)}</span>` : '';
+  return l ? `<span class="lbl" style="--c:${esc(l.c)}"><i></i>${esc(l.name)}</span>` : '';
 };
 export function formatAgentLabel(agent) {
   if (!agent) return '';
@@ -62,7 +62,7 @@ export function formatAgentLabel(agent) {
 }
 export const agentBadge = agent =>
   agent
-    ? `<span class="badge" style="gap:4px;font-family:var(--mono);font-size:10.5px;height:18px;padding:0 6px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="Agent: ${esc(agent)}">${ic('bot', 11)}<span class="trunc">${esc(formatAgentLabel(agent))}</span></span>`
+    ? `<span class="badge agent-badge" style="gap:4px;font-family:var(--mono);font-size:10.5px;height:18px;padding:0 6px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="Agent: ${esc(agent)}">${ic('bot', 11)}<span class="trunc">${esc(formatAgentLabel(agent))}</span></span>`
     : '';
 export const pIcon = (p, cls = '', s = 15) => `<span class="picon ${cls}" style="--c:${pColor(p)}">${ic(p.icon, s)}</span>`;
 export const pStatus = s => `<span class="pstatus" style="--c:${PSTAT[s].c}"><i></i>${PSTAT[s].name}</span>`;

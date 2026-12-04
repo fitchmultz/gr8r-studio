@@ -6,7 +6,6 @@ import { PR, PSTAT, isClosedStatus } from '../core/constants.js';
 import { seed } from '../data/seed.js';
 import {
   D,
-  DEFAULT_PREFS,
   S,
   adjustUnreadCount,
   allTasks,
@@ -46,7 +45,6 @@ import {
   makeProjectKey,
   nextTaskKey,
   releaseTask as domainReleaseTask,
-  removeMember as domainRemoveMember,
   removeSubtask as domainRemoveSubtask,
   toggleReaction as domainToggleReaction,
   updateDoc as domainUpdateDoc,
@@ -55,7 +53,9 @@ import {
   updateSubtask as domainUpdateSubtask,
 } from '../core/domain.js';
 import { isSyncEnabled, loadMoreFeed, markAllInboxReadRemote, uploadBlobToServer } from '../core/sync.js';
-import { htmlToMarkdown, markdownToHtml } from '../core/markdown.js';
+import { dismissOlder } from '../features/needs-inbox.js';
+import { hiddenMissionProjectIds, toggleHiddenMissionProject } from '../features/mission-control.js';
+import { specSource } from '../components/spec-reader.js';
 import { fileType, formatAgentLabel, fsize } from '../ui/helpers.js';
 import { effectiveDark } from '../core/theme.js';
 import { mutate, toast } from '../ui/toast.js';
@@ -113,19 +113,6 @@ function renderUndo(undo) {
     undo();
     render();
   };
-}
-// Team deletion lives in actions/teams.js. It changes only the team record and
-// the team field on its members and projects.
-export function snapshot() {
-  const finish = captureUndo({ teams: () => true, members: () => ['team'], projects: () => ['team'] });
-  let undo;
-  queueMicrotask(() => {
-    undo = renderUndo(finish());
-  });
-  return () => undo?.();
-}
-export function restore(undo) {
-  undo();
 }
 export async function copy(text, msg = 'Link copied') {
   try {
@@ -478,6 +465,7 @@ A.openTask = el => {
     return;
   }
   if (!S.ui.drawer || !document.activeElement?.closest?.('.drawer')) S.ui.drawerOpener = el.isConnected ? focusKey(el) : S.ui.drawerOpener;
+  S.ui.specEdit = null;
   S.ui.drawer = id;
   S.ui.drawerFull = S.prefs.openTasks === 'full' || (S.ui.drawerFull && S.ui.drawer === id);
   S.ui.pop = null;
@@ -492,6 +480,7 @@ A.openTask = el => {
 };
 A.closeDrawer = () => {
   S.ui.drawer = null;
+  S.ui.specEdit = null;
   S.ui.drawerFull = false;
   S.ui.subOpen = null;
   if (location.hash.startsWith('#/task/')) syncHashToState(true);
@@ -633,9 +622,11 @@ A.delTask = el => {
 A.editTask = el => {
   const t = task(el.dataset.id);
   if (!t) return;
+  const desc = specSource(t);
   S.ui.form = {
     title: t.title,
-    desc: htmlToMarkdown(t.desc),
+    desc,
+    baseDesc: desc,
     project: t.project,
     parent: t.parent || null,
     status: t.status,
@@ -737,23 +728,43 @@ A.submitTask = () => {
   };
   if (m.edit) {
     const t = task(m.edit);
-    if (
-      !mutate(() => {
-        applyPatch(t, base);
-        if (f.desc !== htmlToMarkdown(t.desc)) t.desc = markdownToHtml(f.desc);
-      })
-    )
+    if (!t) {
+      S.ui.modals.pop();
+      render();
       return;
-    S.ui.modals.pop();
-    if (rawFiles.length) handleFiles(rawFiles, { project: t.project, task: t.id });
-    render();
-    toast('Changes saved');
+    }
+    const descEdited = f.desc !== f.baseDesc;
+    const commitEdit = () => {
+      const cur = task(m.edit);
+      if (!cur) return;
+      if (
+        !mutate(() => {
+          applyPatch(cur, { ...base, ...(descEdited ? { descMarkdown: f.desc } : {}) });
+        })
+      )
+        return;
+      S.ui.modals = S.ui.modals.filter(item => item !== m);
+      if (rawFiles.length) handleFiles(rawFiles, { project: cur.project, task: cur.id });
+      render();
+      toast('Changes saved');
+    };
+    if (descEdited && f.baseDesc !== undefined && specSource(t) !== f.baseDesc && specSource(t) !== f.desc) {
+      confirmDlg({
+        title: 'Overwrite newer specification?',
+        body: 'This task’s specification was updated while you were editing. Saving will replace the newer text.',
+        ok: 'Overwrite',
+        danger: true,
+        run: commitEdit,
+      });
+      return;
+    }
+    commitEdit();
     return;
   }
   let t;
   if (
     !mutate(() => {
-      t = createTask({ ...base, descHtml: markdownToHtml(f.desc) });
+      t = createTask({ ...base, descMarkdown: f.desc });
     })
   )
     return;
@@ -1068,34 +1079,91 @@ A.react = el => {
   });
 };
 
-/* rich text description */
-document.addEventListener('mousedown', e => {
-  const b = e.target.closest('[data-cmd]');
-  if (!b) return;
-  e.preventDefault();
-  const [cmd, arg] = b.dataset.cmd.split(':');
-  if (cmd === 'createLink') {
-    const s = String(getSelection());
-    if (/^https?:\/\//.test(s)) document.execCommand('createLink', false, s);
-    else toast('Select a URL starting with https:// to turn it into a link', { kind: 'info' });
-  } else document.execCommand(cmd, false, arg ? `<${arg}>` : null);
-  const ed = $('#d-desc');
-  if (ed) {
-    const t = task(ed.dataset.rte);
-    t.desc = ed.innerHTML;
-    save();
+A.editSpec = el => {
+  const t = task(el.dataset.id);
+  if (!t) return;
+  const value = specSource(t);
+  S.ui.specEdit = { id: t.id, value, base: value };
+  render();
+  $('#spec-editor')?.focus();
+};
+IN.specDraft = el => {
+  S.ui.specEdit.value = el.value;
+  autosize(el);
+};
+A.cancelSpec = () => {
+  S.ui.specEdit = null;
+  render();
+};
+A.saveSpec = KEY.saveSpec = () => {
+  const draft = S.ui.specEdit;
+  if (!draft) return;
+  const t = task(draft.id);
+  if (!t) {
+    A.cancelSpec();
+    return;
   }
-});
-document.addEventListener('input', e => {
-  const ed = e.target.closest?.('[data-rte]');
-  if (!ed) return;
-  const t = task(ed.dataset.rte);
-  if (t) {
-    t.desc = ed.innerHTML;
-    t.updated = Date.now();
-    save();
+  const commitSpec = () => {
+    const cur = task(draft.id);
+    if (!cur || !mutate(() => applyTaskPatch(D(), cur, { descMarkdown: draft.value }, { by: D().me }))) return;
+    A.cancelSpec();
+    toast('Specification saved');
+  };
+  if (draft.base !== undefined && specSource(t) !== draft.base && specSource(t) !== draft.value) {
+    confirmDlg({
+      title: 'Overwrite newer specification?',
+      body: 'This task’s specification was updated while you were editing. Saving will replace the newer text.',
+      ok: 'Overwrite',
+      danger: true,
+      run: commitSpec,
+    });
+    return;
   }
-});
+  commitSpec();
+};
+A.dismissNeeds = async el => {
+  const n = D().notifs.find(n => n.id === el.dataset.id);
+  if (n) {
+    if (!n.read) A.toggleRead(el);
+    return;
+  }
+  try {
+    await dismissOlder(el.dataset.id);
+  } catch (e) {
+    toast(e.message, { kind: 'err' });
+  }
+};
+A.copyClaim = el => copy('gr8r task claim ' + task(el.dataset.id).key, 'Copied claim command');
+A.toggleHideProj = el => {
+  const p = proj(el.dataset.id);
+  if (!p) return;
+  const { hidden, hidePersonal, hiddenProjects } = toggleHiddenMissionProject(visibleProjects(), S.prefs, p.id);
+  S.prefs.hidePersonal = hidePersonal;
+  S.prefs.hiddenProjects = hiddenProjects;
+  S.ui.pop = null;
+  save();
+  render();
+  toast(hidden ? `Hidden ${p.name} on Mission Control` : `Showing ${p.name} on Mission Control`);
+};
+A.togglePersonal = () => {
+  const ids = hiddenMissionProjectIds(visibleProjects(), S.prefs);
+  if (!ids.size) {
+    toast('Open any project menu (⋯ → Hide on Mission Control) to choose projects to hide.', { kind: 'info' });
+    return;
+  }
+  S.prefs.hidePersonal = !S.prefs.hidePersonal;
+  save();
+  render();
+};
+A.toggleIdle = () => {
+  (S.views.sidebar ??= {}).idleOpen = !S.views.sidebar?.idleOpen;
+  saveViewState();
+  render();
+};
+IN.missionFilter = el => {
+  S.ui[el.dataset.k] = el.value;
+  render();
+};
 
 /* selection & bulk */
 A.selRow = el => {
@@ -1366,6 +1434,7 @@ IN.projSort = el => {
   render();
 };
 A.clearProjFilters = () => {
+  S.ui.projectWork = 'all';
   S.ui.projQ = '';
   S.ui.projStatus = 'all';
   render();
@@ -1529,127 +1598,6 @@ A.delProject = el => {
 A.requestAccess = el => {
   const p = proj(el.dataset.id);
   toast(`Access requested. We'll notify you when ${mem(p?.lead)?.name || 'the owner'} responds.`);
-};
-
-/* sharing & invites */
-A.share = el => {
-  const id = el.dataset.id || curProjectId();
-  S.ui.shareQ = '';
-  S.ui.pop = null;
-  openModal({ type: 'share', id });
-};
-IN.shareQ = el => {
-  S.ui.shareQ = el.value;
-  render();
-};
-A.shareAdd = el => {
-  const p = proj(el.dataset.id);
-  const m = mem(el.dataset.mid);
-  mutate(() => {
-    p.members.push(m.id);
-  });
-  S.ui.shareQ = '';
-  render();
-  toast(`${m.name} can now edit ${p.name}`);
-};
-A.shareInvite = () => {
-  const m = S.ui.modals[S.ui.modals.length - 1];
-  const p = proj(m.id);
-  const v = ($('#share-in')?.value || '').trim();
-  const perm = $('#share-perm')?.value;
-  if (!v) {
-    $('#share-in')?.focus();
-    return;
-  }
-  const ex = D().members.find(x => x.email.toLowerCase() === v.toLowerCase() || x.name.toLowerCase() === v.toLowerCase());
-  if (ex) {
-    if (!p.members.includes(ex.id))
-      mutate(() => {
-        p.members.push(ex.id);
-        p.perms = p.perms || {};
-        p.perms[ex.id] = perm;
-      });
-    S.ui.shareQ = '';
-    render();
-    toast(`Shared with ${ex.name}`);
-    return;
-  }
-  if (!/^\S+@\S+\.\S+$/.test(v)) {
-    toast('Enter a valid email address, like name@company.com', { kind: 'err' });
-    return;
-  }
-  const nm = v
-    .split('@')[0]
-    .replace(/[._-]+/g, ' ')
-    .replace(/\b\w/g, c => c.toUpperCase());
-  mutate(() => {
-    const id = uid('m');
-    D().members.push({ id, name: nm, email: v, role: 'Guest', team: p.team, title: 'Guest', c: '#6B7280', status: 'invited', last: null, tz: '—' });
-    p.members.push(id);
-    p.perms = p.perms || {};
-    p.perms[id] = perm;
-  });
-  S.ui.shareQ = '';
-  render();
-  toast(`Invitation sent to ${v}`);
-};
-IN.sharePerm = el => {
-  const p = proj(el.dataset.id);
-  const mid = el.dataset.mid;
-  if (el.value === '__remove') {
-    const finish = captureUndo({ projects: r => r.id === p.id && ['members'] });
-    mutate(() => {
-      p.members = p.members.filter(x => x !== mid);
-    });
-    toast(`Removed ${mem(mid).name}`, { action: 'Undo', onAction: renderUndo(finish()) });
-  } else {
-    mutate(() => {
-      p.perms = p.perms || {};
-      p.perms[mid] = el.value;
-    });
-    toast(`${mem(mid).name}: ${el.value}`, { ms: 1800 });
-  }
-};
-IN.shareAccess = el => {
-  const p = proj(el.dataset.id);
-  mutate(() => {
-    p.access = el.value;
-  });
-};
-A.viewProfile = el => go('member', { id: el.dataset.id });
-A.assignToMember = el => {
-  S.ui.pop = null;
-  A.newTask({ dataset: { assignee: el.dataset.id } });
-};
-A.removeMember = el => {
-  const m = mem(el.dataset.id);
-  S.ui.pop = null;
-  const n = allTasks().filter(t => t.assignee === m.id && !isClosedStatus(t.status)).length;
-  confirmDlg({
-    title: `Remove ${m.name}?`,
-    body: `${esc(m.name)} will lose access to ${esc(D().ws.name)} immediately.${n ? ` Their <b>${n} open task${n > 1 ? 's' : ''}</b> will become unassigned.` : ''}`,
-    ok: 'Remove member',
-    danger: true,
-    icon: 'user-minus',
-    run: () => {
-      const finish = captureUndo({
-        members: isId(m.id),
-        tasks: t => (t.assignee === m.id || t.subtasks?.some(s => s.assignee === m.id)) && ['assignee', 'subtasks'],
-        projects: p => (p.lead === m.id || p.members?.includes(m.id)) && ['lead', 'members'],
-        notifs: n => n.by === m.id && ['by'],
-        files: f => f.by === m.id && ['by'],
-        docs: d => (d.by === m.id || d.updatedBy === m.id) && ['by', 'updatedBy'],
-      });
-      if (
-        mutate(() => {
-          domainRemoveMember(D(), m);
-        })
-      ) {
-        if (S.ui.route === 'member') go('members');
-        toast(`Removed ${m.name}`, { action: 'Undo', onAction: renderUndo(finish()) });
-      }
-    },
-  });
 };
 IN.memQ = el => {
   S.ui.memQ = el.value;
@@ -1949,26 +1897,6 @@ A.retryOnline = el => {
     toast('Reconnected. All changes are synced.');
   }, 700);
 };
-A.resetDemo = () => {
-  S.ui.pop = null;
-  confirmDlg({
-    title: 'Reset demo data?',
-    body: 'All projects, tasks, and settings in this browser go back to the original sample workspace.',
-    ok: 'Reset data',
-    danger: true,
-    icon: 'rotate-ccw',
-    run: () => {
-      S.data = seed();
-      S.views = {};
-      S.prefs = { ...DEFAULT_PREFS, theme: S.prefs.theme };
-      S.ui.drawer = null;
-      save();
-      go('home');
-      toast('Demo data restored');
-    },
-  });
-};
-
 A.demoToast = el => {
   const v = el.dataset.v;
   if (v === 'err') toast("Your changes couldn't be saved.", { kind: 'err', action: 'Try again', onAction: () => toast('Saved') });

@@ -17,17 +17,10 @@ export function clearDropMarks() {
 document.addEventListener('dragstart', e => {
   const card = e.target.closest?.('[data-drag-card]'),
     row = e.target.closest?.('[data-drag-row]'),
-    cal = e.target.closest?.('[data-drag-cal]'),
-    sp = e.target.closest?.('[data-drag-proj]');
-  const el = card || row || cal || sp;
+    cal = e.target.closest?.('[data-drag-cal]');
+  const el = card || row || cal;
   if (!el) return;
-  DRAG = card
-    ? { type: 'card', id: card.dataset.dragCard }
-    : row
-      ? { type: 'row', id: row.dataset.dragRow }
-      : cal
-        ? { type: 'cal', id: cal.dataset.dragCal }
-        : { type: 'proj', id: sp.dataset.dragProj };
+  DRAG = card ? { type: 'card', id: card.dataset.dragCard } : row ? { type: 'row', id: row.dataset.dragRow } : { type: 'cal', id: cal.dataset.dragCal };
   e.dataTransfer.effectAllowed = 'move';
   try {
     e.dataTransfer.setData('text/plain', DRAG.id);
@@ -101,13 +94,6 @@ document.addEventListener('dragover', e => {
     $$('.over').forEach(x => x !== day && x.classList.remove('over'));
     day.classList.add('over');
     DRAG.day = day.dataset.dropDay;
-  } else if (DRAG.type === 'proj') {
-    const it = e.target.closest('[data-proj-drop]');
-    if (!it) return;
-    e.preventDefault();
-    $$('.drop-before').forEach(x => x.classList.remove('drop-before'));
-    it.querySelector('.sitem')?.classList.add('drop-before');
-    DRAG.before = it.dataset.projDrop;
   }
 });
 document.addEventListener('dragleave', e => {
@@ -188,12 +174,6 @@ document.addEventListener('drop', e => {
     fxSet({ moved: t.id });
     updateTask(t.id, { due: d.day, ...(len != null ? { start: iso(addD(parse(d.day), -len)) } : {}) });
     toast(`Rescheduled “${t.title}” to ${fmtDate(d.day)}`, { ms: 2200 });
-  } else if (d.type === 'proj' && d.before && d.before !== d.id) {
-    const o = D().projOrder.filter(x => x !== d.id);
-    o.splice(o.indexOf(d.before), 0, d.id);
-    D().projOrder = o;
-    save();
-    render();
   }
 });
 

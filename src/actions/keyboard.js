@@ -129,6 +129,10 @@ document.addEventListener('keydown', e => {
       A.closeSub();
       return;
     }
+    if (S.ui.specEdit && S.ui.drawer === S.ui.specEdit.id) {
+      A.cancelSpec();
+      return;
+    }
     if (S.ui.drawer) {
       if (typing) t.blur();
       A.closeDrawer();
@@ -182,7 +186,7 @@ document.addEventListener('keydown', e => {
   const k = e.key;
   if (gPending && Date.now() - gPending < 1200) {
     gPending = 0;
-    const map = { h: 'home', t: 'mytasks', p: 'projects', i: 'inbox', c: 'calendar', s: 'settings', n: 'notifications', a: 'activity', m: 'members' };
+    const map = { h: 'home', t: 'mytasks', p: 'projects', i: 'inbox', d: 'shipped', s: 'settings', n: 'notifications', a: 'activity' };
     if (map[k.toLowerCase()]) {
       e.preventDefault();
       go(map[k.toLowerCase()]);
@@ -221,7 +225,7 @@ document.addEventListener('keydown', e => {
   }
   if ((k === 'e' || k === 'E') && S.ui.drawer) {
     e.preventDefault();
-    A.editTask({ dataset: { id: S.ui.drawer } });
+    A.editSpec({ dataset: { id: S.ui.drawer } });
     return;
   }
 });

@@ -6,7 +6,7 @@ export const _icCache = {};
 export function ic(name, size = 16, cls = '') {
   const k = name + '|' + size + '|' + cls;
   if (_icCache[k]) return _icCache[k];
-  const inner = ICONS[name] || '<rect x="5" y="5" width="14" height="14" rx="3"/>';
+  const inner = Object.hasOwn(ICONS, name) ? ICONS[name] : '<rect x="5" y="5" width="14" height="14" rx="3"/>';
   return (_icCache[k] =
     `<svg class="i ${cls}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`);
 }
@@ -20,5 +20,5 @@ export const MARK = (px = 22) =>
 export function wsLogo(w, px = 22) {
   return w && w.brand
     ? `<span class="ws-logo brand" style="width:${px}px;height:${px}px">${MARK(px)}</span>`
-    : `<span class="ws-logo" style="--c:${w.c};width:${px}px;height:${px}px;font-size:${Math.max(9, Math.round(px * 0.46))}px">${esc(w.name[0])}</span>`;
+    : `<span class="ws-logo" style="--c:${esc(w.c)};width:${px}px;height:${px}px;font-size:${Math.max(9, Math.round(px * 0.46))}px">${esc(w.name[0])}</span>`;
 }

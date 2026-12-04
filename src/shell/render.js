@@ -2,19 +2,20 @@
    SHELL: render loop, router, sidebar, topbar, skeletons, filter engine
    ===================================================================== */
 import { $, $$ } from '../core/utils.js';
-import { TEAMS_SEED } from '../core/constants.js';
 import { canSeeProject, resolveProject, resolveTask } from '../core/domain.js';
-import { D, S, mem, proj, team } from '../core/store.js';
+import { D, S, proj } from '../core/store.js';
 import { applyPrefs } from '../core/theme.js';
 import { enhanceSelects, selectMenu } from '../ui/select.js';
 import { renderShell } from './layout.js';
 import { PTABS } from '../pages/project.js';
 import { tlAfter } from '../views/timeline.js';
 import { renderLayer } from '../overlays/drawer.js';
+import { loadNeedsInbox } from '../features/needs-inbox.js';
 import { placePop } from '../overlays/popovers.js';
 
 export const ROUTE_NAMES = {
   home: 'Home',
+  shipped: 'Shipped',
   inbox: 'Inbox',
   mytasks: 'My Tasks',
   favorites: 'Favorites',
@@ -22,21 +23,18 @@ export const ROUTE_NAMES = {
   search: 'Search',
   overview: 'Overview',
   projects: 'Projects',
-  tasks: 'Tasks',
+  tasks: 'All tasks',
   calendar: 'Calendar',
   timeline: 'Timeline',
-  members: 'Members',
-  member: 'Member',
-  teams: 'Teams',
-  team: 'Team',
+
   activity: 'Activity',
   settings: 'Settings',
-  system: 'Design system',
-  states: 'System states',
+
   archive: 'Archive',
 };
 export const ROUTE_ICONS = {
   home: 'house',
+  shipped: 'circle-check',
   inbox: 'inbox',
   mytasks: 'circle-check',
   favorites: 'star',
@@ -47,12 +45,11 @@ export const ROUTE_ICONS = {
   tasks: 'list-checks',
   calendar: 'calendar',
   timeline: 'chart-gantt',
-  members: 'users',
+
   activity: 'activity',
-  teams: 'users',
+
   settings: 'settings',
-  system: 'component',
-  states: 'layers',
+
   archive: 'archive',
 };
 
@@ -90,8 +87,6 @@ export function buildRouteHash(route, params = {}, drawerRef = null, data = D())
     if (tab === 'board') return `#/project/${safeSeg(projRef)}`;
     return `#/project/${safeSeg(projRef)}/${safeSeg(tab)}`;
   }
-  if (route === 'member' && params?.id) return `#/member/${safeSeg(params.id)}`;
-  if (route === 'team' && params?.id) return `#/team/${safeSeg(params.id)}`;
   if (route === 'settings' && params?.sec) return `#/settings/${safeSeg(params.sec)}`;
   if (ROUTE_NAMES[route]) return `#/${route}`;
   return '#/home';
@@ -124,18 +119,6 @@ export function parseRouteHash(hash, data = D()) {
     const p = resolveProject(data, t.project);
     const allowed = !p || canSeeProject(data, p, data?.me);
     return { route: 'project', params: { id: t.project, tab: 'board' }, drawer: allowed ? t.id : null };
-  }
-  if (head === 'member') {
-    if (!arg1) return { route: 'members', params: {}, drawer: null };
-    const m = (data?.members || []).find(x => x.id === arg1);
-    if (!m) return { route: '404', params: {}, drawer: null, unresolved: true };
-    return { route: 'member', params: { id: m.id }, drawer: null };
-  }
-  if (head === 'team') {
-    if (!arg1) return { route: 'teams', params: {}, drawer: null };
-    const tm = (data?.teams || TEAMS_SEED).find(x => x.id === arg1);
-    if (!tm) return { route: '404', params: {}, drawer: null, unresolved: true };
-    return { route: 'team', params: { id: tm.id }, drawer: null };
   }
   if (head === 'settings') {
     return { route: 'settings', params: arg1 ? { sec: arg1 } : {}, drawer: null };
@@ -255,8 +238,6 @@ export function pageTitle() {
   const u = S.ui;
   let t = ROUTE_NAMES[u.route] || 'Not found';
   if (u.route === 'project' && proj(u.params.id)) t = `${(PTABS.find(x => x[0] === u.params.tab) || [0, 'Saved view'])[1]} · ${proj(u.params.id).name}`;
-  if (u.route === 'member' && mem(u.params.id)) t = mem(u.params.id).name;
-  if (u.route === 'team' && team(u.params.id)) t = team(u.params.id).name;
   return `${t} · ${D().ws.name}`;
 }
 /* Anything clickable is keyboard-reachable: non-native [data-a] controls get a role and a tab stop. */
@@ -339,6 +320,7 @@ export function render() {
 export function afterRender() {
   selectMenu.close();
   enhanceSelects();
+  void loadNeedsInbox();
   placePop();
   $$('textarea[data-autosize]').forEach(autosize);
   const pal = $('#pal-in');

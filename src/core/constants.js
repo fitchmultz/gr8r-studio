@@ -64,6 +64,33 @@ export const PICONS = [
   'sparkles',
 ];
 export const ROLES = ['Owner', 'Admin', 'Member', 'Guest'];
+export const VIEW_FILTER_FIELD_KEYS = ['status', 'assignee', 'priority', 'due', 'project', 'labels', 'created', 'updated'];
+export const VIEW_SORT_OPTIONS = [
+  ['manual', 'Manual', true],
+  ['priority', 'Priority', true],
+  ['due', 'Due date', true],
+  ['start', 'Start date', true],
+  ['title', 'Title', true],
+  ['status', 'Status', true],
+  ['assignee', 'Assignee', true],
+  ['created', 'Created', true],
+  ['updated', 'Updated', true],
+  ['completed', 'Completed', true],
+  ['estimate', 'Estimate', false],
+  ['project', 'Project', false],
+];
+export const VIEW_SORT_LABELS = Object.fromEntries(VIEW_SORT_OPTIONS.map(([id, label]) => [id, label]));
+export const sortableColumnField = col => (Object.hasOwn(VIEW_SORT_LABELS, col) ? col : 'manual');
+export const VIEW_GROUP_OPTIONS = [
+  ['status', 'Status', 'circle-dot'],
+  ['priority', 'Priority', 'signal-high'],
+  ['assignee', 'Assignee', 'user'],
+  ['project', 'Project', 'folder'],
+  ['due', 'Due date', 'calendar'],
+  ['none', 'No grouping', 'minus', 'None'],
+];
+export const VIEW_GROUP_LABELS = Object.fromEntries(VIEW_GROUP_OPTIONS.map(([id, label, , shortLabel]) => [id, shortLabel || label]));
+export const VIEW_MODES = ['list', 'board', 'table'];
 export const TEAMS_SEED = [
   { id: 'design', name: 'Design', icon: 'palette', c: '#8662C9', desc: 'Product design, brand, and research' },
   { id: 'eng', name: 'Engineering', icon: 'code', c: '#3B82C4', desc: 'Web, mobile, and platform engineering' },

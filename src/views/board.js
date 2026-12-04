@@ -4,7 +4,9 @@ import { ic } from '../core/icons.js';
 import { PR, STATUSES, isClosedStatus } from '../core/constants.js';
 import { openDepsOfTask } from '../core/domain.js';
 import { D, S, childrenOf, commentsOf, pColor, proj, task } from '../core/store.js';
-import { av, dueHtml, formatAgentLabel, lbl, prIcon, progBar, stIcon } from '../ui/helpers.js';
+import { av, dueHtml, lbl, prIcon, progBar, stIcon } from '../ui/helpers.js';
+import { boardColumn } from '../features/mission-control.js';
+import { soloAssignee, taskSignals } from '../ui/execution.js';
 import { fxc } from '../shell/render.js';
 
 export function kcard(t, opt = {}) {
@@ -26,21 +28,21 @@ export function kcard(t, opt = {}) {
       <span class="key">${t.key}</span>
       ${parentTask ? `<span class="m mono" data-tip="Sub-issue of ${esc(parentTask.key)}: ${esc(parentTask.title)}" style="font-size:11px">↳ ${parentTask.key}</span>` : ''}
       ${kids.length ? `<span class="m num" data-tip="${doneKids}/${activeKids.length} sub-issues done">${ic('git-fork', 12)}${doneKids}/${activeKids.length}</span>` : ''}
-      ${t.claimedBy ? `<span class="m mono" data-tip="Claimed by ${esc(t.claimedBy)}" title="Claimed by ${esc(t.claimedBy)}" style="font-size:11px;max-width:160px">${ic('bot', 12)}<span class="trunc">${esc(formatAgentLabel(t.claimedBy))}</span></span>` : ''}
+      ${taskSignals(t)}
       ${!isClosedStatus(t.status) && openDeps.length ? `<span class="m" data-tip="Blocked by ${esc(openDeps.map(d => d.key).join(', '))}" style="color:var(--amber)">${ic('lock', 12)}</span>` : ''}
       <button class="m" data-a="pop" data-pop="priority" data-id="${t.id}" data-tip="${PR[t.priority].name}" aria-label="Priority: ${PR[t.priority].name}">${prIcon(t.priority, 13)}</button>
       ${t.due ? `<button class="m" data-a="pop" data-pop="date" data-field="due" data-id="${t.id}" aria-label="Due date">${dueHtml(t)}</button>` : ''}
-      ${t.recur ? `<span class="m" data-tip="Repeats ${t.recur.toLowerCase()}">${ic('repeat', 12)}</span>` : ''}
+      ${t.recur ? `<span class="m" data-tip="Repeats ${esc(t.recur.toLowerCase())}">${ic('repeat', 12)}</span>` : ''}
       ${cc ? `<span class="m" aria-label="${cc} comments">${ic('message-square', 12)}${cc}</span>` : ''}
       ${ac ? `<span class="m" aria-label="${ac} attachments">${ic('paperclip', 12)}${ac}</span>` : ''}
-      <button class="m" data-a="pop" data-pop="assignee" data-id="${t.id}" style="margin-left:auto" aria-label="Assignee">${av(t.assignee, 'sm')}</button>
+      ${soloAssignee(t) ? '' : `<button class="m" data-a="pop" data-pop="assignee" data-id="${t.id}" style="margin-left:auto" aria-label="Assignee">${av(t.assignee, 'sm')}</button>`}
     </div>
     <div class="hacts"><button class="ibtn ibtn-xs" data-a="toggleDone" data-id="${t.id}" data-tip="${isClosedStatus(t.status) ? 'Reopen' : 'Mark complete'}" aria-label="${isClosedStatus(t.status) ? 'Reopen' : 'Mark complete'}">${ic(isClosedStatus(t.status) ? 'rotate-ccw' : 'check', 13)}</button><button class="ibtn ibtn-xs" data-a="editTask" data-id="${t.id}" data-tip="Quick edit" aria-label="Quick edit">${ic('pencil', 12)}</button><button class="ibtn ibtn-xs" data-a="ctxBtn" data-ctx="task" data-id="${t.id}" aria-label="More">${ic('ellipsis', 13)}</button></div>
   </div>`;
 }
 export function boardHtml(ts, key, opt = {}) {
   return `<div class="board" data-keep="board:${key}">${STATUSES.map(s => {
-    const col = ts.filter(t => t.status === s.id).sort((a, b) => a.order - b.order);
+    const col = boardColumn(ts, s.id, S.views[key]?.sort.f);
     const ck = key + ':' + s.id;
     const isCollapsed = S.ui.collapsedCols[ck] ?? (s.id === 'canceled' && col.length === 0);
     if (isCollapsed)

@@ -13,7 +13,10 @@
   2. `src/ui/`, `src/shell/`, `src/components/`, `src/pages/`, `src/views/`, `src/overlays/`, `src/features/` render HTML from the store (`S`).
   3. `src/actions/` mutate state and re-render.
 - Domain mutations go through `src/core/domain.js` so the browser UI, REST API (`server/api.js`), and CLI (`cli/gr8r.js`) enforce identical invariants.
-- Client sync (`src/core/sync.js`) is compile-time gated on `import.meta.env.VITE_SYNC_URL`. If `VITE_SYNC_URL` is unset at build time, the frontend compiles as a standalone localStorage-only app and never calls `/api`.
+- Client sync (`src/core/sync.js`) is compile-time gated on `import.meta.env.VITE_SYNC_URL`. If `VITE_SYNC_URL` is unset at build time, the frontend compiles as a standalone IndexedDB-backed app and never calls `/api`.
+
+- Home (`#/home`), Shipped (`#/shipped`), Inbox, All tasks (`#/tasks`), Projects, and Activity are the main Mission Control routes. The task reader renders GFM from `descMd`; save edits through `applyTaskPatch` using `descMarkdown`.
+- `extensions/gr8r.js` exposes the deferred `gr8r` tool in Pi. Keep its commands aligned with the CLI.
 
 ## Checks
 
@@ -68,4 +71,4 @@ ssh m1-mbp '
 
 ### CLI & Skill Rollout
 
-Changes to `cli/gr8r.js` or `skills/gr8r-studio/SKILL.md` must also be rolled out to `~/.pi/agent/git/github.com/fitchmultz/gr8r-studio` across all five devices (`mitchs-m5-mbp`, `m1-mbp`, `alienarchy`, `mitchs-workos-m5`, `fold8`) via `mitch-devices` (`pi-package-rollout`).
+Changes to `cli/gr8r.js`, `extensions/gr8r.js`, or `skills/gr8r-studio/SKILL.md` must also be rolled out to `~/.pi/agent/git/github.com/fitchmultz/gr8r-studio` across all five devices (`mitchs-m5-mbp`, `m1-mbp`, `alienarchy`, `mitchs-workos-m5`, `fold8`) via `mitch-devices` (`pi-package-rollout`).

@@ -1,7 +1,8 @@
 /* ---------- filter engine ---------- */
 import { DAY, TODAY, diffD, esc, parse } from '../core/utils.js';
+import { completedTime } from '../features/mission-control.js';
 import { ic } from '../core/icons.js';
-import { PR, PRIOS, STATUSES } from '../core/constants.js';
+import { PR, PRIOS, STATUSES, VIEW_GROUP_LABELS, VIEW_SORT_LABELS } from '../core/constants.js';
 import { D, S, canSee, isOver, labelsList, mem, pColor, proj, visibleProjects } from '../core/store.js';
 import { av, prIcon, stIcon } from '../ui/helpers.js';
 
@@ -38,7 +39,7 @@ export const FIELDS = {
   labels: {
     name: 'Labels',
     icon: 'tag',
-    opts: () => labelsList().map(l => ({ id: l.id, name: l.name, html: `<span class="pdot" style="--c:${l.c}"></span>` })),
+    opts: () => labelsList().map(l => ({ id: l.id, name: l.name, html: `<span class="pdot" style="--c:${esc(l.c)}"></span>` })),
   },
   created: {
     name: 'Created date',
@@ -111,7 +112,8 @@ export function sortTasks(ts, s) {
       status: t => STATUSES.findIndex(x => x.id === t.status),
       assignee: t => mem(t.assignee)?.name || 'zzz',
       created: t => -t.created,
-      updated: t => -t.updated,
+      updated: t => -(t.updated || 0),
+      completed: t => (t.status === 'done' ? -completedTime(t) : 0),
       estimate: t => t.estimate || 'zzz',
       project: t => proj(t.project)?.name,
     }[s.f] || (t => t.order);
@@ -168,24 +170,12 @@ export function filterChips(key) {
 }
 export function viewToolbar(key, opt = {}) {
   const v = viewOf(key);
-  const sortName = {
-    manual: 'Manual',
-    title: 'Title',
-    due: 'Due date',
-    priority: 'Priority',
-    status: 'Status',
-    created: 'Created',
-    updated: 'Updated',
-    assignee: 'Assignee',
-    start: 'Start date',
-    estimate: 'Estimate',
-    project: 'Project',
-  }[v.sort.f];
+  const sortName = VIEW_SORT_LABELS[v.sort.f] || VIEW_SORT_LABELS.manual;
   return `<div class="toolbar" role="toolbar">
     <div class="inwrap">${ic('search', 13)}<input class="input search-sm" id="vq-${key}" data-in="viewQ" data-key="${key}" placeholder="Search tasks" value="${esc(v.q)}" aria-label="Search tasks"></div>
     <button class="btn btn-ghost ${v.filters.length ? 'on' : ''}" data-a="pop" data-pop="filter" data-key="${key}">${ic('list-filter', 14)}Filter${v.filters.length ? ` <span class="badge accent" style="height:16px;padding:0 5px">${v.filters.length}</span>` : ''}</button>
     <button class="btn btn-ghost" data-a="pop" data-pop="sort" data-key="${key}">${ic('arrow-up-down', 14)}<span class="hide-m">Sort:</span> ${sortName}</button>
-    ${opt.group !== false ? `<button class="btn btn-ghost" data-a="pop" data-pop="group" data-key="${key}">${ic('rows-3', 14)}<span class="hide-m">Group:</span> ${{ status: 'Status', priority: 'Priority', assignee: 'Assignee', project: 'Project', due: 'Due date', none: 'None' }[v.group]}</button>` : ''}
+    ${opt.group !== false ? `<button class="btn btn-ghost" data-a="pop" data-pop="group" data-key="${key}">${ic('rows-3', 14)}<span class="hide-m">Group:</span> ${VIEW_GROUP_LABELS[v.group] || VIEW_GROUP_LABELS.status}</button>` : ''}
     ${opt.cols ? `<button class="btn btn-ghost" data-a="pop" data-pop="cols" data-key="${key}">${ic('columns-3', 14)}Columns</button>` : ''}
     ${opt.extra || ''}
     <span class="sp"></span>
