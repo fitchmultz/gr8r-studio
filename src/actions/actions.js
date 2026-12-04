@@ -54,7 +54,7 @@ import {
 } from '../core/domain.js';
 import { isSyncEnabled, loadMoreFeed, markAllInboxReadRemote, uploadBlobToServer } from '../core/sync.js';
 import { dismissOlder } from '../features/needs-inbox.js';
-import { hiddenMissionProjectIds } from '../features/mission-control.js';
+import { hiddenMissionProjectIds, toggleHiddenMissionProject } from '../features/mission-control.js';
 import { specSource } from '../components/spec-reader.js';
 import { fileType, formatAgentLabel, fsize } from '../ui/helpers.js';
 import { effectiveDark } from '../core/theme.js';
@@ -1137,20 +1137,13 @@ A.copyClaim = el => copy('gr8r task claim ' + task(el.dataset.id).key, 'Copied c
 A.toggleHideProj = el => {
   const p = proj(el.dataset.id);
   if (!p) return;
-  const cur = new Set(hiddenMissionProjectIds(visibleProjects(), S.prefs));
-  const nowHidden = !cur.has(p.id);
-  if (nowHidden) {
-    cur.add(p.id);
-    S.prefs.hidePersonal = true;
-  } else {
-    cur.delete(p.id);
-    if (!cur.size) S.prefs.hidePersonal = false;
-  }
-  S.prefs.hiddenProjects = [...cur];
+  const { hidden, hidePersonal, hiddenProjects } = toggleHiddenMissionProject(visibleProjects(), S.prefs, p.id);
+  S.prefs.hidePersonal = hidePersonal;
+  S.prefs.hiddenProjects = hiddenProjects;
   S.ui.pop = null;
   save();
   render();
-  toast(nowHidden ? `Hidden ${p.name} on Mission Control` : `Showing ${p.name} on Mission Control`);
+  toast(hidden ? `Hidden ${p.name} on Mission Control` : `Showing ${p.name} on Mission Control`);
 };
 A.togglePersonal = () => {
   const ids = hiddenMissionProjectIds(visibleProjects(), S.prefs);

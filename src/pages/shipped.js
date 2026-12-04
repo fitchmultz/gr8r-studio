@@ -2,7 +2,7 @@ import { dayBucket, esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { visibleProjectsOf } from '../core/domain.js';
 import { D, S } from '../core/store.js';
-import { filterSelect, taskLink } from '../ui/execution.js';
+import { activeFilter, filterSelect, taskLink } from '../ui/execution.js';
 import { empty } from '../ui/helpers.js';
 import { completedTime, latestShipped } from '../features/mission-control.js';
 import { workRow } from '../components/work-row.js';
@@ -19,11 +19,13 @@ export function pageShipped() {
     followUps.get(t.discoveredFrom).push(t);
   }
   const agents = [...new Set(shipped.map(t => t.receipt?.agent).filter(Boolean))].sort();
+  const shipProject = activeFilter('shipProject', [...ids]);
+  const shipAgent = activeFilter('shipAgent', agents);
   const q = (S.ui.shipQ || '').trim().toLowerCase();
   const tasks = shipped.filter(
     t =>
-      (!S.ui.shipProject || t.project === S.ui.shipProject) &&
-      (!S.ui.shipAgent || t.receipt?.agent === S.ui.shipAgent) &&
+      (!shipProject || t.project === shipProject) &&
+      (!shipAgent || t.receipt?.agent === shipAgent) &&
       (!q || [t.key, t.title, t.receipt?.summary].some(v => v?.toLowerCase().includes(q))),
   );
   const groups = new Map();
@@ -44,10 +46,12 @@ export function pageShipped() {
     'Project',
     'shipProject',
     projects.map(p => [p.id, p.name]),
+    shipProject,
   )}${filterSelect(
     'Agent',
     'shipAgent',
     agents.map(a => [a, a]),
+    shipAgent,
   )}<span class="faint">${tasks.length} shipped</span></div>
   ${
     [...groups]

@@ -15,6 +15,26 @@ export function hiddenMissionProjectIds(projects, prefs) {
   return new Set(projects.filter(p => p.key === 'FIN' || DEFAULT_PERSONAL_PROJECT_RE.test(p.name || '')).map(p => p.id));
 }
 
+export function activeHiddenMissionProjectIds(projects, prefs) {
+  return prefs?.hidePersonal ? hiddenMissionProjectIds(projects, prefs) : new Set();
+}
+
+export function toggleHiddenMissionProject(projects, prefs, projectId) {
+  const cur = activeHiddenMissionProjectIds(projects, prefs);
+  const hidden = !cur.has(projectId);
+  if (hidden) cur.add(projectId);
+  else cur.delete(projectId);
+  return { hidden, hidePersonal: cur.size > 0, hiddenProjects: [...cur] };
+}
+
+export function resolveActiveFilter(ui, key, validValues) {
+  const cur = ui[key] || '';
+  if (!cur) return '';
+  if (validValues.includes(cur)) return cur;
+  ui[key] = '';
+  return '';
+}
+
 export const latestShipped = tasks => tasks.filter(t => t.status === 'done').sort((a, b) => completedTime(b) - completedTime(a));
 
 export function boardColumn(sortedTasks, status, sort = 'manual') {
@@ -36,7 +56,7 @@ export function projectWork(data) {
 export function missionLanes(data, prefsOrHide = false, now = Date.now()) {
   const prefs = typeof prefsOrHide === 'boolean' ? { hidePersonal: prefsOrHide } : prefsOrHide || {};
   const visible = visibleProjectsOf(data);
-  const hidden = prefs.hidePersonal ? hiddenMissionProjectIds(visible, prefs) : new Set();
+  const hidden = activeHiddenMissionProjectIds(visible, prefs);
   const projects = new Set(visible.filter(p => !hidden.has(p.id)).map(p => p.id));
   const tasks = data.tasks.filter(t => projects.has(t.project) && !t.archived);
   const byId = new Map(tasks.map(t => [t.id, t]));

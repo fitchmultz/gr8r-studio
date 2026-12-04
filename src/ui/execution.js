@@ -3,6 +3,7 @@ import { ic } from '../core/icons.js';
 import { isClaimActive, projectLastAt } from '../core/domain.js';
 import { D, S } from '../core/store.js';
 import { agentBadge, stIcon } from './helpers.js';
+import { resolveActiveFilter } from '../features/mission-control.js';
 
 export const projectAge = p => {
   const at = projectLastAt(D(), p);
@@ -25,6 +26,9 @@ export function taskSignals(t) {
   const needs = t.hasNeedsOwner || D().notifs.some(n => n.task === t.id && n.type === 'blocker' && !n.read);
   return `${isClaimActive(t) ? agentBadge(t.claimedBy) : ''}${needs ? needsPill : ''}${(t.prs || []).map(pr => prLink(pr)).join('')}`;
 }
-export function filterSelect(label, key, options) {
-  return `<select class="select mc-select" aria-label="Filter by ${label.toLowerCase()}" data-in="missionFilter" data-k="${key}"><option value="">All ${label.toLowerCase()}s</option>${options.map(([id, name]) => `<option value="${esc(id)}" ${S.ui[key] === id ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select>`;
+export function activeFilter(key, values) {
+  return resolveActiveFilter(S.ui, key, values);
+}
+export function filterSelect(label, key, options, value = S.ui[key] || '') {
+  return `<select class="select mc-select" aria-label="Filter by ${label.toLowerCase()}" data-in="missionFilter" data-k="${key}"><option value="">All ${label.toLowerCase()}s</option>${options.map(([id, name]) => `<option value="${esc(id)}" ${value === id ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select>`;
 }

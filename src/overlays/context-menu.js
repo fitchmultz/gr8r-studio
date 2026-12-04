@@ -2,7 +2,7 @@
 import { ic } from '../core/icons.js';
 import { ST, isClosedStatus } from '../core/constants.js';
 import { S, proj, task, visibleProjects } from '../core/store.js';
-import { hiddenMissionProjectIds } from '../features/mission-control.js';
+import { activeHiddenMissionProjectIds } from '../features/mission-control.js';
 
 export function ctxMenu(p) {
   const I = (act, icon, label, extra = '', r = '') =>
@@ -33,7 +33,7 @@ export function ctxMenu(p) {
   if (p.ctx === 'project') {
     const pr = proj(p.id);
     if (!pr) return '';
-    const hiddenOnMc = hiddenMissionProjectIds(visibleProjects(), S.prefs).has(pr.id);
+    const hiddenOnMc = activeHiddenMissionProjectIds(visibleProjects(), S.prefs).has(pr.id);
     return (
       I('openProject', 'arrow-up-right', 'Open') +
       I('toggleFavProj', 'star', pr.fav ? 'Remove from favorites' : 'Add to favorites') +

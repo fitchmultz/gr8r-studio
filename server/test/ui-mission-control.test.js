@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 import { seed } from '../../src/data/seed.js';
 import { createDefaultState, validateWorkspaceImport } from '../../src/core/domain.js';
 import {
+  activeHiddenMissionProjectIds,
   boardColumn,
   createNeedsInboxController,
   hiddenMissionProjectIds,
   missionLanes,
   projectWork,
   recentProject,
+  resolveActiveFilter,
+  toggleHiddenMissionProject,
 } from '../../src/features/mission-control.js';
 
 function workspace() {
@@ -63,6 +66,24 @@ test('mission lanes rank unassigned ready work, respect expiring claims, and sco
     ['money'],
   );
   assert.deepEqual([...hiddenMissionProjectIds(data.projects, { hiddenProjects: ['IDLE'] })], ['IDLE']);
+
+  // Effective hidden state requires hidePersonal so toggling FIN from default prefs hides it instead of no-oping.
+  assert.deepEqual([...activeHiddenMissionProjectIds(data.projects, { hidePersonal: false, hiddenProjects: [] })], []);
+  const hidFin = toggleHiddenMissionProject(data.projects, { hidePersonal: false, hiddenProjects: [] }, 'FIN');
+  assert.deepEqual(hidFin, { hidden: true, hidePersonal: true, hiddenProjects: ['FIN'] });
+  const shownFin = toggleHiddenMissionProject(data.projects, hidFin, 'FIN');
+  assert.deepEqual(shownFin, { hidden: false, hidePersonal: false, hiddenProjects: [] });
+  const hidEngOnly = toggleHiddenMissionProject(data.projects, { hidePersonal: false, hiddenProjects: ['FIN'] }, 'ENG');
+  assert.deepEqual(hidEngOnly, { hidden: true, hidePersonal: true, hiddenProjects: ['ENG'] });
+});
+
+test('resolveActiveFilter keeps valid filter ids and clears stale archived or deleted ids', () => {
+  const ui = { shipProject: 'ENG', actProject: 'ARCH' };
+  assert.equal(resolveActiveFilter(ui, 'shipProject', ['ENG', 'FIN']), 'ENG');
+  assert.equal(resolveActiveFilter(ui, 'actProject', ['ENG', 'FIN']), '');
+  assert.equal(ui.actProject, '');
+  assert.equal(resolveActiveFilter(ui, 'shipProject', ['FIN']), '');
+  assert.equal(ui.shipProject, '');
 });
 
 test('recentProject normalizes legacy minutes-ago last values and validateWorkspaceImport rejects malformed records', () => {

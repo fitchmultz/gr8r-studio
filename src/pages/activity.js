@@ -2,7 +2,7 @@
 import { dayBucket } from '../core/utils.js';
 import { D, S, hasMoreFeed, proj, remainingFeedCount, task } from '../core/store.js';
 import { canSeeProject, visibleProjectsOf } from '../core/domain.js';
-import { filterSelect } from '../ui/execution.js';
+import { activeFilter, filterSelect } from '../ui/execution.js';
 import { empty } from '../ui/helpers.js';
 import { actHtml } from '../components/task-list.js';
 
@@ -16,8 +16,13 @@ export function pageActivity() {
     return true;
   });
   const agents = [...new Set(as.map(a => a.agent).filter(Boolean))].sort();
-  if (S.ui.actAgent) as = as.filter(a => a.agent === S.ui.actAgent);
-  if (S.ui.actProject) as = as.filter(a => a.project === S.ui.actProject);
+  const actAgent = activeFilter('actAgent', agents);
+  const actProject = activeFilter(
+    'actProject',
+    projects.map(p => p.id),
+  );
+  if (actAgent) as = as.filter(a => a.agent === actAgent);
+  if (actProject) as = as.filter(a => a.project === actProject);
   if (f !== 'all')
     as = as.filter(a =>
       f === 'comments'
@@ -46,10 +51,12 @@ export function pageActivity() {
       'Agent',
       'actAgent',
       agents.map(a => [a, a]),
+      actAgent,
     )}${filterSelect(
       'Project',
       'actProject',
       projects.map(p => [p.id, p.name]),
+      actProject,
     )}</div>
     ${
       as.length
