@@ -8,6 +8,7 @@ import {
   D,
   DEFAULT_PREFS,
   S,
+  adjustUnreadCount,
   allTasks,
   canSee,
   captureUndo,
@@ -22,6 +23,7 @@ import {
   saveViewState,
   task,
   tasksOf,
+  unreadNotifCount,
   visibleProjects,
 } from '../core/store.js';
 import {
@@ -52,7 +54,7 @@ import {
   updateProject as domainUpdateProject,
   updateSubtask as domainUpdateSubtask,
 } from '../core/domain.js';
-import { isSyncEnabled, uploadBlobToServer } from '../core/sync.js';
+import { isSyncEnabled, loadMoreFeed, markAllInboxReadRemote, uploadBlobToServer } from '../core/sync.js';
 import { htmlToMarkdown, markdownToHtml } from '../core/markdown.js';
 import { fileType, formatAgentLabel, fsize } from '../ui/helpers.js';
 import { effectiveDark } from '../core/theme.js';
@@ -1824,6 +1826,7 @@ A.deleteDoc = el => {
 A.selNotif = el => {
   const n = D().notifs.find(x => x.id === el.dataset.id);
   if (!n) return;
+  if (!n.read) adjustUnreadCount(-1);
   n.read = true;
   S.ui.inboxSel = n.id;
   save();
@@ -1832,16 +1835,30 @@ A.selNotif = el => {
 A.toggleRead = el => {
   const n = D().notifs.find(x => x.id === el.dataset.id);
   if (!n) return;
+  adjustUnreadCount(n.read ? 1 : -1);
   n.read = !n.read;
   save();
   render();
 };
 A.markAllRead = () => {
-  const n = D().notifs.filter(x => !x.read).length;
+  const n = unreadNotifCount();
+  const windowUnread = D().notifs.filter(x => !x.read).length;
   D().notifs.forEach(x => (x.read = true));
-  save();
+  if ('unreadInboxCount' in D()) D().unreadInboxCount = 0;
+  if (isSyncEnabled() && n > windowUnread) {
+    if (windowUnread) save();
+    markAllInboxReadRemote();
+  } else {
+    save();
+  }
   render();
   if (n) toast("You're all caught up.");
+};
+A.loadMoreNotifs = () => {
+  loadMoreFeed('notifs');
+};
+A.loadMoreActivity = () => {
+  loadMoreFeed('activity');
 };
 A.toggleUnreadOnly = () => {
   S.ui.inboxUnread = !S.ui.inboxUnread;
@@ -1850,6 +1867,7 @@ A.toggleUnreadOnly = () => {
 A.openNotif = el => {
   const n = D().notifs.find(x => x.id === el.dataset.id);
   if (!n) return;
+  if (!n.read) adjustUnreadCount(-1);
   n.read = true;
   save();
   if (n.task) A.openTask({ dataset: { id: n.task } });

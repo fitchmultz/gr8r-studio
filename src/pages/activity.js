@@ -19,6 +19,7 @@ export function pageActivity() {
             : true,
     );
   if (who !== 'all') as = as.filter(a => a.by === who);
+  const hasMore = (D().activityTotal ?? 0) > D().activity.length;
   const b = {};
   as.forEach(a => (b[dayBucket(a.at)] ||= []).push(a));
   return `<div class="page" style="max-width:820px">
@@ -41,5 +42,6 @@ export function pageActivity() {
             .join('')
         : empty('activity', 'No activity yet', 'Changes to tasks and projects will appear here.')
     }
+    ${hasMore ? `<div style="margin-top:14px;text-align:center"><button class="btn btn-secondary btn-sm" data-a="loadMoreActivity">Load older activity (${D().activityTotal - D().activity.length} remaining)</button></div>` : ''}
   </div>`;
 }

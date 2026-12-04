@@ -54,14 +54,14 @@ import './actions/teams.js';
 import './actions/subtasks.js';
 import './actions/archive.js';
 import { initSync, isSyncEnabled } from './core/sync.js';
-import { S, D, getPendingSave, getSyncedBase, loadCache } from './core/store.js';
+import { S, D, getPendingSave, getSyncedBase, loadCache, setColdWorkspace } from './core/store.js';
 import { A } from './actions/actions.js';
 import { applyHashRoute, buildRouteHash, consumeProgrammaticHash, go, render } from './shell/render.js';
 
 (async function init() {
   await loadCache();
   const cold = isSyncEnabled() && !getSyncedBase() && !getPendingSave();
-  if (cold) Object.assign(S.data, { projects: [], tasks: [], projOrder: [] });
+  if (cold) setColdWorkspace();
   document.documentElement.lang = 'en';
   if (!document.getElementById('sr-live')) {
     const l = document.createElement('div');

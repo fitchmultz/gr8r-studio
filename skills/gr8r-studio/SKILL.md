@@ -148,7 +148,7 @@ gr8r files -t PID-201
 gr8r doc create "Architecture & Runbook" -p PID --pinned --body - <<'EOF'
 #### Service Topology
 
-Authoritative state lives in `server/data/state.json` with binary blobs in `server/data/blobs/`.
+Authoritative state lives in `server/data/state.sqlite` (WAL mode, backed up via `GET /api/backup/sqlite`) with binary blobs in `server/data/blobs/`.
 EOF
 gr8r docs -p PID
 gr8r doc view architecture-runbook -p PID

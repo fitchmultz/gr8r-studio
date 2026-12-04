@@ -10,8 +10,22 @@ import { fileURLToPath } from 'node:url';
 import { startServer } from '../server.js';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { createDefaultState, deleteTasks, applyTaskPatch, createTask } from '../../src/core/domain.js';
-import { S, adoptSyncedState, applyDeltas, captureTaskRemoval, getPendingSave, getSyncedBase, hydrate, rebasePendingSave, save } from '../../src/core/store.js';
+import { createDefaultState, createProject, deleteTasks, applyTaskPatch, createTask } from '../../src/core/domain.js';
+import {
+  S,
+  adoptSyncedState,
+  appendFeedPage,
+  applyDeltas,
+  captureTaskRemoval,
+  getEditBase,
+  getPendingSave,
+  getSyncedBase,
+  hydrate,
+  rebasePendingSave,
+  save,
+  setColdWorkspace,
+  unreadNotifCount,
+} from '../../src/core/store.js';
 
 const state = marker => ({ data: { tasks: [{ id: 't1', title: marker }] }, prefs: {}, views: {}, collapsed: false });
 
@@ -157,6 +171,10 @@ test('lite state, ETags, gzip, paged activity and contiguous changes preserve fu
       (await json('/activity?project=p1&agent=worker&offset=2&limit=2')).activity.map(r => r.id),
       ['a5', 'a7'],
     );
+    const inboxPage = await json('/inbox?offset=400&limit=200');
+    assert.equal(inboxPage.total, 550);
+    assert.equal(inboxPage.unreadCount, 350);
+    assert.equal(inboxPage.notifications.length, 150);
     const summary = (await json('/tasks?view=summary')).tasks[0];
     assert.ok(!('desc' in summary) && !('descMarkdown' in summary));
     assert.ok('descMarkdown' in (await json('/tasks')).tasks[0]);
@@ -232,6 +250,38 @@ test('rebasing a rejected save preserves local edits, later clicks, and the serv
   assert.equal(retry.data.tasks.find(t => t.id === 't2').fav, true);
   assert.ok(retry.data.tasks.some(t => t.id === added.id));
   assert.deepEqual(getSyncedBase(), remote);
+});
+
+test('cold-boot offline edits rebase against editBase without deleting server seed or remote records, and paged feeds backfill cleanly', () => {
+  hydrate(null);
+  setColdWorkspace();
+  const localProj = createProject(S.data, { name: 'Offline Ops', key: 'OFF' });
+  const localTask = createTask(S.data, { project: localProj.id, title: 'Created before initial pull' });
+  save();
+  const remote = createDefaultState();
+  const remoteTask = createTask(remote.data, { project: 'p1', title: 'Created on another device' });
+  rebasePendingSave(8, remote, getEditBase());
+  const retry = getPendingSave();
+  assert.ok(retry.data.projects.some(p => p.id === 'p1'));
+  assert.ok(retry.data.projects.some(p => p.id === localProj.id));
+  assert.ok(retry.data.tasks.some(t => t.id === remoteTask.id));
+  assert.ok(retry.data.tasks.some(t => t.id === localTask.id));
+
+  adoptSyncedState(9, {
+    ...remote,
+    data: {
+      ...remote.data,
+      notifs: [{ id: 'n1', at: 20, read: false, text: 'recent', snippet: '' }],
+      notifTotal: 2,
+      unreadInboxCount: 350,
+    },
+  });
+  assert.equal(unreadNotifCount(), 350);
+  appendFeedPage('notifs', [{ id: 'n0', at: 10, read: true, text: 'older', snippet: '' }], { notifTotal: 2, unreadInboxCount: 350 });
+  assert.deepEqual(
+    S.data.notifs.map(n => n.id),
+    ['n1', 'n0'],
+  );
 });
 
 test('rejects requests without a valid token', async t => {

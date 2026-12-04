@@ -346,7 +346,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         .filter(a => (!pid || a.project === pid) && (!tid || a.task === tid) && (!agent || a.agent === agent))
         .slice(offset, offset + limit)
         .map(a => enrichActivity(d, a));
-      return send(res, 200, { rev, activity: items });
+      return send(res, 200, { rev, total: d.activity.length, activity: items });
     }
 
     // /api/inbox
@@ -355,9 +355,13 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         const { rev, state } = readView();
         const d = state.data;
         const filters = Object.fromEntries(url.searchParams.entries());
-        const list = queryInbox(d, filters).map(n => formatNotifForApi(d, n));
+        const offset = Math.max(0, Math.trunc(Number(url.searchParams.get('offset')) || 0));
+        const limit = url.searchParams.has('limit') ? Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 200)) : offset > 0 ? 200 : undefined;
+        const allMatched = queryInbox(d, { ...filters, limit: undefined });
+        const sliced = limit !== undefined ? allMatched.slice(offset, offset + limit) : allMatched.slice(offset);
+        const list = sliced.map(n => formatNotifForApi(d, n));
         const unreadCount = (d.notifs || []).filter(n => !n.read).length;
-        return send(res, 200, { rev, unreadCount, notifications: list });
+        return send(res, 200, { rev, total: allMatched.length, unreadCount, notifications: list });
       }
       if (segments.length === 1 && method === 'POST') {
         const result = await mutate((data, body) => {

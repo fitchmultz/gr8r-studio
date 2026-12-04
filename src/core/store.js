@@ -42,6 +42,8 @@ let pendingSave = null;
 export const getPendingSave = () => pendingSave;
 let syncedBase = null;
 export const getSyncedBase = () => syncedBase;
+let editBase = null;
+export const getEditBase = () => editBase;
 
 export const S = {
   data: null,
@@ -108,6 +110,13 @@ export async function loadCache() {
   if (saved && !localUI) saveViewState();
   rev = saved?.rev || 0;
   syncedBase = saved?.base?.data ? cleanBlob(saved.base) : saved?.pending === false && rev > 0 ? cleanBlob(saved) : null;
+  editBase = saved?.editBase?.data
+    ? cleanBlob(saved.editBase)
+    : saved?.base?.data
+      ? cleanBlob(saved.base)
+      : !saved || saved.pending === false
+        ? structuredClone(blobNow(rev))
+        : null;
   pendingSave = saved?.data && saved.pending !== false ? { rev, ...cleanBlob(saved) } : null;
 }
 
@@ -127,20 +136,33 @@ export function hydrate(b) {
   S.prefs = Object.assign({}, DEFAULT_PREFS, b?.prefs ? structuredClone(b.prefs) : {});
   S.views = localUI?.views ?? structuredClone(b?.views ?? {});
   S.ui.collapsed = localUI?.collapsed ?? !!b?.collapsed;
+  editBase = structuredClone(blobNow(b?.rev || 0));
+}
+
+export function setColdWorkspace() {
+  Object.assign(S.data, { projects: [], tasks: [], projOrder: [] });
+  editBase = structuredClone(blobNow(0));
 }
 
 /* The persisted blob: everything a device needs to boot, plus the last-synced rev. */
 export const blobNow = r => ({ rev: r, data: S.data, prefs: S.prefs, views: syncedBase?.views ?? {}, collapsed: syncedBase?.collapsed ?? false });
 function persist() {
-  writeCache({ ...(pendingSave || syncedBase || blobNow(rev)), rev, pending: !!pendingSave, ...(pendingSave && syncedBase ? { base: syncedBase } : {}) }).catch(
-    () => {},
-  );
+  writeCache({
+    ...(pendingSave || syncedBase || blobNow(rev)),
+    rev,
+    pending: !!pendingSave,
+    ...(pendingSave && syncedBase ? { base: syncedBase } : {}),
+    ...(pendingSave && !syncedBase && editBase ? { editBase } : {}),
+  }).catch(() => {});
 }
 /* Only acknowledge the exact snapshot that was pushed. A newer save remains
    pending, and its contents must not be overwritten by an older response. */
 export function stampRev(r, blob) {
   rev = r;
-  if (blob?.data) syncedBase = cleanBlob(blob);
+  if (blob?.data) {
+    syncedBase = cleanBlob(blob);
+    editBase = structuredClone(syncedBase);
+  }
   if (blob === pendingSave) pendingSave = null;
   persist();
 }
@@ -149,10 +171,12 @@ export function adoptSyncedState(r, state) {
   hydrate(state);
   rev = r;
   syncedBase = state?.data ? cleanBlob(state) : null;
+  editBase = syncedBase ? structuredClone(syncedBase) : structuredClone(blobNow(0));
   persist();
 }
 
 export function clearSyncedBase() {
+  editBase = syncedBase ? structuredClone(syncedBase) : editBase;
   rev = 0;
   syncedBase = null;
   persist();
@@ -195,7 +219,27 @@ export function adoptDeltas(r, deltas) {
   S.data = local.data;
   S.prefs = { ...DEFAULT_PREFS, ...local.prefs };
   syncedBase = applyDeltas(syncedBase, deltas);
+  editBase = structuredClone(syncedBase);
   rev = r;
+  persist();
+}
+
+export function appendFeedPage(kind, rows, counts = {}) {
+  const mergeInto = list => {
+    const seen = new Set(list.map(r => r.id));
+    const added = rows.filter(r => r?.id && !seen.has(r.id));
+    return [...list, ...added].sort((a, b) => (b.at || 0) - (a.at || 0));
+  };
+  S.data[kind] = mergeInto(S.data[kind] || []);
+  Object.assign(S.data, counts);
+  if (syncedBase?.data) {
+    syncedBase.data[kind] = mergeInto(syncedBase.data[kind] || []);
+    Object.assign(syncedBase.data, counts);
+  }
+  if (editBase?.data) {
+    editBase.data[kind] = mergeInto(editBase.data[kind] || []);
+    Object.assign(editBase.data, counts);
+  }
   persist();
 }
 
@@ -305,6 +349,10 @@ export function captureTaskRemoval(ids, project) {
 
 /* ---------- lookups ---------- */
 export const D = () => S.data;
+export const unreadNotifCount = () => D().unreadInboxCount ?? D().notifs.filter(n => !n.read).length;
+export function adjustUnreadCount(delta) {
+  if ('unreadInboxCount' in D()) D().unreadInboxCount = Math.max(0, (D().unreadInboxCount || 0) + delta);
+}
 export const me = () => D().members.find(m => m.id === D().me);
 export const mem = id => D().members.find(m => m.id === id);
 export const proj = id => D().projects.find(p => p.id === id);

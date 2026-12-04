@@ -1,11 +1,13 @@
 /* ---------- optional sync with a self-hosted server (README: Self-hosting) ---------- */
-import { createDefaultState, diffWorkspacePatch, isWorkspacePatchEmpty } from './domain.js';
+import { diffWorkspacePatch, isWorkspacePatchEmpty } from './domain.js';
 import {
   S,
   adoptDeltas,
   applyDeltas,
   adoptSyncedState,
+  appendFeedPage,
   clearSyncedBase,
+  getEditBase,
   getPendingSave,
   getRev,
   getSyncedBase,
@@ -309,9 +311,15 @@ async function push() {
           clearSyncedBase();
           continue;
         }
-        rebasePendingSave(j.rev, j.state, base ?? createDefaultState());
-        render();
-        continue;
+        const acked = base ?? getEditBase();
+        if (acked) {
+          rebasePendingSave(j.rev, j.state, acked);
+          render();
+          continue;
+        }
+        adopt(j.rev, j.state);
+        toast('Loaded a newer version from your other device', { kind: 'info' });
+        return;
       }
       if (!r.ok) {
         if (r.status === 401) warnAuth();
@@ -489,4 +497,53 @@ export function initSync() {
       connectEvents();
     }
   });
+}
+
+export async function markAllInboxReadRemote() {
+  if (!syncOn) return false;
+  try {
+    if (getPendingSave()) await push();
+    const r = await authedFetch('/inbox/read-all', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    if (!r?.ok) return false;
+    await pull();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function loadMoreFeed(kind) {
+  if (!syncOn) return false;
+  const cur = kind === 'notifs' ? S.data.notifs.length : S.data.activity.length;
+  const path = kind === 'notifs' ? `/inbox?offset=${cur}&limit=200` : `/activity?offset=${cur}&limit=200`;
+  try {
+    const r = await authedFetch(path);
+    if (!r?.ok) return false;
+    const j = await r.json();
+    if (kind === 'notifs') {
+      const rows = (j.notifications || []).map(row => {
+        const copy = { ...row };
+        for (const k of ['byName', 'taskKey', 'taskTitle', 'taskStatus', 'projectKey', 'projectName']) delete copy[k];
+        if (!copy.agent) delete copy.agent;
+        return copy;
+      });
+      appendFeedPage('notifs', rows, { notifTotal: j.total ?? S.data.notifTotal, unreadInboxCount: j.unreadCount ?? S.data.unreadInboxCount });
+    } else {
+      const rows = (j.activity || []).map(row => {
+        const copy = { ...row };
+        for (const k of ['byName', 'taskKey', 'taskTitle', 'projectKey', 'projectName']) delete copy[k];
+        if (!copy.agent) delete copy.agent;
+        return copy;
+      });
+      appendFeedPage('activity', rows, { activityTotal: j.total ?? S.data.activityTotal });
+    }
+    render();
+    return true;
+  } catch {
+    return false;
+  }
 }
