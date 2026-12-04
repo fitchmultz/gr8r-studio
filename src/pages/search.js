@@ -40,7 +40,7 @@ export function pageSearch() {
               r.tasks
                 .map(
                   t =>
-                    `<div class="mini" data-a="openTask" data-id="${t.id}">${stIcon(t.status)}<span class="mono faint" style="font-size:11px">${t.key}</span><span class="tt">${hl(t.title, q)}</span><span class="pj"><span class="pdot" style="--c:${pColor(proj(t.project))}"></span>${esc(proj(t.project).name)}</span>${av(t.assignee, 'sm')}</div>`,
+                    `<div class="mini" data-a="openTask" data-id="${esc(t.id)}">${stIcon(t.status)}<span class="mono faint" style="font-size:11px">${esc(t.key)}</span><span class="tt">${hl(t.title, q)}</span><span class="pj"><span class="pdot" style="--c:${pColor(proj(t.project))}"></span>${esc(proj(t.project).name)}</span>${av(t.assignee, 'sm')}</div>`,
                 )
                 .join(''),
             ) +
@@ -70,7 +70,7 @@ export function pageSearch() {
               r.files
                 .map(
                   f =>
-                    `<div class="mini" data-a="go" data-r="project" data-id="${f.project}" data-tab="files"><span class="ftype" style="--c:${FT[f.type].c}">${ic(FT[f.type].i, 14)}</span><span class="tt">${hl(f.name, q)}</span><span class="faint" style="font-size:12px">${f.size} · ${esc(proj(f.project).name)}</span></div>`,
+                    `<div class="mini" data-a="go" data-r="project" data-id="${esc(f.project)}" data-tab="files"><span class="ftype" style="--c:${FT[f.type].c}">${ic(FT[f.type].i, 14)}</span><span class="tt">${hl(f.name, q)}</span><span class="faint" style="font-size:12px">${esc(f.size)} · ${esc(proj(f.project).name)}</span></div>`,
                 )
                 .join(''),
             ) +

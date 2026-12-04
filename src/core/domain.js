@@ -47,7 +47,39 @@ export function createDefaultState(now = Date.now()) {
   };
 }
 
-const KEYED_IMPORT_COLLECTIONS = ['projects', 'tasks', 'members', 'teams', 'labels', 'comments', 'docs', 'files', 'notifs', 'activity', 'savedViews'];
+const UNSAFE_OBJECT_IDS = new Set(['__proto__', 'constructor', 'prototype']);
+const KEYED_IMPORT_COLLECTIONS = [
+  'projects',
+  'tasks',
+  'members',
+  'teams',
+  'labels',
+  'comments',
+  'docs',
+  'files',
+  'notifs',
+  'activity',
+  'savedViews',
+  'events',
+  'workspaces',
+];
+const SAFE_RECORD_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_KEY_RE = /^[A-Za-z0-9_-]{1,32}$/;
+const SAFE_CSS_COLOR_RE = /^(?:#[0-9a-f]{3}(?:[0-9a-f]{3})?|var\(--[a-z][a-z0-9-]*\))$/i;
+const FILE_TYPES = new Set(['fig', 'pdf', 'zip', 'img', 'sheet', 'doc', 'code', 'other']);
+
+function isSafeRecordId(id) {
+  return typeof id === 'string' && SAFE_RECORD_ID_RE.test(id) && !UNSAFE_OBJECT_IDS.has(id);
+}
+
+function normalizeImportColor(raw, fallback, label) {
+  if (raw == null || String(raw).trim() === '') return fallback;
+  const s = String(raw).trim();
+  const key = s.toLowerCase();
+  if (Object.hasOwn(PCOLORS, key)) return PCOLORS[key];
+  if (SAFE_CSS_COLOR_RE.test(s)) return s.startsWith('#') ? s.toUpperCase() : s;
+  throw new DomainError(`Invalid workspace export: invalid ${label} color.`, 400);
+}
 
 export function validateWorkspaceImport(raw) {
   const root = isPlainObject(raw?.state) ? raw.state : raw;
@@ -68,7 +100,7 @@ export function validateWorkspaceImport(raw) {
     if (!Array.isArray(data[k])) continue;
     const seen = new Set();
     for (const row of data[k]) {
-      if (!isPlainObject(row) || typeof row.id !== 'string' || !row.id.trim() || seen.has(row.id)) {
+      if (!isPlainObject(row) || !isSafeRecordId(row.id) || seen.has(row.id)) {
         throw new DomainError(`Invalid workspace export: malformed or duplicate record in "${k}".`, 400);
       }
       seen.add(row.id);
@@ -79,26 +111,71 @@ export function validateWorkspaceImport(raw) {
   }
   const projIds = new Set();
   for (const p of data.projects) {
-    if (typeof p.name !== 'string' || !p.name.trim() || typeof p.key !== 'string' || !p.key.trim()) {
-      throw new DomainError('Invalid workspace export: every project needs a name and key.', 400);
+    if (typeof p.name !== 'string' || !p.name.trim() || typeof p.key !== 'string' || !SAFE_KEY_RE.test(p.key)) {
+      throw new DomainError('Invalid workspace export: every project needs a valid name and key.', 400);
+    }
+    if (p.status !== undefined && !Object.hasOwn(PSTAT, p.status)) {
+      throw new DomainError('Invalid workspace export: project has an invalid status.', 400);
+    }
+    if (p.color !== undefined && !Object.hasOwn(PCOLORS, p.color)) {
+      throw new DomainError('Invalid workspace export: project has an invalid color.', 400);
     }
     projIds.add(p.id);
   }
   for (const t of data.tasks) {
-    if (!projIds.has(t.project) || typeof t.title !== 'string' || !ST[t.status]) {
+    if (!projIds.has(t.project) || typeof t.title !== 'string' || !Object.hasOwn(ST, t.status)) {
       throw new DomainError('Invalid workspace export: every task needs a valid project, title, and status.', 400);
     }
-    if (t.subtasks !== undefined && (!Array.isArray(t.subtasks) || t.subtasks.some(s => !isPlainObject(s) || typeof s.id !== 'string' || !s.id))) {
+    if (typeof t.key !== 'string' || !SAFE_KEY_RE.test(t.key)) {
+      throw new DomainError('Invalid workspace export: every task needs a valid key.', 400);
+    }
+    if (t.priority !== undefined && t.priority !== null && !Object.hasOwn(PR, t.priority)) {
+      throw new DomainError('Invalid workspace export: task has an invalid priority.', 400);
+    }
+    if (t.subtasks !== undefined && (!Array.isArray(t.subtasks) || t.subtasks.some(s => !isPlainObject(s) || !isSafeRecordId(s.id)))) {
       throw new DomainError('Invalid workspace export: malformed task subtasks.', 400);
     }
   }
   const normalized = structuredClone(root);
+  normalized.data.ws.c = normalizeImportColor(normalized.data.ws.c, '#1D1C1A', 'workspace');
+  for (const w of normalized.data.workspaces) {
+    w.c = normalizeImportColor(w.c, '#1D1C1A', 'workspace');
+  }
+  for (const m of normalized.data.members) {
+    if (typeof m.name !== 'string' || !m.name.trim()) {
+      throw new DomainError('Invalid workspace export: every member needs a name.', 400);
+    }
+    m.c = normalizeImportColor(m.c, '#5A67D8', 'member');
+  }
+  for (const l of normalized.data.labels) {
+    if (typeof l.name !== 'string' || !l.name.trim()) {
+      throw new DomainError('Invalid workspace export: every label needs a name.', 400);
+    }
+    l.c = normalizeImportColor(l.c, PCOLORS.indigo, 'label');
+  }
+  for (const team of normalized.data.teams) {
+    team.c = normalizeImportColor(team.c, PCOLORS.indigo, 'team');
+  }
+  for (const p of normalized.data.projects) {
+    p.status = p.status ?? 'active';
+    p.color = p.color ?? 'indigo';
+    p.desc = typeof p.desc === 'string' ? p.desc : '';
+  }
   for (const t of normalized.data.tasks) {
+    t.priority = t.priority ?? 'none';
     t.subtasks = Array.isArray(t.subtasks) ? t.subtasks : [];
     t.labels = Array.isArray(t.labels) ? t.labels : [];
     t.deps = Array.isArray(t.deps) ? t.deps : [];
     t.attachments = Array.isArray(t.attachments) ? t.attachments : [];
   }
+  for (const f of normalized.data.files) {
+    if (f.type !== undefined && !FILE_TYPES.has(f.type)) {
+      throw new DomainError('Invalid workspace export: file has an invalid type.', 400);
+    }
+    f.type = f.type ?? 'other';
+    f.size = typeof f.size === 'string' ? f.size : '';
+  }
+  normalized.data.projOrder = normalized.data.projOrder.filter(id => typeof id === 'string' && projIds.has(id));
   normalized.prefs = { ...DEFAULT_PREFS, ...(isPlainObject(root.prefs) ? root.prefs : {}) };
   normalized.views = isPlainObject(root.views) ? structuredClone(root.views) : {};
   normalized.collapsed = Boolean(root.collapsed);
@@ -152,8 +229,6 @@ export function ensureLabels(data) {
 }
 
 const RESERVED_LABEL_IDS = new Set(['none', 'null', 'clear', 'all']);
-const UNSAFE_OBJECT_IDS = new Set(['__proto__', 'constructor', 'prototype']);
-
 export function slugifyLabelId(raw) {
   return String(raw ?? '')
     .trim()

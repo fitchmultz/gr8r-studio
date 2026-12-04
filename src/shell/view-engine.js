@@ -39,7 +39,7 @@ export const FIELDS = {
   labels: {
     name: 'Labels',
     icon: 'tag',
-    opts: () => labelsList().map(l => ({ id: l.id, name: l.name, html: `<span class="pdot" style="--c:${l.c}"></span>` })),
+    opts: () => labelsList().map(l => ({ id: l.id, name: l.name, html: `<span class="pdot" style="--c:${esc(l.c)}"></span>` })),
   },
   created: {
     name: 'Created date',

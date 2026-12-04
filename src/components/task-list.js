@@ -138,7 +138,7 @@ export function actHtml(a, opt = {}) {
   const m = author ?? { name: a.agent || 'Workspace', c: '#64748b' };
   const authorIcon = author
     ? av(a.by, 'sm')
-    : `<span class="av sm" style="--c:${m.c}" aria-label="${esc(m.name)}">${ic(a.agent ? 'bot' : 'activity', 12)}</span>`;
+    : `<span class="av sm" style="--c:${esc(m.c)}" aria-label="${esc(m.name)}">${ic(a.agent ? 'bot' : 'activity', 12)}</span>`;
   const rawTask = a.task ? task(a.task) : null;
   const t = rawTask && (!proj(rawTask.project) || canSee(proj(rawTask.project))) ? rawTask : null;
   const rawProj = a.project ? proj(a.project) : t ? proj(t.project) : null;

@@ -103,6 +103,25 @@ test('recentProject normalizes legacy minutes-ago last values and validateWorksp
   const badDup = structuredClone(valid);
   badDup.data.projects.push({ ...badDup.data.projects[0] });
   assert.throws(() => validateWorkspaceImport(badDup), /malformed or duplicate record/);
+
+  const xssColor = 'red"></span><img src=x onerror="alert(1)">';
+  for (const mutate of [d => (d.ws.c = xssColor), d => (d.members[0].c = xssColor), d => (d.labels[0].c = xssColor), d => (d.workspaces[0].c = xssColor)]) {
+    const badColor = structuredClone(valid);
+    mutate(badColor.data);
+    assert.throws(() => validateWorkspaceImport(badColor), /invalid .* color/);
+  }
+
+  const badId = structuredClone(valid);
+  badId.data.tasks[0].id = 't1" onclick="alert(1)';
+  assert.throws(() => validateWorkspaceImport(badId), /malformed or duplicate record/);
+
+  const badKey = structuredClone(valid);
+  badKey.data.tasks[0].key = '<img src=x onerror=alert(1)>';
+  assert.throws(() => validateWorkspaceImport(badKey), /valid key/);
+
+  const badPrio = structuredClone(valid);
+  badPrio.data.tasks[0].priority = 'p0-bogus';
+  assert.throws(() => validateWorkspaceImport(badPrio), /invalid priority/);
 });
 
 test('createNeedsInboxController does not loop on failure at the same rev and recovers when rev changes', async () => {
