@@ -87,6 +87,8 @@ function matchingDelimiter(s, start, open, close) {
 function inlineToHtml(s, inLink = false) {
   let out = '';
   let i = 0;
+  const noCloserFrom = new Map();
+  let noCloseBracket = false;
   while (i < s.length) {
     if (s[i] === '\\' && ESCAPABLE.test(s[i + 1] || '')) {
       out += esc(s[i + 1]);
@@ -105,7 +107,8 @@ function inlineToHtml(s, inLink = false) {
       i = end;
       continue;
     }
-    if (!inLink && s[i] === '[') {
+    if (!inLink && !noCloseBracket && s[i] === '[') {
+      if (s.indexOf(']', i + 1) === -1) noCloseBracket = true;
       const labelEnd = matchingDelimiter(s, i, '[', ']');
       if (labelEnd >= 0 && s[labelEnd + 1] === '(') {
         const urlEnd = matchingDelimiter(s, labelEnd + 1, '(', ')');
@@ -120,28 +123,32 @@ function inlineToHtml(s, inLink = false) {
     const marker = /^(?:\*{1,3}|_{1,3}|~~?)/.exec(s.slice(i))?.[0];
     if (marker && /\S/.test(s[i + marker.length] || '') && !(marker[0] === '_' && /[\p{L}\p{N}]/u.test(s[i - 1] || ''))) {
       let matched = false;
-      for (let end = i + marker.length; end < s.length; end++) {
-        if (s[end] === '\\' && ESCAPABLE.test(s[end + 1] || '')) end++;
-        else if (s[end] === '`') end = codeSpanAt(s, end).end - 1;
-        else if (s.startsWith(marker, end) && end > i + marker.length && /\S/.test(s[end - 1])) {
-          if (marker[0] === '_' && /[\p{L}\p{N}]/u.test(s[end + marker.length] || '')) continue;
-          if (marker === '*' && s[end + 1] === '*') {
-            end++;
-            continue;
+      const searchStart = i + marker.length;
+      if ((noCloserFrom.get(marker) ?? Infinity) > searchStart) {
+        for (let end = searchStart; end < s.length; end++) {
+          if (s[end] === '\\' && ESCAPABLE.test(s[end + 1] || '')) end++;
+          else if (s[end] === '`') end = codeSpanAt(s, end).end - 1;
+          else if (s.startsWith(marker, end) && end > searchStart && /\S/.test(s[end - 1])) {
+            if (marker[0] === '_' && /[\p{L}\p{N}]/u.test(s[end + marker.length] || '')) continue;
+            if (marker === '*' && s[end + 1] === '*') {
+              end++;
+              continue;
+            }
+            const inner = inlineToHtml(s.slice(searchStart, end), inLink);
+            const tags = marker[0] === '~' ? ['del'] : marker.length === 3 ? ['b', 'i'] : [marker.length === 2 ? 'b' : 'i'];
+            out +=
+              tags.map(tag => `<${tag}>`).join('') +
+              inner +
+              tags
+                .reverse()
+                .map(tag => `</${tag}>`)
+                .join('');
+            i = end + marker.length;
+            matched = true;
+            break;
           }
-          const inner = inlineToHtml(s.slice(i + marker.length, end), inLink);
-          const tags = marker[0] === '~' ? ['del'] : marker.length === 3 ? ['b', 'i'] : [marker.length === 2 ? 'b' : 'i'];
-          out +=
-            tags.map(tag => `<${tag}>`).join('') +
-            inner +
-            tags
-              .reverse()
-              .map(tag => `</${tag}>`)
-              .join('');
-          i = end + marker.length;
-          matched = true;
-          break;
         }
+        if (!matched) noCloserFrom.set(marker, searchStart);
       }
       if (matched) continue;
       out += esc(marker);

@@ -1715,7 +1715,7 @@ test('cross-project follow-ups, structured completion receipts, and comment edit
     { agent: 'pi:worker', comment: `${completion}\nLogs and additional context.`, now: FIXED_NOW + 3 },
   );
   assert.deepEqual(formatTaskForApi(data, followup).receipt, {
-    summary: completion.slice(0, 280),
+    summary: completion.slice(0, 240),
     commit: 'abc123',
     pr: 'https://github.com/fitchmultz/pi/pull/6',
     verified: true,
@@ -1723,6 +1723,20 @@ test('cross-project follow-ups, structured completion receipts, and comment edit
     agent: 'pi:worker',
     at: FIXED_NOW + 3,
   });
+  applyTaskPatch(data, followup, { status: 'todo' }, { agent: 'pi:worker', now: FIXED_NOW + 3.5 });
+  assert.equal(followup.receipt, null);
+  applyTaskPatch(data, followup, { status: 'done', commit: 'def456' }, { agent: 'pi:worker-2', comment: 'Second completion summary', now: FIXED_NOW + 3.8 });
+  assert.deepEqual(formatTaskForApi(data, followup).receipt, {
+    summary: 'Second completion summary',
+    commit: 'def456',
+    agent: 'pi:worker-2',
+    at: FIXED_NOW + 3.8,
+  });
+
+  const started = performance.now();
+  const longUnmatched = markdownToHtml('int a = *p; int b = *q; '.repeat(4000));
+  assert.ok(longUnmatched.includes('int a = *p;'));
+  assert.ok(performance.now() - started < 150);
   const imported = createTask(
     data,
     { project: origin.id, title: 'Completed import', status: 'done', receipt: { summary: 'Preserve the supplied summary' }, comment: 'Other text' },

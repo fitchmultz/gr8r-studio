@@ -29,7 +29,12 @@ export const DEFAULT_PREFS = {
 };
 
 export const RECUR_DAYS = { Daily: 1, Weekly: 7, 'Every 2 weeks': 14, Monthly: 30 };
+// Measured across 42 completed agent claims on m1-mbp: p50 = 39.7m, p95 = 164.6m, max = 175.8m (2.93h),
+// vs orphaned claims (e.g. ABR-203 at 73.3h). 4h clears abandoned claims same-day without expiring real runs.
 export const DEFAULT_CLAIM_TTL_MS = 4 * 60 * 60 * 1000;
+// CLI `gr8r inbox` truncates table snippets at 120 chars and Web Inbox/Home render a 1-line `.trunc` summary;
+// 240 (2x CLI width) preserves 1-line summaries while preventing 4.5 KB comment bloat across 2,919 notif rows.
+export const MAX_SUMMARY_CHARS = 240;
 
 export function createDefaultState(now = Date.now()) {
   return {
@@ -477,7 +482,7 @@ function resolveTaskReceipt(previous, input, { completed, comment, agent, sessio
   const summary = String(comment ?? '')
     .trim()
     .split(/\r?\n/, 1)[0]
-    .slice(0, 280);
+    .slice(0, MAX_SUMMARY_CHARS);
   if (!receipt && !shortcuts.length && !(completed && summary)) return receipt === null ? null : undefined;
   const next = { ...(receipt !== null ? previous : null) };
   for (const key of shortcuts) next[key] = input[key];
@@ -488,7 +493,7 @@ function resolveTaskReceipt(previous, input, { completed, comment, agent, sessio
     next.at = now;
     if (receipt?.agent ?? agent) next.agent = receipt?.agent ?? agent;
     if (next.sessionId == null && sessionId) next.sessionId = sessionId;
-    if (next.summary == null && summary) next.summary = summary;
+    if (receipt?.summary === undefined && summary) next.summary = summary;
   }
   return next;
 }
@@ -583,7 +588,7 @@ export function pushNotif(data, fields = {}, opts = {}) {
     snippet: String(fields.snippet ?? '')
       .replace(/\s+/g, ' ')
       .trim()
-      .slice(0, 240),
+      .slice(0, MAX_SUMMARY_CHARS),
     at: now,
     read: !!fields.read,
   };
@@ -1633,7 +1638,8 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
   if (rawPatch.discoveredFrom !== undefined) patch.discoveredFrom = discoveredFromId(data, rawPatch.discoveredFrom);
   if (rawPatch.archived !== undefined) patch.archived = !!rawPatch.archived;
   if (rawPatch.status !== undefined) patch.status = validateStatus(rawPatch.status);
-  const receipt = resolveTaskReceipt(t.receipt, rawPatch, {
+  const reopening = t.status === 'done' && patch.status !== undefined && patch.status !== 'done';
+  const receipt = resolveTaskReceipt(reopening ? null : t.receipt, rawPatch, {
     completed: patch.status === 'done' && t.status !== 'done',
     comment,
     agent: agent || t.claimedBy,
@@ -1641,6 +1647,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
     now,
   });
   if (receipt !== undefined) patch.receipt = receipt;
+  else if (reopening) patch.receipt = null;
   if (rawPatch.claimedBy !== undefined) {
     const nextClaim = normalizeAgentName(rawPatch.claimedBy);
     const nextStatus = patch.status ?? t.status;
@@ -2781,7 +2788,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
             },
           });
         }
-        if ((tDiff.fields || tDiff.subtasks) && touchProject(d, t.project, tDiff.fields?.set?.updated ?? now)) rekeyed = true;
+        if (tDiff.fields || tDiff.subtasks) touchProject(d, t.project, tDiff.fields?.set?.updated ?? now);
       }
     }
     if (Array.isArray(patch.tasks.created)) {
@@ -2802,7 +2809,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
           if (Number.isInteger(num) && num > (p.seq || 200)) p.seq = num;
         }
         if (reconcileTaskDescription(t)) rekeyed = true;
-        if (touchProject(d, t.project, t.updated ?? t.created ?? now)) rekeyed = true;
+        touchProject(d, t.project, t.updated ?? t.created ?? now);
         d.tasks.push(t);
       }
     }
@@ -2874,7 +2881,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
           const task = findTask(d, c.task);
           if (task) {
             if (attachMentionedPullRequests(task, c.text)) rekeyed = true;
-            if (touchProject(d, task.project, cDiff.fields.set?.editedAt ?? now)) rekeyed = true;
+            touchProject(d, task.project, cDiff.fields.set?.editedAt ?? now);
           }
         }
         if (cDiff.re) c.re = applyObjectMap(c.re || {}, cDiff.re);
@@ -2890,7 +2897,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
           continue;
         }
         if (attachMentionedPullRequests(task, raw.text)) rekeyed = true;
-        if (touchProject(d, task.project, raw.at ?? now)) rekeyed = true;
+        touchProject(d, task.project, raw.at ?? now);
         d.comments.push(structuredClone(raw));
         existing.add(raw.id);
       }
@@ -2981,7 +2988,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       }
       const update = patch.docs?.updated?.[doc.id];
       if (update || createdDocIds.has(doc.id)) {
-        if (touchProject(d, doc.project, update ? (update.set?.updated ?? now) : (doc.updated ?? doc.created ?? now))) rekeyed = true;
+        touchProject(d, doc.project, update ? (update.set?.updated ?? now) : (doc.updated ?? doc.created ?? now));
       }
       keptDocs.push(doc);
     }

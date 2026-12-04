@@ -12,9 +12,9 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { applyWorkspacePatch, createDefaultState, createProject, deleteTasks, diffWorkspacePatch, applyTaskPatch, createTask } from '../../src/core/domain.js';
 import { SqliteWorkspaceStore, liteState } from '../store-sqlite.js';
-import { adoptDeltas } from '../../src/core/store.js';
 import {
   S,
+  adoptDeltas,
   adoptSyncedState,
   appendFeedPage,
   applyDeltas,
@@ -192,8 +192,22 @@ test('lite state, ETags, gzip, paged activity and contiguous changes preserve fu
     );
     assert.deepEqual(applyDeltas(lite.state, changes.deltas), (await json('/state?lite=1')).state);
     assert.deepEqual(applyDeltas(full, changes.deltas), (await json('/state')).state);
-    await write('/sync', 'POST', { baseRev: 3, state: full });
-    assert.deepEqual(await json('/changes?since=2'), { rev: 4, reset: true });
+    const beforeEdit = await json('/state');
+    const editedFromBrowser = structuredClone(beforeEdit);
+    const nextUpdated = Date.now() + 60_000;
+    editedFromBrowser.state.data.tasks[0].title = 'Browser task delta edit';
+    editedFromBrowser.state.data.tasks[0].updated = nextUpdated;
+    const patchResp = await (
+      await write('/workspace?lite=1', 'PATCH', {
+        baseRev: beforeEdit.rev,
+        patch: diffWorkspacePatch(beforeEdit.state, editedFromBrowser.state),
+      })
+    ).json();
+    assert.equal(patchResp.merged, false);
+    assert.ok(Array.isArray(patchResp.deltas) && patchResp.deltas.length === 1);
+    assert.ok(patchResp.deltas[0].upserts.projects?.some(p => p.id === 'p1' && p.last === nextUpdated));
+    await write('/sync', 'POST', { baseRev: 4, state: full });
+    assert.deepEqual(await json('/changes?since=2'), { rev: 5, reset: true });
   } finally {
     await srv.close();
   }
