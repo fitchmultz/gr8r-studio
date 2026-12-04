@@ -1,7 +1,7 @@
 /* ---------------- POPOVERS ---------------- */
 import { $, MOD, MONL, TODAY, WD, addD, dOff, diffD, esc, fmtDate, iso, parse } from '../core/utils.js';
 import { ic, wsLogo } from '../core/icons.js';
-import { PRIOS, PSTAT, STATUSES } from '../core/constants.js';
+import { PRIOS, PSTAT, STATUSES, VIEW_GROUP_OPTIONS, VIEW_SORT_OPTIONS } from '../core/constants.js';
 import { isDescendantTask } from '../core/domain.js';
 import { D, S, allTasks, canSee, labelsList, me, mem, pColor, proj, task, visibleProjects } from '../core/store.js';
 import { av, avStack, prIcon, stIcon } from '../ui/helpers.js';
@@ -277,18 +277,7 @@ export function popHtml(p) {
       const v = viewOf(p.key);
       inner =
         `<div class="mh">Sort by</div>` +
-        [
-          ['manual', 'Manual'],
-          ['priority', 'Priority'],
-          ['due', 'Due date'],
-          ['start', 'Start date'],
-          ['title', 'Title'],
-          ['status', 'Status'],
-          ['assignee', 'Assignee'],
-          ['created', 'Created'],
-          ['updated', 'Updated'],
-          ['completed', 'Completed'],
-        ]
+        VIEW_SORT_OPTIONS.filter(([, , inMenu]) => inMenu)
           .map(
             ([k, n]) =>
               `<button class="mi" data-a="setSort" data-key="${p.key}" data-v="${k}">${n}${v.sort.f === k ? `<span class="ck">${ic('check', 14)}</span>` : ''}</button>`,
@@ -302,19 +291,10 @@ export function popHtml(p) {
       const v = viewOf(p.key);
       inner =
         `<div class="mh">Group by</div>` +
-        [
-          ['status', 'Status', 'circle-dot'],
-          ['priority', 'Priority', 'signal-high'],
-          ['assignee', 'Assignee', 'user'],
-          ['project', 'Project', 'folder'],
-          ['due', 'Due date', 'calendar'],
-          ['none', 'No grouping', 'minus'],
-        ]
-          .map(
-            ([k, n, i]) =>
-              `<button class="mi" data-a="setGroup" data-key="${p.key}" data-v="${k}">${ic(i, 15)}${n}${v.group === k ? `<span class="ck">${ic('check', 14)}</span>` : ''}</button>`,
-          )
-          .join('');
+        VIEW_GROUP_OPTIONS.map(
+          ([k, n, i]) =>
+            `<button class="mi" data-a="setGroup" data-key="${p.key}" data-v="${k}">${ic(i, 15)}${n}${v.group === k ? `<span class="ck">${ic('check', 14)}</span>` : ''}</button>`,
+        ).join('');
       break;
     }
     case 'cols': {

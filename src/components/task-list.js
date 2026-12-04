@@ -3,7 +3,7 @@
    ===================================================================== */
 import { ago, esc, relDate } from '../core/utils.js';
 import { ic } from '../core/icons.js';
-import { PR, ST, isClosedStatus } from '../core/constants.js';
+import { PR, ST, isClosedStatus, sortableColumnField } from '../core/constants.js';
 import { openDepsOfTask } from '../core/domain.js';
 import { D, S, canSee, childrenOf, commentsOf, isOver, mem, pColor, proj, task } from '../core/store.js';
 import { agentBadge, av, dueHtml, empty, lbl, prIcon, prPill, stIcon, stPill } from '../ui/helpers.js';
@@ -98,7 +98,7 @@ export function listHtml(groups, key, opt = {}) {
       <div></div>
       <div>${opt.complete ? '' : `<input type="checkbox" class="check" data-a="selAll" data-key="${key}" ${nSel && nSel === total ? 'checked' : ''} ${nSel && nSel < total ? 'data-indet="1"' : ''} aria-label="Select all">`}</div>
       <div data-a="sortBy" data-key="${key}" data-f="title" style="cursor:pointer">Task ${v?.sort.f === 'title' ? ic(v.sort.dir > 0 ? 'arrow-up' : 'arrow-down', 11) : ''}</div>
-      ${cols.map(c => `<div data-a="sortBy" data-key="${key}" data-f="${c === 'labels' ? 'manual' : c}" style="cursor:pointer">${LCOLS[c][0]} ${v?.sort.f === c ? ic(v.sort.dir > 0 ? 'arrow-up' : 'arrow-down', 11) : ''}</div>`).join('')}
+      ${cols.map(c => `<div data-a="sortBy" data-key="${key}" data-f="${sortableColumnField(c)}" style="cursor:pointer">${LCOLS[c][0]} ${v?.sort.f === c ? ic(v.sort.dir > 0 ? 'arrow-up' : 'arrow-down', 11) : ''}</div>`).join('')}
       <div></div>
     </div>
     ${groups

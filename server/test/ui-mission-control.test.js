@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { seed } from '../../src/data/seed.js';
-import { VIEW_GROUP_LABELS, VIEW_SORT_LABELS } from '../../src/core/constants.js';
+import { VIEW_GROUP_OPTIONS, VIEW_SORT_OPTIONS, sortableColumnField } from '../../src/core/constants.js';
 import { createDefaultState, validateWorkspaceImport } from '../../src/core/domain.js';
 import {
   activeHiddenMissionProjectIds,
@@ -146,8 +146,8 @@ test('recentProject normalizes legacy minutes-ago last values and validateWorksp
   badEventTime.data.events.push({ id: 'e1', project: 'p1', title: 'Sync', date: '2026-12-04', time: '10:00<img src=x onerror=alert(1)>' });
   assert.throws(() => validateWorkspaceImport(badEventTime), /invalid time/);
 
-  // Every UI-selectable sort/group option and wide numeric colW round-trips cleanly.
-  for (const sortField of Object.keys(VIEW_SORT_LABELS)) {
+  // Popover sort/group options, sortable table/list column headers, and wide numeric colW round-trip cleanly.
+  for (const [sortField] of VIEW_SORT_OPTIONS) {
     const roundTrip = structuredClone(valid);
     roundTrip.views = { 'p:p1': { filters: [], sort: { f: sortField, dir: 1 }, group: 'due', hidden: [], colW: { title: 6000 } } };
     const imported = validateWorkspaceImport(roundTrip);
@@ -155,10 +155,15 @@ test('recentProject normalizes legacy minutes-ago last values and validateWorksp
     assert.equal(imported.views['p:p1'].group, 'due');
     assert.equal(imported.views['p:p1'].colW.title, 4000);
   }
-  for (const groupField of Object.keys(VIEW_GROUP_LABELS)) {
+  for (const [groupField] of VIEW_GROUP_OPTIONS) {
     const roundTrip = structuredClone(valid);
     roundTrip.views = { tasks: { filters: [], sort: { f: 'assignee', dir: -1 }, group: groupField, hidden: [], colW: {} } };
     assert.equal(validateWorkspaceImport(roundTrip).views.tasks.group, groupField);
+  }
+  for (const col of ['title', 'status', 'priority', 'assignee', 'due', 'start', 'labels', 'deps', 'estimate', 'created', 'project']) {
+    const roundTrip = structuredClone(valid);
+    roundTrip.views = { 'p:p1': { filters: [], sort: { f: sortableColumnField(col), dir: 1 }, group: 'status', hidden: [], colW: {} } };
+    assert.equal(validateWorkspaceImport(roundTrip).views['p:p1'].sort.f, col === 'labels' || col === 'deps' ? 'manual' : col);
   }
 });
 
