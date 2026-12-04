@@ -62,7 +62,11 @@ export const childrenOfTask = (data, tid) => data.tasks.filter(t => !t.archived 
 export const isTaskOverdue = (t, now = Date.now()) => !!(t.due && !isClosedStatus(t.status) && diffD(parse(t.due), todayDate(now)) < 0);
 export const openDepsOfTask = (data, t) => (t.deps || []).map(id => findTask(data, id)).filter(d => d && !d.archived && !isClosedStatus(d.status));
 export const isTaskBlocked = (data, t) => openDepsOfTask(data, t).length > 0;
-export const isClaimActive = (task, now = Date.now()) => Boolean(task?.claimedBy && (!task.claimExpiresAt || task.claimExpiresAt > now));
+export const isClaimActive = (task, now = Date.now()) => {
+  if (!task?.claimedBy) return false;
+  const expiresAt = task.claimExpiresAt ?? (typeof task.claimedAt === 'number' ? task.claimedAt + DEFAULT_CLAIM_TTL_MS : 0);
+  return expiresAt ? expiresAt > now : true;
+};
 export const isTaskReady = (data, t, now = Date.now()) =>
   !!t &&
   !t.archived &&
@@ -572,7 +576,7 @@ export function pushNotif(data, fields = {}, opts = {}) {
   const now = opts.now ?? Date.now();
   const type = NOTIF_TYPES.includes(fields.type) ? fields.type : 'update';
   const agent = normalizeAgentName(fields.agent ?? opts.agent);
-  if (opts.agent && type !== 'blocker' && type !== 'mention') return null;
+  if (opts.agent && opts.source !== 'github' && type !== 'blocker' && type !== 'mention') return null;
   const by = fields.by !== undefined ? validMemberId(data, fields.by) : null;
   const taskObj = fields.task ? (typeof fields.task === 'object' ? fields.task : findTask(data, fields.task)) : null;
   const projId = fields.project ? (typeof fields.project === 'object' ? fields.project.id : fields.project) : (taskObj?.project ?? null);
@@ -1691,11 +1695,15 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
       }
       if (isExternalActor && data.notifPrefs?.assign_status !== false && !opts.needsOwner && !opts.skipStatusNotif) {
         if (nv === 'review') {
-          pushNotif(data, { type: 'update', by, task: t, text: 'moved to In Review:', snippet: opts.snippet || 'Ready for review' }, { now, agent });
+          pushNotif(
+            data,
+            { type: 'update', by, task: t, text: 'moved to In Review:', snippet: opts.snippet || 'Ready for review' },
+            { now, agent, source: opts.source },
+          );
         } else if (nv === 'done') {
-          pushNotif(data, { type: 'update', by, task: t, text: 'completed', snippet: opts.snippet || '' }, { now, agent });
+          pushNotif(data, { type: 'update', by, task: t, text: 'completed', snippet: opts.snippet || '' }, { now, agent, source: opts.source });
         } else if (nv === 'canceled') {
-          pushNotif(data, { type: 'update', by, task: t, text: 'canceled', snippet: opts.snippet || '' }, { now, agent });
+          pushNotif(data, { type: 'update', by, task: t, text: 'canceled', snippet: opts.snippet || '' }, { now, agent, source: opts.source });
         }
       }
       if (nv === 'done' && t.recur && t.due) {
@@ -2297,6 +2305,7 @@ export function queryTasks(data, filters = {}, opts = {}) {
 
 export function searchWorkspace(data, query, opts = {}) {
   const actor = opts.actor ?? data.me;
+  const taskLimit = opts.limit === null ? Infinity : (opts.limit ?? 30);
   const q = String(query || '')
     .trim()
     .toLowerCase();
@@ -2308,7 +2317,7 @@ export function searchWorkspace(data, query, opts = {}) {
         t =>
           has(t.title) || has(t.key) || has(stripHtml(t.desc)) || (t.prs || []).some(pr => has(`${pr.repo}#${pr.number}`) || has(pr.title) || has(pr.headRef)),
       )
-      .slice(0, 30),
+      .slice(0, taskLimit),
     projects: visibleProjectsOf(data, actor).filter(p => has(p.name) || has(p.key) || has(p.desc)),
     people: (data.members || []).filter(m => has(m.name) || has(m.email) || has(m.title)),
     files: (data.files || []).filter(f => has(f.name) && canSeeProject(data, findProject(data, f.project), actor)),

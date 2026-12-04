@@ -73,22 +73,39 @@ function codeSpanAt(s, start) {
 const ESCAPABLE = /[!-/:-@[-`{-~]/;
 const unescapeMarkdown = text => text.replace(/\\(.)/g, (escaped, char) => (ESCAPABLE.test(char) ? char : escaped));
 
-function matchingDelimiter(s, start, open, close) {
-  let depth = 1;
-  for (let i = start + 1; i < s.length; i++) {
-    if (s[i] === '\\' && ESCAPABLE.test(s[i + 1] || '')) i++;
-    else if (s[i] === '`' && open === '[') i = codeSpanAt(s, i).end - 1;
-    else if (s[i] === open) depth++;
-    else if (s[i] === close && --depth === 0) return i;
+function buildDelimiterPairs(s) {
+  const brackets = new Map();
+  const parens = new Map();
+  const openBrackets = [];
+  const openParens = [];
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\' && ESCAPABLE.test(s[i + 1] || '')) {
+      i++;
+      continue;
+    }
+    if (s[i] === '`') {
+      const span = codeSpanAt(s, i);
+      for (let j = i; j < span.end; j++) {
+        if (s[j] === '\\' && ESCAPABLE.test(s[j + 1] || '')) j++;
+        else if (s[j] === '(') openParens.push(j);
+        else if (s[j] === ')' && openParens.length) parens.set(openParens.pop(), j);
+      }
+      i = span.end - 1;
+      continue;
+    }
+    if (s[i] === '[') openBrackets.push(i);
+    else if (s[i] === ']' && openBrackets.length) brackets.set(openBrackets.pop(), i);
+    else if (s[i] === '(') openParens.push(i);
+    else if (s[i] === ')' && openParens.length) parens.set(openParens.pop(), i);
   }
-  return -1;
+  return { brackets, parens };
 }
 
 function inlineToHtml(s, inLink = false) {
   let out = '';
   let i = 0;
   const noCloserFrom = new Map();
-  let noCloseBracket = false;
+  let pairs = null;
   while (i < s.length) {
     if (s[i] === '\\' && ESCAPABLE.test(s[i + 1] || '')) {
       out += esc(s[i + 1]);
@@ -107,12 +124,12 @@ function inlineToHtml(s, inLink = false) {
       i = end;
       continue;
     }
-    if (!inLink && !noCloseBracket && s[i] === '[') {
-      if (s.indexOf(']', i + 1) === -1) noCloseBracket = true;
-      const labelEnd = matchingDelimiter(s, i, '[', ']');
+    if (!inLink && s[i] === '[') {
+      if (!pairs) pairs = buildDelimiterPairs(s);
+      const labelEnd = pairs.brackets.get(i) ?? -1;
       if (labelEnd >= 0 && s[labelEnd + 1] === '(') {
-        const urlEnd = matchingDelimiter(s, labelEnd + 1, '(', ')');
-        const url = unescapeMarkdown(s.slice(labelEnd + 2, urlEnd));
+        const urlEnd = pairs.parens.get(labelEnd + 1) ?? -1;
+        const url = urlEnd >= 0 ? unescapeMarkdown(s.slice(labelEnd + 2, urlEnd)) : '';
         if (urlEnd >= 0 && /^https?:\/\/[^\s<>"']+$/i.test(url)) {
           out += `<a href="${esc(url)}">${inlineToHtml(s.slice(i + 1, labelEnd), true)}</a>`;
           i = urlEnd + 1;
@@ -251,7 +268,9 @@ function matchTable(lines, i) {
   return { cells: header.cells, alignment };
 }
 
-function renderList(lines, first, start) {
+const MAX_BLOCK_DEPTH = 24;
+
+function renderList(lines, first, start, depth = 0) {
   const base = first[1].length;
   const ordered = /^\d/.test(first[2]);
   const number = ordered ? Number(first[2].slice(0, -1)) : 1;
@@ -275,7 +294,7 @@ function renderList(lines, first, start) {
       indentation = Math.min(indentation, indent);
     }
     const content = [text, ...lines.slice(continuation, i).map(line => line.slice(indentation))];
-    const body = renderBlocks(content).replace(/^<p>(.*?)<\/p>/, '$1');
+    const body = renderBlocks(content, depth + 1).replace(/^<p>(.*?)<\/p>/, '$1');
     const input = checkbox ? `<input type="checkbox" disabled${checkbox[1] === ' ' ? '' : ' checked'}>${body ? ' ' : ''}` : '';
     items.push(`<li${checkbox ? ' class="task-li"' : ''}>${input}${body}</li>`);
   }
@@ -286,7 +305,14 @@ function startsBlock(line) {
   return Boolean(matchFence(line) || matchHeading(line) || matchQuote(line) || isRule(line) || matchList(line));
 }
 
-function renderBlocks(lines) {
+function renderBlocks(lines, depth = 0) {
+  if (depth >= MAX_BLOCK_DEPTH) {
+    const flat = lines
+      .filter(l => l.trim())
+      .map(l => inlineToHtml(l.trim()))
+      .join('<br>');
+    return flat ? `<p>${flat}</p>` : '';
+  }
   const blocks = [];
   let i = 0;
   while (i < lines.length) {
@@ -329,12 +355,12 @@ function renderBlocks(lines) {
         quote.push(row[1]);
         i++;
       }
-      blocks.push(`<blockquote>${renderBlocks(quote)}</blockquote>`);
+      blocks.push(`<blockquote>${renderBlocks(quote, depth + 1)}</blockquote>`);
       continue;
     }
     const list = matchList(line);
     if (list) {
-      const { html, end } = renderList(lines, list, i);
+      const { html, end } = renderList(lines, list, i, depth);
       blocks.push(html);
       i = end;
       continue;

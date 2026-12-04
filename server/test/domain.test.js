@@ -2037,3 +2037,38 @@ test('persisted attachment records and Markdown Project Docs round-trip, search,
     true,
   );
 });
+
+test('markdown stays linear on unmatched link parens and bounded on deep block nesting; legacy claims and agent PR sync preserve contracts', () => {
+  const t0 = performance.now();
+  const unclosedLinks = markdownToHtml('[x]('.repeat(40000));
+  assert.ok(performance.now() - t0 < 200);
+  assert.ok(unclosedLinks.includes('[x]('));
+
+  assert.ok(markdownToHtml('> '.repeat(10000) + 'deep-quote').includes('deep-quote'));
+  assert.ok(markdownToHtml('- '.repeat(2000) + 'deep-list').includes('deep-list'));
+
+  const state = createDefaultState();
+  const proj = createProject(state.data, { name: 'PR Sync', key: 'PRS' }, { now: FIXED_NOW });
+  const task = createTask(state.data, { project: proj.id, title: 'Ship PR', status: 'todo' }, { now: FIXED_NOW });
+
+  // Pre-TTL persisted claim without claimExpiresAt expires after DEFAULT_CLAIM_TTL_MS (4h).
+  task.claimedBy = 'pi:legacy-orphan';
+  task.claimedAt = FIXED_NOW - 73 * 60 * 60 * 1000;
+  delete task.claimExpiresAt;
+  assert.equal(
+    queryTasks(state.data, { ready: true, now: FIXED_NOW }).some(x => x.id === task.id),
+    true,
+  );
+
+  // Running syncGitHubPullRequests with an agent identity still emits Inbox milestone notifications for review/merge.
+  state.data.notifs = [];
+  syncGitHubPullRequests(state.data, [{ repo: 'fitchmultz/gr8r-studio', number: 99, title: `${task.key}: ship it`, state: 'open', draft: false }], {
+    now: FIXED_NOW + 1000,
+    agent: 'pi:sync-worker',
+  });
+  assert.equal(task.status, 'review');
+  assert.equal(
+    state.data.notifs.some(n => n.task === task.id && n.text.includes('In Review')),
+    true,
+  );
+});

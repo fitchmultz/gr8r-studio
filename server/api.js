@@ -319,7 +319,8 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
     if (segments.length === 1 && segments[0] === 'search' && method === 'GET') {
       const { rev, state } = readView();
       const q = url.searchParams.get('q') || '';
-      const r = searchWorkspace(state.data, q);
+      const limit = url.searchParams.has('limit') ? Math.max(1, Number(url.searchParams.get('limit')) || 30) : null;
+      const r = searchWorkspace(state.data, q, { limit });
       return send(res, 200, {
         rev,
         query: q,
