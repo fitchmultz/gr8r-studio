@@ -169,8 +169,10 @@ test('lite state, ETags, gzip, paged activity and contiguous changes preserve fu
     assert.deepEqual((await json('/state')).state, full);
     assert.deepEqual(await json('/changes?since=1'), { rev: 1, noop: true });
     assert.deepEqual(await json('/changes?since=0'), { rev: 1, reset: true });
+    const filteredAct = await json('/activity?project=p1&agent=worker&offset=2&limit=2');
+    assert.equal(filteredAct.total, 125);
     assert.deepEqual(
-      (await json('/activity?project=p1&agent=worker&offset=2&limit=2')).activity.map(r => r.id),
+      filteredAct.activity.map(r => r.id),
       ['a5', 'a7'],
     );
     const inboxPage = await json('/inbox?offset=400&limit=200');
@@ -319,6 +321,48 @@ test('cold-boot offline edits rebase against editBase without deleting server se
     assert.ok(S.data.notifs.some(n => n.id === 'm350'));
     assert.ok(S.data.notifs.some(n => n.id === 'm399'));
     assert.ok(S.data.notifs.some(n => n.id === 'm499'));
+
+    // Interleaved fetch: a page fetched at rev 2 before rev 3 evicts the 400th row is rejected as stale, so refetching at rev 3 preserves m398.
+    adoptSyncedState(rev2.rev, liteState(rev2.state));
+    const staleRev2Page = rev2.state.data.notifs.slice(400, 600);
+    const nextState3 = structuredClone(rev2.state);
+    nextState3.data.notifs.unshift({ id: 'm_newer', at: 3000, read: false, text: 'live2', snippet: '' });
+    const rev3 = feedStore.commit(nextState3, rev2);
+    adoptDeltas(rev3.rev, feedStore.changes(2, 3).deltas);
+    assert.equal(appendFeedPage('notifs', staleRev2Page, { notifTotal: 1001, unreadInboxCount: 501 }, rev2.rev), false);
+    assert.equal(S.data.notifTotal, 1002);
+    while (getSyncedBase().data.notifs.length < S.data.notifTotal) {
+      const offset = getSyncedBase().data.notifs.length;
+      const page = rev3.state.data.notifs.slice(offset, offset + 200);
+      assert.equal(appendFeedPage('notifs', page, { notifTotal: 1002, unreadInboxCount: 502 }, rev3.rev), true);
+    }
+    assert.equal(S.data.notifs.length, 1002);
+    assert.ok(S.data.notifs.some(n => n.id === 'm398'));
+    assert.ok(S.data.notifs.some(n => n.id === 'm399'));
+
+    // Rebasing a backfilled client with two queued saves onto a truncated liteState leaves no hole and terminates cleanly.
+    adoptSyncedState(rev1.rev, liteState(rev1.state));
+    appendFeedPage('notifs', rev1.state.data.notifs.slice(400, 600), { notifTotal: 1000, unreadInboxCount: 500 }, rev1.rev);
+    S.data.tasks = [createTask(S.data, { project: createProject(S.data, { name: 'P', key: 'PP' }).id, title: 'Save 1' })];
+    save();
+    const p1 = getPendingSave();
+    S.data.tasks[0].title = 'Save 2';
+    save();
+    appendFeedPage('notifs', rev1.state.data.notifs.slice(600, 800), { notifTotal: 1000, unreadInboxCount: 500 }, rev1.rev);
+    const serverMerged = structuredClone(rev1.state);
+    serverMerged.data.projects = structuredClone(S.data.projects);
+    serverMerged.data.tasks = structuredClone(p1.data.tasks);
+    rebasePendingSave(2, liteState(serverMerged), p1);
+    assert.equal(S.data.tasks[0].title, 'Save 2');
+    while (getSyncedBase().data.notifs.length < S.data.notifTotal) {
+      const offset = getSyncedBase().data.notifs.length;
+      const page = serverMerged.data.notifs.slice(offset, offset + 200);
+      assert.ok(page.length > 0);
+      appendFeedPage('notifs', page, { notifTotal: 1000, unreadInboxCount: 500 }, 2);
+    }
+    assert.equal(S.data.notifs.length, 1000);
+    assert.ok(S.data.notifs.some(n => n.id === 'm400'));
+    assert.ok(S.data.notifs.some(n => n.id === 'm599'));
   } finally {
     feedStore.close();
     fs.rmSync(feedDbDir, { recursive: true, force: true });

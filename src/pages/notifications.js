@@ -1,7 +1,7 @@
 /* ---------- NOTIFICATIONS ---------- */
 import { ago, dayBucket, esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
-import { D, S, proj, task, unreadNotifCount } from '../core/store.js';
+import { D, S, hasMoreFeed, proj, remainingFeedCount, task, unreadNotifCount } from '../core/store.js';
 import { empty, fmtComment } from '../ui/helpers.js';
 import { notifIcon, notifText } from './inbox.js';
 
@@ -11,7 +11,7 @@ export function pageNotifications() {
     .notifs.slice()
     .sort((a, b) => b.at - a.at);
   const unread = unreadNotifCount();
-  const hasMore = (D().notifTotal ?? 0) > D().notifs.length;
+  const hasMore = hasMoreFeed('notifs');
   if (f === 'unread') ns = ns.filter(n => !n.read);
   const buckets = {};
   ns.forEach(n => (buckets[dayBucket(n.at)] ||= []).push(n));
@@ -44,6 +44,6 @@ export function pageNotifications() {
             .join('')
         : `<div class="panel">${empty('bell-off', "You're all caught up.", "No unread notifications. We'll let you know when something needs you.", `<button class="btn btn-secondary btn-sm" data-a="set" data-k="notifFilter" data-v="all">Show all</button>`)}</div>`
     }
-    ${hasMore ? `<div style="margin-top:14px;text-align:center"><button class="btn btn-secondary btn-sm" data-a="loadMoreNotifs">Load older notifications (${D().notifTotal - D().notifs.length} remaining)</button></div>` : ''}
+    ${hasMore ? `<div style="margin-top:14px;text-align:center"><button class="btn btn-secondary btn-sm" data-a="loadMoreNotifs">Load older notifications (${remainingFeedCount('notifs')} remaining)</button></div>` : ''}
   </div>`;
 }

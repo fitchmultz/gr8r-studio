@@ -45,6 +45,8 @@ export const getSyncedBase = () => syncedBase;
 let editBase = null;
 export const getEditBase = () => editBase;
 const backfilledFeeds = new Set();
+const backfilledRowIds = { activity: new Set(), notifs: new Set() };
+const compareFeedRows = (a, b) => (b.at || 0) - (a.at || 0);
 
 export const S = {
   data: null,
@@ -135,6 +137,8 @@ export function saveViewState() {
 export function hydrate(b) {
   pendingSave = null;
   backfilledFeeds.clear();
+  backfilledRowIds.activity.clear();
+  backfilledRowIds.notifs.clear();
   S.data = b?.data ? structuredClone(b.data) : seed();
   S.prefs = Object.assign({}, DEFAULT_PREFS, b?.prefs ? structuredClone(b.prefs) : {});
   S.views = localUI?.views ?? structuredClone(b?.views ?? {});
@@ -207,7 +211,7 @@ export function applyDeltas(state, deltas) {
             rows.set(row.id, row);
           }
         }
-        next.data[key] = [...rows.values()].sort((a, b) => (b.at || 0) - (a.at || 0));
+        next.data[key] = [...rows.values()].sort(compareFeedRows);
         continue;
       }
       const changes = lite && delta.liteFeeds && isFeed ? delta.liteFeeds : delta;
@@ -245,12 +249,16 @@ export function adoptDeltas(r, deltas) {
   persist();
 }
 
-export function appendFeedPage(kind, rows, counts = {}) {
+export function appendFeedPage(kind, rows, counts = {}, pageRev) {
+  if (typeof pageRev === 'number' && rev > 0 && pageRev !== rev) return false;
   backfilledFeeds.add(kind);
+  const tracked = backfilledRowIds[kind];
+  const baseIds = new Set((syncedBase?.data?.[kind] || S.data[kind] || []).map(r => r.id));
+  for (const r of rows) if (r?.id && !baseIds.has(r.id)) tracked?.add(r.id);
   const mergeInto = list => {
     const seen = new Set(list.map(r => r.id));
     const added = rows.filter(r => r?.id && !seen.has(r.id));
-    return [...list, ...added].sort((a, b) => (b.at || 0) - (a.at || 0));
+    return [...list, ...added].sort(compareFeedRows);
   };
   S.data[kind] = mergeInto(S.data[kind] || []);
   Object.assign(S.data, counts);
@@ -267,6 +275,7 @@ export function appendFeedPage(kind, rows, counts = {}) {
     Object.assign(editBase.data, counts);
   }
   persist();
+  return true;
 }
 
 /* Rebase any newer local clicks made while `ackedBlob` was in flight onto `serverState`. */
@@ -276,12 +285,37 @@ export function rebasePendingSave(newRev, serverState, ackedBlob) {
   const newerPatch = diffWorkspacePatch(ackedBlob, latestLocal);
   if (isWorkspacePatchEmpty(newerPatch)) return adoptSyncedState(newRev, serverState);
   const mergedLocal = cleanBlob(serverState);
+  const lite = 'activityTotal' in (mergedLocal.data || {});
+  const keptBackfilled = [];
+  const keptBackfilledRowIds = { activity: new Set(), notifs: new Set() };
+  if (lite) {
+    for (const kind of ['activity', 'notifs']) {
+      const ackedTailId = ackedBlob?.data?.[kind]?.at(-1)?.id;
+      const serverIds = new Set((mergedLocal.data[kind] || []).map(r => r.id));
+      const deletedInNewer = new Set(newerPatch[kind]?.deleted || []);
+      const gapAtTail = Boolean(ackedTailId && !serverIds.has(ackedTailId) && !deletedInNewer.has(ackedTailId));
+      if (gapAtTail) {
+        if (newerPatch[kind]?.created) {
+          newerPatch[kind].created = newerPatch[kind].created.filter(r => !backfilledRowIds[kind].has(r.id));
+          if (!newerPatch[kind].created.length && !newerPatch[kind].updated?.length && !newerPatch[kind].deleted?.length) {
+            delete newerPatch[kind];
+          }
+        }
+      } else if (backfilledFeeds.has(kind)) {
+        keptBackfilled.push(kind);
+        keptBackfilledRowIds[kind] = new Set(backfilledRowIds[kind]);
+      }
+    }
+    if (isWorkspacePatchEmpty(newerPatch)) return adoptSyncedState(newRev, serverState);
+  }
   applyWorkspacePatch(mergedLocal, newerPatch);
   const views = S.views,
-    collapsed = S.ui.collapsed,
-    keptBackfilled = [...backfilledFeeds];
+    collapsed = S.ui.collapsed;
   hydrate(mergedLocal);
-  for (const kind of keptBackfilled) if ((mergedLocal.data[kind] || []).length > (kind === 'notifs' ? 400 : 200)) backfilledFeeds.add(kind);
+  for (const kind of keptBackfilled) {
+    backfilledFeeds.add(kind);
+    for (const id of keptBackfilledRowIds[kind]) backfilledRowIds[kind].add(id);
+  }
   S.views = views;
   S.ui.collapsed = collapsed;
   rev = newRev;
@@ -378,6 +412,12 @@ export function captureTaskRemoval(ids, project) {
 /* ---------- lookups ---------- */
 export const D = () => S.data;
 export const unreadNotifCount = () => D().unreadInboxCount ?? D().notifs.filter(n => !n.read).length;
+export function remainingFeedCount(kind) {
+  const total = D()[kind === 'notifs' ? 'notifTotal' : 'activityTotal'] ?? 0;
+  const syncedLen = (syncedBase?.data?.[kind] ?? D()[kind] ?? []).length;
+  return Math.max(0, total - syncedLen);
+}
+export const hasMoreFeed = kind => remainingFeedCount(kind) > 0;
 export function adjustUnreadCount(delta) {
   if ('unreadInboxCount' in D()) D().unreadInboxCount = Math.max(0, (D().unreadInboxCount || 0) + delta);
 }

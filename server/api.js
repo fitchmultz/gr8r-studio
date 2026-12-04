@@ -2,7 +2,7 @@
    activity, and search operations backed by src/core/domain.js. */
 import { PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
 import { blobRefCounts, normalizeBlobRef, sanitizeStateBlobs } from './blobs.js';
-import { liteState } from './store-sqlite.js';
+import { FEED_PAGE_SIZE, MAX_FEED_PAGE_SIZE, compareFeedRows, liteState } from './store-sqlite.js';
 import {
   DomainError,
   addComment,
@@ -337,16 +337,16 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
       const d = state.data;
       const projFilter = url.searchParams.get('project');
       const taskFilter = url.searchParams.get('task');
-      const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 50));
+      const limit = Math.min(MAX_FEED_PAGE_SIZE, Math.max(1, Number(url.searchParams.get('limit')) || 50));
       const offset = Math.max(0, Math.trunc(Number(url.searchParams.get('offset')) || 0));
       const agent = url.searchParams.get('agent');
       const pid = projFilter ? requireProject(d, projFilter).id : null;
       const tid = taskFilter ? requireTask(d, taskFilter).id : null;
-      const items = d.activity
-        .filter(a => (!pid || a.project === pid) && (!tid || a.task === tid) && (!agent || a.agent === agent))
-        .slice(offset, offset + limit)
-        .map(a => enrichActivity(d, a));
-      return send(res, 200, { rev, total: d.activity.length, activity: items });
+      const allMatched = [...d.activity]
+        .sort(compareFeedRows)
+        .filter(a => (!pid || a.project === pid) && (!tid || a.task === tid) && (!agent || a.agent === agent));
+      const items = allMatched.slice(offset, offset + limit).map(a => enrichActivity(d, a));
+      return send(res, 200, { rev, total: allMatched.length, activity: items });
     }
 
     // /api/inbox
@@ -356,8 +356,12 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         const d = state.data;
         const filters = Object.fromEntries(url.searchParams.entries());
         const offset = Math.max(0, Math.trunc(Number(url.searchParams.get('offset')) || 0));
-        const limit = url.searchParams.has('limit') ? Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 200)) : offset > 0 ? 200 : undefined;
-        const allMatched = queryInbox(d, { ...filters, limit: undefined });
+        const limit = url.searchParams.has('limit')
+          ? Math.min(MAX_FEED_PAGE_SIZE, Math.max(1, Number(url.searchParams.get('limit')) || FEED_PAGE_SIZE))
+          : offset > 0
+            ? FEED_PAGE_SIZE
+            : undefined;
+        const allMatched = [...queryInbox(d, { ...filters, limit: undefined })].sort(compareFeedRows);
         const sliced = limit !== undefined ? allMatched.slice(offset, offset + limit) : allMatched.slice(offset);
         const list = sliced.map(n => formatNotifForApi(d, n));
         const unreadCount = (d.notifs || []).filter(n => !n.read).length;

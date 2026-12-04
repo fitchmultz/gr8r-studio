@@ -518,31 +518,45 @@ export async function markAllInboxReadRemote() {
 
 export async function loadMoreFeed(kind) {
   if (!syncOn) return false;
-  const cur = kind === 'notifs' ? S.data.notifs.length : S.data.activity.length;
-  const path = kind === 'notifs' ? `/inbox?offset=${cur}&limit=200` : `/activity?offset=${cur}&limit=200`;
   try {
-    const r = await authedFetch(path);
-    if (!r?.ok) return false;
-    const j = await r.json();
-    if (kind === 'notifs') {
-      const rows = (j.notifications || []).map(row => {
-        const copy = { ...row };
-        for (const k of ['byName', 'taskKey', 'taskTitle', 'taskStatus', 'projectKey', 'projectName']) delete copy[k];
-        if (!copy.agent) delete copy.agent;
-        return copy;
-      });
-      appendFeedPage('notifs', rows, { notifTotal: j.total ?? S.data.notifTotal, unreadInboxCount: j.unreadCount ?? S.data.unreadInboxCount });
-    } else {
-      const rows = (j.activity || []).map(row => {
-        const copy = { ...row };
-        for (const k of ['byName', 'taskKey', 'taskTitle', 'projectKey', 'projectName']) delete copy[k];
-        if (!copy.agent) delete copy.agent;
-        return copy;
-      });
-      appendFeedPage('activity', rows, { activityTotal: j.total ?? S.data.activityTotal });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const synced = getSyncedBase()?.data?.[kind] ?? S.data[kind];
+      const cur = synced.length;
+      const path = kind === 'notifs' ? `/inbox?offset=${cur}&limit=200` : `/activity?offset=${cur}&limit=200`;
+      const r = await authedFetch(path);
+      if (!r?.ok) return false;
+      const j = await r.json();
+      let applied = false;
+      if (kind === 'notifs') {
+        const rows = (j.notifications || []).map(row => {
+          const copy = { ...row };
+          for (const k of ['byName', 'taskKey', 'taskTitle', 'taskStatus', 'projectKey', 'projectName']) delete copy[k];
+          if (!copy.agent) delete copy.agent;
+          return copy;
+        });
+        applied = appendFeedPage(
+          'notifs',
+          rows,
+          { notifTotal: j.total ?? S.data.notifTotal, unreadInboxCount: j.unreadCount ?? S.data.unreadInboxCount },
+          j.rev,
+        );
+      } else {
+        const rows = (j.activity || []).map(row => {
+          const copy = { ...row };
+          for (const k of ['byName', 'taskKey', 'taskTitle', 'projectKey', 'projectName']) delete copy[k];
+          if (!copy.agent) delete copy.agent;
+          return copy;
+        });
+        applied = appendFeedPage('activity', rows, { activityTotal: j.total ?? S.data.activityTotal }, j.rev);
+      }
+      if (!applied) {
+        if (typeof j.rev === 'number' && j.rev > getRev()) await pull();
+        continue;
+      }
+      render();
+      return true;
     }
-    render();
-    return true;
+    return false;
   } catch {
     return false;
   }
