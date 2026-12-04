@@ -2,7 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { seed } from '../../src/data/seed.js';
 import { createDefaultState, validateWorkspaceImport } from '../../src/core/domain.js';
-import { boardColumn, hiddenMissionProjectIds, missionLanes, projectWork, recentProject } from '../../src/features/mission-control.js';
+import {
+  boardColumn,
+  createNeedsInboxController,
+  hiddenMissionProjectIds,
+  missionLanes,
+  projectWork,
+  recentProject,
+} from '../../src/features/mission-control.js';
 
 function workspace() {
   const data = seed();
@@ -75,6 +82,49 @@ test('recentProject normalizes legacy minutes-ago last values and validateWorksp
   const badDup = structuredClone(valid);
   badDup.data.projects.push({ ...badDup.data.projects[0] });
   assert.throws(() => validateWorkspaceImport(badDup), /malformed or duplicate record/);
+});
+
+test('createNeedsInboxController does not loop on failure at the same rev and recovers when rev changes', async () => {
+  const data = workspace();
+  data.unreadInboxCount = 3;
+  let rev = 5,
+    route = 'home',
+    calls = 0,
+    renders = 0,
+    shouldFail = true;
+  const ctl = createNeedsInboxController({
+    getData: () => data,
+    getRev: () => rev,
+    getRoute: () => route,
+    isEnabled: () => true,
+    fetchOlder: async () => {
+      calls++;
+      if (shouldFail) throw new Error('500');
+      return [{ id: 'older-1', type: 'blocker', read: false }];
+    },
+    patchRead: async () => {},
+    onUpdate: () => {
+      renders++;
+      void ctl.load();
+    },
+  });
+  await ctl.load();
+  await ctl.load();
+  assert.equal(calls, 1);
+  assert.equal(renders, 1);
+  assert.equal(ctl.inboxCoverage(), 'Showing recent inbox items');
+
+  shouldFail = false;
+  rev = 6;
+  await ctl.load();
+  assert.equal(calls, 2);
+  assert.equal(renders, 2);
+  assert.equal(ctl.inboxCoverage(), '');
+  assert.ok(ctl.needsInboxData().notifs.some(n => n.id === 'older-1'));
+
+  route = 'shipped';
+  await ctl.load();
+  assert.equal(calls, 2);
 });
 test('project work counts exclude canceled, completed, and archived work, preserving idle projects', () => {
   const data = workspace();

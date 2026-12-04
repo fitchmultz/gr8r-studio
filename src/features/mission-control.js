@@ -46,3 +46,49 @@ export function missionLanes(data, prefsOrHide = false, now = Date.now()) {
   const shipped = latestShipped(tasks);
   return { active, needs, ready, shipped, byId };
 }
+
+export function createNeedsInboxController({ getData, getRev, getRoute, isEnabled, fetchOlder, patchRead, onUpdate }) {
+  let revision,
+    failedAtRev,
+    loading = false,
+    older = [];
+  const partialInbox = () => Boolean(isEnabled()) && getData().unreadInboxCount > getData().notifs.filter(n => !n.read).length;
+  return {
+    partialInbox,
+    needsInboxData() {
+      const data = getData();
+      if (!partialInbox()) return data;
+      const recent = new Set(data.notifs.map(n => n.id));
+      return { ...data, notifs: [...data.notifs, ...older.filter(n => !recent.has(n.id))] };
+    },
+    inboxCoverage() {
+      if (!partialInbox()) return '';
+      if (failedAtRev === getRev()) return 'Showing recent inbox items';
+      return revision !== getRev() || loading ? 'Checking older inbox items…' : '';
+    },
+    async load() {
+      if (getRoute() !== 'home') {
+        failedAtRev = undefined;
+        return;
+      }
+      const targetRev = getRev();
+      if (!partialInbox() || loading || revision === targetRev || failedAtRev === targetRev) return;
+      loading = true;
+      try {
+        older = await fetchOlder();
+        revision = targetRev;
+        failedAtRev = undefined;
+      } catch {
+        failedAtRev = targetRev;
+      } finally {
+        loading = false;
+        if (getRoute() === 'home') onUpdate?.();
+      }
+    },
+    async dismissOlder(id) {
+      await patchRead(id);
+      older = older.filter(n => n.id !== id);
+      onUpdate?.();
+    },
+  };
+}
