@@ -8,6 +8,10 @@ import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startServer } from '../server.js';
+import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { createDefaultState, deleteTasks, applyTaskPatch, createTask } from '../../src/core/domain.js';
+import { S, adoptSyncedState, applyDeltas, captureTaskRemoval, getPendingSave, getSyncedBase, hydrate, rebasePendingSave, save } from '../../src/core/store.js';
 
 const state = marker => ({ data: { tasks: [{ id: 't1', title: marker }] }, prefs: {}, views: {}, collapsed: false });
 
@@ -21,6 +25,214 @@ async function withServer(t, opts = {}) {
   return { ...srv, tmp, base: `http://127.0.0.1:${srv.port}` };
 }
 const auth = { authorization: 'Bearer secret' };
+
+function sqliteDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-sqlite-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('SQLite migrates the JSON workspace once; commits only changed rows and provides a restorable online backup', async t => {
+  const dir = sqliteDir(t),
+    file = path.join(dir, 'state.sqlite'),
+    legacy = path.join(dir, 'state.json');
+  const full = createDefaultState(),
+    original = { rev: 42, state: full };
+  full.data.files.push({ id: 'f', blobId: 'a'.repeat(64) });
+  full.data.notifs.push({ id: 'n', snippet: 'a'.repeat(290), read: false, at: 3 });
+  full.data.comments.push({ id: 'c', text: 'a'.repeat(290) });
+  fs.writeFileSync(legacy, JSON.stringify(original));
+  const opts = { token: 'secret', dataFile: file, distDir: dir };
+  let srv = await startServer(opts);
+  try {
+    let base = `http://127.0.0.1:${srv.port}/api`;
+    assert.deepEqual(JSON.parse(fs.readFileSync(legacy + '.pre-sqlite.bak', 'utf8')), original);
+    assert.equal(fs.existsSync(legacy), false);
+    assert.equal((await fetch(base + '/status')).status, 401);
+    assert.equal((await fetch(base + '/backup/sqlite')).status, 401);
+    const get = async route => (await fetch(base + route, { headers: auth })).json();
+    assert.deepEqual(await get('/status'), { rev: 42, initialized: true, storage: 'sqlite', blobIds: ['a'.repeat(64)] });
+    full.data.notifs[0].snippet = full.data.notifs[0].snippet.slice(0, 240);
+    assert.deepEqual(await get('/state'), original);
+    const db = new DatabaseSync(file);
+    try {
+      assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+      // Any rewrite of an unrelated task fails the transaction, even if its JSON was unchanged.
+      for (const op of ['INSERT', 'UPDATE', 'DELETE'])
+        db.exec(
+          `CREATE TRIGGER untouched_${op} BEFORE ${op} ON tasks WHEN ${op === 'DELETE' ? 'OLD' : 'NEW'}.id='t2' BEGIN SELECT RAISE(ABORT,'untouched row'); END`,
+        );
+      const patch = title =>
+        fetch(base + '/tasks/t1', {
+          method: 'PATCH',
+          headers: auth,
+          body: JSON.stringify({ title }),
+        });
+      assert.equal((await patch('One changed row')).status, 200);
+      const before = await get('/state');
+      db.exec("CREATE TRIGGER fail_log BEFORE INSERT ON rev_log BEGIN SELECT RAISE(ABORT,'disk write failed'); END");
+      assert.equal((await patch('Rolled back')).status, 500);
+      assert.deepEqual(await get('/state'), before);
+      db.exec('DROP TRIGGER fail_log');
+    } finally {
+      db.close();
+    }
+    const expected = await get('/state');
+    const response = await fetch(base + '/backup/sqlite', { headers: auth });
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(response.headers.get('content-type'), 'application/vnd.sqlite3');
+    assert.equal(response.headers.get('x-gr8r-sha256'), createHash('sha256').update(bytes).digest('hex'));
+    assert.equal(+response.headers.get('content-length'), bytes.length);
+    assert.equal(+response.headers.get('x-gr8r-rev'), expected.rev);
+    await srv.close();
+    srv = await startServer(opts);
+    base = `http://127.0.0.1:${srv.port}/api`;
+    assert.deepEqual(await get('/state'), expected);
+    const copy = path.join(dir, 'restored.db');
+    fs.writeFileSync(copy, bytes);
+    await srv.close();
+    srv = await startServer({ ...opts, dataFile: copy });
+    base = `http://127.0.0.1:${srv.port}/api`;
+    assert.deepEqual(await get('/state'), expected);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('SQLite refuses corrupt or unreadable legacy JSON and retries migration when repaired', async t => {
+  const dir = sqliteDir(t),
+    legacy = path.join(dir, 'state.json'),
+    opts = { token: 'secret', dataFile: path.join(dir, 'state.db') };
+  fs.writeFileSync(legacy, '{');
+  assert.throws(() => startServer(opts), SyntaxError);
+  fs.writeFileSync(legacy, JSON.stringify({ rev: 1 }));
+  assert.throws(() => startServer(opts), /Invalid workspace/);
+  fs.chmodSync(legacy, 0);
+  try {
+    assert.throws(() => startServer(opts), { code: 'EACCES' });
+  } finally {
+    fs.chmodSync(legacy, 0o600);
+  }
+  fs.writeFileSync(legacy, JSON.stringify({ rev: 1, state: state('repaired') }));
+  const srv = await startServer(opts);
+  try {
+    assert.deepEqual(await (await fetch(`http://127.0.0.1:${srv.port}/api/state`, { headers: auth })).json(), { rev: 1, state: state('repaired') });
+  } finally {
+    await srv.close();
+  }
+});
+
+test('lite state, ETags, gzip, paged activity and contiguous changes preserve full history', async t => {
+  const dir = sqliteDir(t),
+    srv = await startServer({ token: 'secret', dataFile: path.join(dir, 'state.sqlite') });
+  try {
+    const base = `http://127.0.0.1:${srv.port}/api`;
+    const get = (route, h = {}) => fetch(base + route, { headers: { ...auth, ...h } });
+    const json = async route => (await get(route)).json();
+    const write = (route, method, body) => fetch(base + route, { method, headers: auth, body: JSON.stringify(body) });
+    const full = createDefaultState();
+    full.data.activity = Array.from({ length: 250 }, (_, i) => ({ id: 'a' + i, agent: i % 2 ? 'worker' : 'other', project: 'p1', at: 500 - i }));
+    full.data.notifs = Array.from({ length: 550 }, (_, i) => ({ id: 'n' + i, at: 550 - i, read: i >= 350 }));
+    assert.equal((await write('/sync', 'POST', { baseRev: 0, state: full })).status, 200);
+    const response = await get('/state?lite=1', { 'accept-encoding': 'gzip' });
+    assert.equal(response.headers.get('content-encoding'), 'gzip');
+    assert.equal(response.headers.get('etag'), '"rev-1-lite"');
+    const lite = await response.json();
+    assert.deepEqual(
+      [
+        lite.state.data.activity.length,
+        lite.state.data.activityTotal,
+        lite.state.data.notifs.length,
+        lite.state.data.notifTotal,
+        lite.state.data.unreadInboxCount,
+      ],
+      [200, 250, 400, 550, 350],
+    );
+    assert.equal((await get('/state', { 'if-none-match': '"rev-1"' })).status, 304);
+    assert.equal((await get('/state?lite=1', { 'if-none-match': 'W/"rev-1-lite"' })).status, 304);
+    assert.deepEqual((await json('/state')).state, full);
+    assert.deepEqual(await json('/changes?since=1'), { rev: 1, noop: true });
+    assert.deepEqual(await json('/changes?since=0'), { rev: 1, reset: true });
+    assert.deepEqual(
+      (await json('/activity?project=p1&agent=worker&offset=2&limit=2')).activity.map(r => r.id),
+      ['a5', 'a7'],
+    );
+    const summary = (await json('/tasks?view=summary')).tasks[0];
+    assert.ok(!('desc' in summary) && !('descMarkdown' in summary));
+    assert.ok('descMarkdown' in (await json('/tasks')).tasks[0]);
+    assert.equal((await write('/tasks/t1', 'PATCH', { title: 'One new title' })).status, 200);
+    assert.equal((await write('/inbox/n0', 'PATCH', { read: true })).status, 200);
+    const changes = await json('/changes?since=1');
+    assert.equal(changes.deltas.length, 2);
+    assert.deepEqual(
+      changes.deltas[0].upserts.tasks.map(t => t.id),
+      ['t1'],
+    );
+    assert.deepEqual(applyDeltas(lite.state, changes.deltas), (await json('/state?lite=1')).state);
+    assert.deepEqual(applyDeltas(full, changes.deltas), (await json('/state')).state);
+    await write('/sync', 'POST', { baseRev: 3, state: full });
+    assert.deepEqual(await json('/changes?since=2'), { rev: 4, reset: true });
+  } finally {
+    await srv.close();
+  }
+});
+
+test('blob GET and HEAD share size and ETag; conditional GET skips the body', async t => {
+  const { base } = await withServer(t);
+  const bytes = Buffer.alloc(100_000, 21);
+  const { blobId } = await (await fetch(base + '/api/blobs', { method: 'POST', headers: { ...auth, 'content-type': 'image/png' }, body: bytes })).json();
+  const url = base + '/api/blobs/' + blobId;
+  const head = await fetch(url, { method: 'HEAD', headers: auth });
+  assert.equal(head.headers.get('etag'), `"${blobId}"`);
+  assert.equal(+head.headers.get('content-length'), bytes.length);
+  assert.equal((await head.arrayBuffer()).byteLength, 0);
+  const get = await fetch(url, { headers: auth });
+  assert.equal(get.headers.get('content-encoding'), null);
+  assert.deepEqual(Buffer.from(await get.arrayBuffer()), bytes);
+  const cached = await fetch(url, { headers: { ...auth, 'if-none-match': head.headers.get('etag') } });
+  assert.equal(cached.status, 304);
+  assert.equal((await cached.arrayBuffer()).byteLength, 0);
+  assert.equal((await fetch(base + '/api/backup/sqlite', { headers: auth })).status, 404);
+});
+
+test('undoing a task deletion restores its comment and dependency without reverting concurrent tasks', () => {
+  hydrate(createDefaultState());
+  const d = S.data,
+    a = d.tasks[0],
+    b = d.tasks[1];
+  b.deps = [a.id];
+  d.comments.push({ id: 'comment', task: a.id, text: 'Keep this' });
+  const finish = captureTaskRemoval([a.id]);
+  deleteTasks(d, [a.id]);
+  const undo = finish();
+  applyTaskPatch(d, b, { status: 'done' });
+  const c = createTask(d, { project: a.project, title: 'Added from another device' });
+  undo();
+  assert.ok(d.tasks.some(t => t.id === a.id));
+  assert.deepEqual(b.deps, [a.id]);
+  assert.equal(b.status, 'done');
+  assert.ok(d.tasks.some(t => t.id === c.id));
+  assert.equal(d.comments.find(r => r.id === 'comment').task, a.id);
+});
+
+test('rebasing a rejected save preserves local edits, later clicks, and the server’s new records', () => {
+  const original = createDefaultState();
+  adoptSyncedState(7, original);
+  S.data.tasks[0].title = 'Offline edit';
+  save();
+  const base = getSyncedBase();
+  S.data.tasks[1].fav = true;
+  save();
+  const remote = structuredClone(original);
+  const added = createTask(remote.data, { project: 'p1', title: 'Remote task' });
+  rebasePendingSave(8, remote, base);
+  const retry = getPendingSave();
+  assert.equal(retry.rev, 8);
+  assert.equal(retry.data.tasks.find(t => t.id === 't1').title, 'Offline edit');
+  assert.equal(retry.data.tasks.find(t => t.id === 't2').fav, true);
+  assert.ok(retry.data.tasks.some(t => t.id === added.id));
+  assert.deepEqual(getSyncedBase(), remote);
+});
 
 test('rejects requests without a valid token', async t => {
   const { base } = await withServer(t);

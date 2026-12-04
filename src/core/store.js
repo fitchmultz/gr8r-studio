@@ -1,7 +1,8 @@
 /* ---------- store ---------- */
-import { TODAY, diffD, iso, parse } from './utils.js';
+import { todayDate, diffD, iso, parse } from './dates.js';
 import { PCOLORS, isClosedStatus } from './constants.js';
 import { seed } from '../data/seed.js';
+import { readCache, writeCache } from './idb.js';
 import {
   DEFAULT_PREFS,
   applyWorkspacePatch,
@@ -13,7 +14,10 @@ import {
   logActivity,
 } from './domain.js';
 
+const TODAY = todayDate();
 export const STORE_KEY = 'gr8r.v3';
+const UI_KEY = 'gr8r.ui';
+let localUI;
 export { DEFAULT_PREFS };
 
 const cleanBlob = b => ({
@@ -23,26 +27,20 @@ const cleanBlob = b => ({
   collapsed: !!b.collapsed,
 });
 
-export function load() {
+function readLocal(key) {
   try {
-    const raw = localStorage.getItem(STORE_KEY);
-    if (raw) {
-      const j = JSON.parse(raw);
-      if (j && j.data && j.data.tasks) return j;
-    }
+    return JSON.parse(localStorage.getItem(key));
   } catch {
-    /* storage blocked or corrupt: start from seed data */
+    return null;
   }
-  return null;
 }
-export const saved = load();
 
 /* rev is the sync server's revision for this workspace; 0 when never synced. */
-let rev = saved?.rev || 0;
+let rev = 0;
 export const getRev = () => rev;
 let pendingSave = null;
 export const getPendingSave = () => pendingSave;
-let syncedBase = saved ? (saved.base?.data ? cleanBlob(saved.base) : saved.pending === false && rev > 0 ? cleanBlob(saved) : null) : null;
+let syncedBase = null;
 export const getSyncedBase = () => syncedBase;
 
 export const S = {
@@ -91,36 +89,52 @@ export const S = {
     drafts: {},
   },
 };
-hydrate(saved);
-/* Older caches have no pending flag. Upload them once so previously unsent
-   edits are not stranded when this version first opens. */
-pendingSave = saved && saved.pending !== false ? { rev, ...cleanBlob(saved) } : null;
+hydrate(null);
+
+export async function loadCache() {
+  const legacy = readLocal(STORE_KEY);
+  let saved;
+  if (Array.isArray(legacy?.data?.tasks)) {
+    saved = legacy;
+    try {
+      if (await writeCache(saved)) localStorage.removeItem(STORE_KEY);
+    } catch {
+      /* Leave the only durable copy intact if IndexedDB is blocked. */
+    }
+  } else saved = await readCache().catch(() => null);
+  localUI = readLocal(UI_KEY);
+  hydrate(saved);
+  if (!saved && localUI?.prefs) Object.assign(S.prefs, localUI.prefs);
+  if (saved && !localUI) saveViewState();
+  rev = saved?.rev || 0;
+  syncedBase = saved?.base?.data ? cleanBlob(saved.base) : saved?.pending === false && rev > 0 ? cleanBlob(saved) : null;
+  pendingSave = saved?.data && saved.pending !== false ? { rev, ...cleanBlob(saved) } : null;
+}
+
+export function saveViewState() {
+  localUI = { views: S.views, collapsed: S.ui.collapsed, prefs: S.prefs };
+  try {
+    localStorage.setItem(UI_KEY, JSON.stringify(localUI));
+  } catch {
+    /* memory-only mode */
+  }
+}
 
 /* hydrate: point S's persisted sections at a saved blob (or the seed when absent). */
 export function hydrate(b) {
   pendingSave = null;
   S.data = b?.data ? structuredClone(b.data) : seed();
   S.prefs = Object.assign({}, DEFAULT_PREFS, b?.prefs ? structuredClone(b.prefs) : {});
-  S.views = b?.views ? structuredClone(b.views) : {};
-  S.ui.collapsed = !!b?.collapsed;
+  S.views = localUI?.views ?? structuredClone(b?.views ?? {});
+  S.ui.collapsed = localUI?.collapsed ?? !!b?.collapsed;
 }
 
 /* The persisted blob: everything a device needs to boot, plus the last-synced rev. */
-export const blobNow = r => ({ rev: r, data: S.data, prefs: S.prefs, views: S.views, collapsed: S.ui.collapsed });
+export const blobNow = r => ({ rev: r, data: S.data, prefs: S.prefs, views: syncedBase?.views ?? {}, collapsed: syncedBase?.collapsed ?? false });
 function persist() {
-  try {
-    localStorage.setItem(
-      STORE_KEY,
-      JSON.stringify({
-        ...(pendingSave || blobNow(rev)),
-        rev,
-        pending: !!pendingSave,
-        ...(pendingSave && syncedBase ? { base: syncedBase } : {}),
-      }),
-    );
-  } catch {
-    /* storage full or blocked: keep working in memory */
-  }
+  writeCache({ ...(pendingSave || syncedBase || blobNow(rev)), rev, pending: !!pendingSave, ...(pendingSave && syncedBase ? { base: syncedBase } : {}) }).catch(
+    () => {},
+  );
 }
 /* Only acknowledge the exact snapshot that was pushed. A newer save remains
    pending, and its contents must not be overwritten by an older response. */
@@ -144,25 +158,149 @@ export function clearSyncedBase() {
   persist();
 }
 
+// Lite caches use feed-window changes, including backfills from older history.
+export function applyDeltas(state, deltas) {
+  const next = { ...state, data: { ...state.data } };
+  const lite = 'activityTotal' in next.data;
+  for (const delta of deltas) {
+    const tables = new Set([...Object.keys(delta.upserts || {}), ...Object.keys(delta.deletes || {}), ...Object.keys(delta.positions || {})]);
+    for (const key of tables) {
+      const changes = lite && delta.liteFeeds && (key === 'activity' || key === 'notifs') ? delta.liteFeeds : delta;
+      const rows = new Map((next.data[key] || []).map(row => [row.id, row]));
+      for (const id of changes.deletes?.[key] || []) rows.delete(id);
+      for (const row of changes.upserts?.[key] || []) rows.set(row.id, row);
+      const positions = changes.positions?.[key] || [];
+      const placed = new Map(positions.map(([id, index]) => [index, rows.get(id)]));
+      const moving = new Set(positions.map(([id]) => id));
+      const unchanged = [...rows.values()].filter(row => !moving.has(row.id));
+      let i = 0;
+      next.data[key] = Array.from({ length: rows.size }, (_, index) => placed.get(index) ?? unchanged[i++]);
+    }
+    for (const [key, value] of Object.entries(delta.metaChanged || {})) {
+      const target = key.startsWith('data.') ? next.data : key.startsWith('state.') ? next : null;
+      if (target) Object.defineProperty(target, key.slice(key.indexOf('.') + 1), { value, writable: true, enumerable: true, configurable: true });
+    }
+    for (const key of delta.metaDeleted || []) {
+      if (lite && (key === 'data.notifs' || key === 'data.activity')) continue;
+      if (key.startsWith('data.')) delete next.data[key.slice(5)];
+      if (key.startsWith('state.')) delete next[key.slice(6)];
+    }
+    if (lite && delta.liteFeeds) Object.assign(next.data, delta.liteFeeds.counts);
+  }
+  return next;
+}
+
+export function adoptDeltas(r, deltas) {
+  const local = applyDeltas(blobNow(rev), structuredClone(deltas));
+  S.data = local.data;
+  S.prefs = { ...DEFAULT_PREFS, ...local.prefs };
+  syncedBase = applyDeltas(syncedBase, deltas);
+  rev = r;
+  persist();
+}
+
 /* Rebase any newer local clicks made while `ackedBlob` was in flight onto `serverState`. */
 export function rebasePendingSave(newRev, serverState, ackedBlob) {
   const latestLocal = pendingSave || blobNow(newRev);
+  if (ackedBlob === latestLocal) return adoptSyncedState(newRev, serverState);
   const newerPatch = diffWorkspacePatch(ackedBlob, latestLocal);
+  if (isWorkspacePatchEmpty(newerPatch)) return adoptSyncedState(newRev, serverState);
   const mergedLocal = cleanBlob(serverState);
   applyWorkspacePatch(mergedLocal, newerPatch);
+  const views = S.views,
+    collapsed = S.ui.collapsed;
   hydrate(mergedLocal);
+  S.views = views;
+  S.ui.collapsed = collapsed;
   rev = newRev;
   syncedBase = cleanBlob(serverState);
-  pendingSave = isWorkspacePatchEmpty(newerPatch) ? null : { rev: newRev, ...cleanBlob(mergedLocal) };
+  pendingSave = { rev: newRev, ...cleanBlob(mergedLocal) };
   persist();
 }
 
 let onSave = null;
 export const setOnSave = fn => (onSave = fn);
 export function save() {
+  saveViewState();
   pendingSave = structuredClone(blobNow(rev));
   persist();
   onSave?.();
+}
+
+// Capture just the selected records before a mutation. Finish immediately after
+// the mutation so the toast retains only its inverse, not live workspace objects.
+export function captureUndo(select, trackCreations = []) {
+  const before = [];
+  for (const [key, choose] of Object.entries(select)) {
+    (D()[key] || []).forEach((row, index) => {
+      const fields = choose(row);
+      if (fields)
+        before.push({
+          key,
+          index,
+          id: row.id,
+          values: structuredClone(fields === true ? row : Object.fromEntries(fields.map(k => [k, row[k]]))),
+          whole: fields === true,
+        });
+    });
+  }
+  const ids = new Map(trackCreations.map(k => [k, new Set((D()[k] || []).map(r => r.id))]));
+  return () => {
+    const undo = [];
+    for (const { key, index, id, values, whole } of before) {
+      const row = D()[key]?.find(r => r.id === id);
+      if (!row && whole)
+        undo.push(() => {
+          const rows = (D()[key] ??= []);
+          if (!rows.some(r => r.id === id)) rows.splice(index, 0, values);
+        });
+      if (!row) continue;
+      const fields = whole ? new Set([...Object.keys(values), ...Object.keys(row)]) : Object.keys(values);
+      for (const field of fields) {
+        const prior = values[field],
+          after = JSON.stringify(row[field]);
+        if (JSON.stringify(prior) === after) continue;
+        undo.push(() => {
+          const current = D()[key]?.find(r => r.id === id);
+          if (!current || JSON.stringify(current[field]) !== after) return;
+          if (prior === undefined) delete current[field];
+          else current[field] = prior;
+        });
+      }
+    }
+    for (const [key, old] of ids) {
+      const rows = D()[key];
+      const created = new Set(rows.filter(r => !old.has(r.id)).map(r => r.id));
+      if (created.size)
+        undo.push(() => {
+          D()[key] = D()[key].filter(r => !created.has(r.id));
+        });
+    }
+    return () => {
+      for (const run of undo) run();
+      save();
+    };
+  };
+}
+
+export function captureTaskRemoval(ids, project) {
+  const selected = new Set(ids);
+  const attached = row => selected.has(row.task) || (!!project && row.project === project);
+  const finish = captureUndo({
+    tasks: t => selected.has(t.id) || ((selected.has(t.parent) || t.deps?.some(id => selected.has(id))) && ['parent', 'deps']),
+    comments: attached,
+    files: attached,
+    notifs: attached,
+    ...(project ? { projects: p => p.id === project, docs: attached, savedViews: attached } : {}),
+  });
+  const order = project ? D().projOrder.indexOf(project) : -1;
+  return () => {
+    const undo = finish();
+    return () => {
+      if (order >= 0 && !D().projOrder.includes(project)) D().projOrder.splice(order, 0, project);
+      undo();
+    };
+  };
 }
 
 /* ---------- lookups ---------- */

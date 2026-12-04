@@ -54,11 +54,14 @@ import './actions/teams.js';
 import './actions/subtasks.js';
 import './actions/archive.js';
 import { initSync, isSyncEnabled } from './core/sync.js';
-import { S, D, getRev } from './core/store.js';
+import { S, D, getPendingSave, getSyncedBase, loadCache } from './core/store.js';
 import { A } from './actions/actions.js';
 import { applyHashRoute, buildRouteHash, consumeProgrammaticHash, go, render } from './shell/render.js';
 
-(function init() {
+(async function init() {
+  await loadCache();
+  const cold = isSyncEnabled() && !getSyncedBase() && !getPendingSave();
+  if (cold) Object.assign(S.data, { projects: [], tasks: [], projOrder: [] });
   document.documentElement.lang = 'en';
   if (!document.getElementById('sr-live')) {
     const l = document.createElement('div');
@@ -70,9 +73,8 @@ import { applyHashRoute, buildRouteHash, consumeProgrammaticHash, go, render } f
   const parsed = applyHashRoute({ initial: true });
   if (parsed.empty) {
     history.replaceState(null, '', buildRouteHash(S.ui.route, S.ui.params));
-  } else if (parsed.unresolved && isSyncEnabled() && getRev() === 0) {
-    S.ui.loading = true;
   }
+  S.ui.loading = cold;
   render();
   initSync();
 })();

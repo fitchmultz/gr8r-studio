@@ -1,6 +1,18 @@
 /* ---------- optional sync with a self-hosted server (README: Self-hosting) ---------- */
-import { diffWorkspacePatch, isWorkspacePatchEmpty } from './domain.js';
-import { S, adoptSyncedState, clearSyncedBase, getPendingSave, getRev, getSyncedBase, rebasePendingSave, setOnSave, stampRev } from './store.js';
+import { createDefaultState, diffWorkspacePatch, isWorkspacePatchEmpty } from './domain.js';
+import {
+  S,
+  adoptDeltas,
+  applyDeltas,
+  adoptSyncedState,
+  clearSyncedBase,
+  getPendingSave,
+  getRev,
+  getSyncedBase,
+  rebasePendingSave,
+  setOnSave,
+  stampRev,
+} from './store.js';
 import { openModal } from '../overlays/modals.js';
 import { applyHashRoute, render } from '../shell/render.js';
 import { toast } from '../ui/toast.js';
@@ -156,6 +168,7 @@ let pushT = 0;
 let eventAbort = null;
 let eventRetryT = 0;
 let retryDelay = 1000;
+let eventRev = 0;
 
 function queuePush() {
   if (!syncOn) return;
@@ -193,10 +206,16 @@ async function loadConfig({ fromUserSave = false } = {}) {
 
 /* Authenticated request: pick up the token if we never got one; on a 401,
    the server may have rotated its token, so refresh it once and try again. */
+let configPromise;
+function ensureToken(opts) {
+  return (configPromise ??= loadConfig(opts).finally(() => {
+    configPromise = null;
+  }));
+}
 async function authedFetch(path, opts = {}, { fromUserSave = false } = {}) {
-  if (!TOKEN && !(await loadConfig({ fromUserSave }))) return null;
+  if (!TOKEN && !(await ensureToken({ fromUserSave }))) return null;
   let r = await fetch(BASE + path, { ...opts, headers: { ...auth, ...(opts.headers || {}) } });
-  if (r.status === 401 && (await loadConfig({ fromUserSave }))) r = await fetch(BASE + path, { ...opts, headers: { ...auth, ...(opts.headers || {}) } });
+  if (r.status === 401 && (await ensureToken({ fromUserSave }))) r = await fetch(BASE + path, { ...opts, headers: { ...auth, ...(opts.headers || {}) } });
   return r;
 }
 
@@ -207,7 +226,7 @@ async function push() {
     while (getPendingSave()) {
       const blob = getPendingSave();
       const base = getSyncedBase();
-      if (getRev() > 0 && base) {
+      if (base) {
         const patch = diffWorkspacePatch(base, blob);
         if (isWorkspacePatchEmpty(patch)) {
           stampRev(getRev(), blob);
@@ -216,7 +235,7 @@ async function push() {
         let r;
         try {
           r = await authedFetch(
-            '/workspace',
+            '/workspace?lite=1',
             {
               method: 'PATCH',
               headers: { 'content-type': 'application/json' },
@@ -235,8 +254,9 @@ async function push() {
             clearSyncedBase();
             continue;
           }
-          adopt(j.rev, j.state);
-          return;
+          rebasePendingSave(j.rev, j.state, base);
+          render();
+          continue;
         }
         if (!r.ok) {
           if (r.status === 401) warnAuth();
@@ -247,7 +267,10 @@ async function push() {
         if (j.droppedFiles?.length) {
           toast(`Skipped expired attachment upload (${j.droppedFiles.join(', ')}) — please re-attach`);
         }
-        if (j.merged && j.state) {
+        if (j.deltas) {
+          rebasePendingSave(j.rev, applyDeltas(base, j.deltas), blob);
+          render();
+        } else if (j.merged && j.state) {
           if (getPendingSave() === blob) {
             adopt(j.rev, j.state);
           } else {
@@ -286,9 +309,9 @@ async function push() {
           clearSyncedBase();
           continue;
         }
-        adopt(j.rev, j.state);
-        toast('Loaded a newer version from your other device', { kind: 'info' });
-        return;
+        rebasePendingSave(j.rev, j.state, base ?? createDefaultState());
+        render();
+        continue;
       }
       if (!r.ok) {
         if (r.status === 401) warnAuth();
@@ -312,17 +335,41 @@ async function push() {
     }
   } finally {
     pushing = false;
+    if (!getPendingSave() && eventRev > getRev()) pull();
   }
 }
 
-async function pull() {
+let pullPromise;
+let initialPull = true;
+function pull() {
+  return (pullPromise ??= pullOnce().finally(() => {
+    pullPromise = null;
+  }));
+}
+async function pullOnce() {
   if (!syncOn || pushing) return;
   try {
     if (getPendingSave()) {
       await push();
-      return;
+      if (getPendingSave()) return;
     }
-    const r = await authedFetch('/state');
+    const since = getRev();
+    const stale = () => !!getPendingSave() || pushing || getRev() !== since;
+    if (!initialPull) {
+      const changes = await authedFetch('/changes?since=' + since);
+      if (!changes?.ok) {
+        if (changes?.status === 401) warnAuth();
+        return;
+      }
+      const j = await changes.json();
+      if (stale() || j.noop) return;
+      if (j.deltas && j.since === since && getSyncedBase()) {
+        adoptDeltas(j.rev, j.deltas);
+        render();
+        return;
+      }
+    }
+    const r = await authedFetch('/state?lite=1');
     if (!r) return;
     if (!r.ok) {
       if (r.status === 401) warnAuth();
@@ -330,8 +377,15 @@ async function pull() {
     }
     authWarned = false;
     const j = await r.json();
-    if (getPendingSave() || pushing) return;
-    if (j.state && j.rev > getRev()) adopt(j.rev, j.state);
+    if (stale()) return;
+    initialPull = false;
+    if (j.state) adopt(j.rev, j.state);
+    else {
+      adoptSyncedState(0, null);
+      S.ui.loading = false;
+      if (location.hash) applyHashRoute({ initial: true });
+      render();
+    }
   } catch {
     /* offline: the next interval retries (and re-fetches the config if needed) */
   } finally {
@@ -384,7 +438,11 @@ async function connectEvents() {
         if (!dataLine) continue;
         try {
           const j = JSON.parse(dataLine.slice(5).trim());
-          if (typeof j.rev === 'number' && j.rev > getRev()) pull();
+          if (typeof j.rev === 'number' && j.rev > getRev()) {
+            eventRev = j.rev;
+            if (pullPromise) await pullPromise;
+            if (eventRev > getRev()) await pull();
+          }
         } catch {
           /* ignore malformed event payload */
         }

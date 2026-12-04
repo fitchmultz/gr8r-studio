@@ -2,6 +2,7 @@
    activity, and search operations backed by src/core/domain.js. */
 import { PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
 import { blobRefCounts, normalizeBlobRef, sanitizeStateBlobs } from './blobs.js';
+import { liteState } from './store-sqlite.js';
 import {
   DomainError,
   addComment,
@@ -153,7 +154,7 @@ function parseJsonBody(raw) {
   }
 }
 
-export async function handleDomainApi({ req, res, url, getStore, commitState, readBody, send, hasBlob, hasAttachableBlob = hasBlob }) {
+export async function handleDomainApi({ req, res, url, getStore, changesSince, commitState, readBody, send, hasBlob, hasAttachableBlob = hasBlob }) {
   let segments;
   try {
     segments = url.pathname
@@ -168,7 +169,9 @@ export async function handleDomainApi({ req, res, url, getStore, commitState, re
 
   const readView = () => {
     const cur = getStore();
-    return { rev: cur.rev, initialized: !!cur.state, state: cur.state || createDefaultState() };
+    // Label and team lookups can supply missing defaults on the data object.
+    // A GET must not mutate the last committed state used for row diffs.
+    return { rev: cur.rev, initialized: !!cur.state, state: cur.state ? { ...cur.state, data: { ...cur.state.data } } : createDefaultState() };
   };
 
   const mutate = async fn => {
@@ -276,10 +279,12 @@ export async function handleDomainApi({ req, res, url, getStore, commitState, re
       const { changed: blobSanitized, droppedFiles } = sanitizeStateBlobs(draft.data, prevCounts, hasBlob);
       const merged = baseRev !== cur.rev || rekeyed || blobSanitized;
       const committed = commitState(draft);
+      const lite = url.searchParams.get('lite') === '1';
+      const deltas = lite && !merged ? changesSince(baseRev)?.deltas : undefined;
       return send(res, 200, {
         rev: committed.rev,
-        merged,
-        ...(merged ? { state: committed.state } : {}),
+        merged: merged || (lite && !deltas),
+        ...(deltas ? { deltas } : lite ? { state: liteState(committed.state) } : merged ? { state: committed.state } : {}),
         ...(droppedFiles.length ? { droppedFiles } : {}),
       });
     }
@@ -333,11 +338,13 @@ export async function handleDomainApi({ req, res, url, getStore, commitState, re
       const projFilter = url.searchParams.get('project');
       const taskFilter = url.searchParams.get('task');
       const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 50));
+      const offset = Math.max(0, Math.trunc(Number(url.searchParams.get('offset')) || 0));
+      const agent = url.searchParams.get('agent');
       const pid = projFilter ? requireProject(d, projFilter).id : null;
       const tid = taskFilter ? requireTask(d, taskFilter).id : null;
       const items = d.activity
-        .filter(a => (!pid || a.project === pid) && (!tid || a.task === tid))
-        .slice(0, limit)
+        .filter(a => (!pid || a.project === pid) && (!tid || a.task === tid) && (!agent || a.agent === agent))
+        .slice(offset, offset + limit)
         .map(a => enrichActivity(d, a));
       return send(res, 200, { rev, activity: items });
     }
@@ -560,7 +567,14 @@ export async function handleDomainApi({ req, res, url, getStore, commitState, re
         const { rev, state } = readView();
         const d = state.data;
         const filters = Object.fromEntries(url.searchParams.entries());
-        const tasks = queryTasks(d, filters).map(t => formatTaskForApi(d, t));
+        const tasks = queryTasks(d, filters).map(t => {
+          if (filters.view !== 'summary') return formatTaskForApi(d, t);
+          const item = formatTaskForApi(d, { ...t, desc: '' });
+          delete item.desc;
+          delete item.descMarkdown;
+          delete item.description;
+          return item;
+        });
         return send(res, 200, { rev, tasks });
       }
       if (segments.length === 1 && method === 'POST') {
