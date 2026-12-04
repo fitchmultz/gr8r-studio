@@ -1,11 +1,11 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { StringEnum } from '@earendil-works/pi-ai';
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from '@earendil-works/pi-coding-agent';
 import { formatTaskDetail, Gr8rClient, normalizeTaskStatus, resolveSessionAgent, taskReceiptOptions } from '../cli/gr8r.js';
 
 const PAGE_SIZE = 25;
-const MAX_LINES = 2000;
-const MAX_BYTES = 50 * 1024;
 const taskFields = ['title', 'project', 'description', 'status', 'priority', 'assignee', 'parent', 'due', 'labels', 'deps', 'discoveredFrom', 'needsOwner'];
 const receiptFields = ['commit', 'pr', 'verified'];
 const paging = ['offset', 'limit'];
@@ -38,8 +38,7 @@ const parameters = {
   additionalProperties: false,
   required: ['action'],
   properties: {
-    // Same provider-compatible JSON Schema that Pi's StringEnum returns, without a host import.
-    action: { type: 'string', enum: Object.keys(actionFields) },
+    action: StringEnum(Object.keys(actionFields)),
     keys: strings('Task keys or IDs. View, update, done, and cancel accept multiple; other task operations take one.'),
     agent: string('Override the agent name; defaults to the current Pi session.'),
     project: string('Project key or ID; tasks also accepts comma-separated project keys.'),
@@ -77,7 +76,7 @@ const parameters = {
     type: string('Inbox notification type.'),
     ready: flag('Show only ready tasks.'),
     offset: integer(0, 'Zero-based item offset, or line offset for task_view and doc_view (default 0).'),
-    limit: integer(1, `Items per page (default ${PAGE_SIZE}), or lines for task_view and doc_view (default ${MAX_LINES - 2}).`),
+    limit: integer(1, `Items per page (default ${PAGE_SIZE}), or lines for task_view and doc_view (default ${DEFAULT_MAX_LINES - 2}).`),
   },
 };
 
@@ -375,19 +374,19 @@ export default function gr8rExtension(pi) {
         const result = await executeAction(args, client, record);
         const { heading, rows = [], paged, linePage } = result;
         const offset = paged ? Math.min(args.offset ?? 0, rows.length) : 0;
-        const end = paged ? Math.min(offset + (args.limit ?? (linePage ? MAX_LINES - 2 : PAGE_SIZE)), rows.length) : rows.length;
-        const shown = [];
-        let used = Buffer.byteLength(heading);
-        for (let i = offset; i < end && shown.length < MAX_LINES - 2; i++) {
-          const next = Buffer.byteLength(rows[i].text) + 1;
-          if (used + next > MAX_BYTES - 2048) break;
-          shown.push(rows[i]);
-          used += next;
-        }
+        const end = paged ? Math.min(offset + (args.limit ?? (linePage ? DEFAULT_MAX_LINES - 2 : PAGE_SIZE)), rows.length) : rows.length;
+        const candidate = rows.slice(offset, end);
+        const cut = candidate.length
+          ? truncateHead(candidate.map(item => item.text).join('\n'), {
+              maxLines: DEFAULT_MAX_LINES - 2,
+              maxBytes: DEFAULT_MAX_BYTES - Buffer.byteLength(heading) - 2048,
+            })
+          : { content: '', truncated: false, outputLines: 0 };
+        const shown = candidate.slice(0, cut.outputLines);
         const next = offset + shown.length;
-        const truncated = next < end;
+        const truncated = cut.truncated;
         const page = !paged ? '' : shown.length ? ` [${offset + 1}-${next} of ${rows.length}]` : ` [End of ${rows.length}]`;
-        const output = [heading + page, ...shown.map(item => item.text)];
+        const output = [heading + page, ...(cut.content ? [cut.content] : [])];
         if (next < rows.length) {
           let saved = '';
           if (truncated) {
