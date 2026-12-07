@@ -38,5 +38,8 @@
     "lucide": "^1.72.0",
     "prettier": "^3.10.1",
     "vite": "^8.3.8"
+  },
+  "overrides": {
+    "minimatch": "11.0.10"
   }
 }
