@@ -33,6 +33,7 @@
     "@earendil-works/pi-coding-agent": "^1.8.0",
     "@eslint/js": "^10.0.1",
     "eslint": "^10.14.0",
+    "eslint-plugin-import-x": "4.19.0",
     "globals": "^17.14.0",
     "lucide": "^1.72.0",
     "prettier": "^3.10.1",
