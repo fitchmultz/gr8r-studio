@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import js from '@eslint/js';
 import globals from 'globals';
 
@@ -11,7 +11,14 @@ const SHARED_CORE_MESSAGE = 'SHARED_CORE runs in both Node and the browser; keep
 
 function isAllowedSharedCoreImport(importerFilename, specifier) {
   if (typeof specifier !== 'string' || !/^\.?\.\//.test(specifier)) return false;
-  const resolved = path.resolve(path.dirname(importerFilename), specifier);
+  let resolved;
+  try {
+    const url = new URL(specifier, pathToFileURL(importerFilename));
+    if (url.protocol !== 'file:') return false;
+    resolved = fileURLToPath(url);
+  } catch {
+    return false;
+  }
   const rel = path.relative(ROOT_DIR, resolved).replaceAll('\\', '/');
   if (rel.startsWith('../') || rel === '..' || rel.includes('/node_modules/')) return false;
   return SHARED_CORE_SET.has(rel) || (rel.startsWith('src/data/') && rel.endsWith('.js'));

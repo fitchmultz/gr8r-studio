@@ -37,6 +37,11 @@ test('eslint enforces SHARED_CORE browser-free boundary and nested server/cli ze
     },
     {
       filePath: 'src/data/seed.js',
+      code: "import { esc } from './%2e%2e/core/utils.js';\nexport const bad = esc;\n",
+      expectRestricted: true,
+    },
+    {
+      filePath: 'src/data/seed.js',
       code: "import { S } from '../core/store.js';\nexport const bad = S;\n",
       expectRestricted: true,
     },
