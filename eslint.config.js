@@ -1,10 +1,51 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import js from '@eslint/js';
 import globals from 'globals';
 
+const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SHARED_CORE_MODULES = ['src/core/constants.js', 'src/core/dates.js', 'src/core/markdown.js', 'src/core/domain.js'];
-const SHARED_DATA_MODULES = ['src/data/**/*.js'];
-const SHARED_CORE = [...SHARED_CORE_MODULES, ...SHARED_DATA_MODULES];
+const SHARED_CORE_SET = new Set(SHARED_CORE_MODULES);
+const SHARED_CORE = [...SHARED_CORE_MODULES, 'src/data/**/*.js'];
 const SHARED_CORE_MESSAGE = 'SHARED_CORE runs in both Node and the browser; keep it pure and DOM-free.';
+
+function isAllowedSharedCoreImport(importerFilename, specifier) {
+  if (typeof specifier !== 'string' || !/^\.?\.\//.test(specifier)) return false;
+  const resolved = path.resolve(path.dirname(importerFilename), specifier);
+  const rel = path.relative(ROOT_DIR, resolved).replaceAll('\\', '/');
+  if (rel.startsWith('../') || rel === '..' || rel.includes('/node_modules/')) return false;
+  return SHARED_CORE_SET.has(rel) || (rel.startsWith('src/data/') && rel.endsWith('.js'));
+}
+
+const sharedCoreBoundaryPlugin = {
+  rules: {
+    'shared-core-imports': {
+      meta: { type: 'problem', schema: [] },
+      create(context) {
+        function checkSource(sourceNode) {
+          if (!sourceNode) return;
+          if (sourceNode.type !== 'Literal' || !isAllowedSharedCoreImport(context.filename, sourceNode.value)) {
+            context.report({ node: sourceNode, message: SHARED_CORE_MESSAGE });
+          }
+        }
+        return {
+          ImportDeclaration(node) {
+            checkSource(node.source);
+          },
+          ExportNamedDeclaration(node) {
+            checkSource(node.source);
+          },
+          ExportAllDeclaration(node) {
+            checkSource(node.source);
+          },
+          ImportExpression(node) {
+            checkSource(node.source);
+          },
+        };
+      },
+    },
+  },
+};
 
 export default [
   { ignores: ['dist/'] },
@@ -17,37 +58,9 @@ export default [
   {
     files: SHARED_CORE,
     languageOptions: { ecmaVersion: 'latest', sourceType: 'module', globals: { ...globals['shared-node-browser'] } },
-  },
-  {
-    files: SHARED_CORE_MODULES,
+    plugins: { local: sharedCoreBoundaryPlugin },
     rules: {
-      'no-restricted-imports': [
-        'error',
-        {
-          patterns: [
-            {
-              regex: '^(?!\\./(constants|dates|markdown|domain)\\.js$|\\.\\./data/[A-Za-z0-9_-]+\\.js$)',
-              message: SHARED_CORE_MESSAGE,
-            },
-          ],
-        },
-      ],
-    },
-  },
-  {
-    files: SHARED_DATA_MODULES,
-    rules: {
-      'no-restricted-imports': [
-        'error',
-        {
-          patterns: [
-            {
-              regex: '^(?!\\./[A-Za-z0-9_-]+\\.js$|(\\.\\./)+core/(constants|dates|markdown|domain)\\.js$)',
-              message: SHARED_CORE_MESSAGE,
-            },
-          ],
-        },
-      ],
+      'local/shared-core-imports': 'error',
     },
   },
   {
