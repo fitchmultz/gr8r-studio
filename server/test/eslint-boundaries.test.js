@@ -31,6 +31,21 @@ test('eslint enforces SHARED_CORE browser-free boundary and nested server/cli ze
       expectRestricted: true,
     },
     {
+      filePath: 'src/core/domain.js',
+      code: 'export const load = () => import(`./utils.js`);\n',
+      expectRestricted: true,
+    },
+    {
+      filePath: 'src/core/domain.js',
+      code: "export const load = () => import('node:fs');\n",
+      expectRestricted: true,
+    },
+    {
+      filePath: 'src/core/domain.js',
+      code: "export const load = () => import('./dates.js');\n",
+      expectRestricted: false,
+    },
+    {
       filePath: 'src/data/seed.js',
       code: "import { LABELS } from '../core/constants.js';\nexport const ok = LABELS;\n",
       expectRestricted: false,
@@ -86,7 +101,7 @@ test('eslint enforces SHARED_CORE browser-free boundary and nested server/cli ze
     "import { ESLint } from 'eslint';",
     'const eslint = new ESLint({ cwd: process.cwd() });',
     'const cases = JSON.parse(process.env.LINT_CASES);',
-    'const boundaryRules = new Set(["no-restricted-imports", "import-x/no-restricted-paths", "import-x/no-unresolved"]);',
+    'const boundaryRules = new Set(["no-restricted-imports", "no-restricted-syntax", "import-x/no-restricted-paths", "import-x/no-unresolved"]);',
     'const out = [];',
     'for (const item of cases) {',
     '  const [res] = await eslint.lintText(item.code, { filePath: item.filePath });',

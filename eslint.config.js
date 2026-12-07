@@ -47,6 +47,17 @@ export default [
           ],
         },
       ],
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'ImportExpression[source.type!="Literal"]',
+          message: SHARED_CORE_MESSAGE,
+        },
+        {
+          selector: 'ImportExpression[source.type="Literal"]:not([source.value=/^\\.?\\.\\//])',
+          message: SHARED_CORE_MESSAGE,
+        },
+      ],
     },
   },
   {
