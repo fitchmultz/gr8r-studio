@@ -2,11 +2,9 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
-import { findPackageJSON } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
 import { Gr8rClient } from '../../cli/gr8r.js';
 import gr8rExtension from '../../extensions/gr8r.js';
 import { startServer } from '../server.js';
@@ -49,22 +47,10 @@ test('Pi registers one deferred gr8r tool and leaves an explicitly removed tool_
   assert.deepEqual(active(), ['read', 'tool_search']);
 });
 
-test('Pi schema compiles the closed tool declaration and coerces a single key to a list', async t => {
+test('Pi schema compiles the closed tool declaration and coerces a single key to a list', async () => {
   const { tool } = register();
-  let schema;
-  try {
-    schema = await import('@earendil-works/pi-schema');
-  } catch (err) {
-    if (err.code !== 'ERR_MODULE_NOT_FOUND') throw err;
-    if (!process.env.PI_PACKAGE_DIR) {
-      t.skip('Pi host is not installed next to this checkout; set PI_PACKAGE_DIR to its package directory');
-      return;
-    }
-    const manifest = findPackageJSON('@earendil-works/pi-schema', pathToFileURL(join(process.env.PI_PACKAGE_DIR, 'package.json')));
-    const { main } = JSON.parse(await readFile(manifest, 'utf8'));
-    schema = await import(pathToFileURL(join(dirname(manifest), main)).href);
-  }
-  const validator = schema.compile(tool.parameters, { coerce: true });
+  const { compile } = await import('@earendil-works/pi-schema');
+  const validator = compile(tool.parameters, { coerce: true });
   assert.deepEqual(validator.parse({ action: 'task_view', keys: 'AA-201' }), { ok: true, value: { action: 'task_view', keys: ['AA-201'] } });
   assert.equal(validator.check({ action: 'task_view', keyz: ['AA-201'] }), false);
   assert.equal(validator.check({ action: 'invented' }), false);
@@ -147,16 +133,18 @@ test('native gr8r runs workspace actions against the server and attributes chang
   assert.equal(comments[0].needsOwner, false);
   assert.equal(comments[0].agent, 'pi:Slice worker');
   await invoke({ action: 'comment_add', keys: ['AA-201'], text: 'From file' }, undefined, {
-    sessionManager: { getSessionFile: ctx.sessionManager.getSessionFile },
+    sessionManager: { ...ctx.sessionManager, getSessionName: () => undefined },
   });
   const override = await call({ action: 'comment_add', keys: ['AA-201'], text: 'Explicit attribution', agent: 'someone-else' });
   assert.deepEqual(override.details.keys, ['AA-201']);
-  const fallback = await invoke({ action: 'comment_add', keys: ['AA-201'], text: 'From env' }, undefined, {});
+  const fallback = await invoke({ action: 'comment_add', keys: ['AA-201'], text: 'From session ID' }, undefined, {
+    sessionManager: { ...ctx.sessionManager, getSessionName: () => undefined, getSessionFile: () => undefined },
+  });
   assert.equal(fallback.isError, undefined, fallback.content[0].text);
   const detail = await call({ action: 'task_view', keys: ['AA-201', dependent.details.keys[0]] });
   assert.match(detail.text, /\[pi:Journal session\].*From file/);
   assert.match(detail.text, /\[someone-else\].*Explicit attribution/);
-  assert.match(detail.text, /\[env-agent\].*From env/);
+  assert.match(detail.text, /\[pi:27cfbbe8\].*From session ID/);
   assert.match(detail.text, /Spawned follow-ups: AA-202/);
 
   await call({ action: 'subtask_done', keys: ['AA-201'], targets: ['2'] });
