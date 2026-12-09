@@ -2,11 +2,9 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
-import { findPackageJSON } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
 import { Gr8rClient } from '../../cli/gr8r.js';
 import gr8rExtension from '../../extensions/gr8r.js';
 import { startServer } from '../server.js';
@@ -49,22 +47,10 @@ test('Pi registers one deferred gr8r tool and leaves an explicitly removed tool_
   assert.deepEqual(active(), ['read', 'tool_search']);
 });
 
-test('Pi schema compiles the closed tool declaration and coerces a single key to a list', async t => {
+test('Pi schema compiles the closed tool declaration and coerces a single key to a list', async () => {
   const { tool } = register();
-  let schema;
-  try {
-    schema = await import('@earendil-works/pi-schema');
-  } catch (err) {
-    if (err.code !== 'ERR_MODULE_NOT_FOUND') throw err;
-    if (!process.env.PI_PACKAGE_DIR) {
-      t.skip('Pi host is not installed next to this checkout; set PI_PACKAGE_DIR to its package directory');
-      return;
-    }
-    const manifest = findPackageJSON('@earendil-works/pi-schema', pathToFileURL(join(process.env.PI_PACKAGE_DIR, 'package.json')));
-    const { main } = JSON.parse(await readFile(manifest, 'utf8'));
-    schema = await import(pathToFileURL(join(dirname(manifest), main)).href);
-  }
-  const validator = schema.compile(tool.parameters, { coerce: true });
+  const { compile } = await import('@earendil-works/pi-schema');
+  const validator = compile(tool.parameters, { coerce: true });
   assert.deepEqual(validator.parse({ action: 'task_view', keys: 'AA-201' }), { ok: true, value: { action: 'task_view', keys: ['AA-201'] } });
   assert.equal(validator.check({ action: 'task_view', keyz: ['AA-201'] }), false);
   assert.equal(validator.check({ action: 'invented' }), false);
