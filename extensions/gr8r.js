@@ -367,9 +367,9 @@ export default function gr8rExtension(pi) {
           const unexpected = Object.keys(args).find(field => !['action', 'agent', ...actionFields[action]].includes(field));
           if (unexpected) throw new Error(`${unexpected} does not apply to ${action}; omit it or choose another action.`);
         }
-        const manager = ctx?.sessionManager;
-        const sessionId = manager?.getSessionId?.()?.trim() || undefined;
-        const agent = args.agent ?? resolveSessionAgent({ name: manager?.getSessionName?.(), file: manager?.getSessionFile?.(), id: sessionId });
+        const manager = ctx.sessionManager;
+        const sessionId = manager.getSessionId().trim() || undefined;
+        const agent = args.agent ?? resolveSessionAgent({ name: manager.getSessionName(), file: manager.getSessionFile(), id: sessionId });
         const client = new Gr8rClient({ agent, sessionId, signal });
         const result = await executeAction(args, client, record);
         const { heading, rows = [], paged, linePage } = result;

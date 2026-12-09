@@ -133,16 +133,18 @@ test('native gr8r runs workspace actions against the server and attributes chang
   assert.equal(comments[0].needsOwner, false);
   assert.equal(comments[0].agent, 'pi:Slice worker');
   await invoke({ action: 'comment_add', keys: ['AA-201'], text: 'From file' }, undefined, {
-    sessionManager: { getSessionFile: ctx.sessionManager.getSessionFile },
+    sessionManager: { ...ctx.sessionManager, getSessionName: () => undefined },
   });
   const override = await call({ action: 'comment_add', keys: ['AA-201'], text: 'Explicit attribution', agent: 'someone-else' });
   assert.deepEqual(override.details.keys, ['AA-201']);
-  const fallback = await invoke({ action: 'comment_add', keys: ['AA-201'], text: 'From env' }, undefined, {});
+  const fallback = await invoke({ action: 'comment_add', keys: ['AA-201'], text: 'From session ID' }, undefined, {
+    sessionManager: { ...ctx.sessionManager, getSessionName: () => undefined, getSessionFile: () => undefined },
+  });
   assert.equal(fallback.isError, undefined, fallback.content[0].text);
   const detail = await call({ action: 'task_view', keys: ['AA-201', dependent.details.keys[0]] });
   assert.match(detail.text, /\[pi:Journal session\].*From file/);
   assert.match(detail.text, /\[someone-else\].*Explicit attribution/);
-  assert.match(detail.text, /\[env-agent\].*From env/);
+  assert.match(detail.text, /\[pi:27cfbbe8\].*From session ID/);
   assert.match(detail.text, /Spawned follow-ups: AA-202/);
 
   await call({ action: 'subtask_done', keys: ['AA-201'], targets: ['2'] });
