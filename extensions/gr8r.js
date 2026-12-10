@@ -81,6 +81,7 @@ const parameters = {
 };
 
 const outputSchema = {
+  description: 'Successful Gr8r result. Failed calls reject in scripts, including batches that partly applied.',
   type: 'object',
   additionalProperties: false,
   required: ['action', 'keys', 'count', 'text'],
@@ -445,7 +446,8 @@ export default function gr8rExtension(pi) {
               : 'Correct the inputs and call gr8r again if still needed.';
         const problem = signal?.aborted ? 'Cancelled' : short(err?.message ?? err, 500);
         const text = `${action} failed: ${problem}\n${applied}${uncertain}\n${hint}`;
-        return { isError: true, content: [{ type: 'text', text }], details, structuredContent: { ...details, text } };
+        // Codemode rejects failed calls only when there is no structured payload.
+        return { isError: true, content: [{ type: 'text', text }], details };
       }
     },
   });
