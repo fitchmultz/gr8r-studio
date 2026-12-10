@@ -2,7 +2,6 @@
    SHELL: render loop, router, sidebar, topbar, skeletons, filter engine
    ===================================================================== */
 import { $, $$ } from '../core/utils.js';
-import { canSeeProject, resolveProject, resolveTask } from '../core/domain.js';
 import { D, S, proj } from '../core/store.js';
 import { applyPrefs } from '../core/theme.js';
 import { enhanceSelects, selectMenu } from '../ui/select.js';
@@ -12,174 +11,51 @@ import { tlAfter } from '../views/timeline.js';
 import { renderLayer } from '../overlays/drawer.js';
 import { loadNeedsInbox } from '../features/needs-inbox.js';
 import { placePop } from '../overlays/popovers.js';
+import { ROUTE_ICONS, ROUTE_NAMES, applyParsedHashToUi, buildHistoryState, buildRouteHash as buildHash, parseRouteHash as parseHash } from './router.js';
 
-export const ROUTE_NAMES = {
-  home: 'Home',
-  shipped: 'Shipped',
-  inbox: 'Inbox',
-  mytasks: 'My Tasks',
-  favorites: 'Favorites',
-  notifications: 'Notifications',
-  search: 'Search',
-  overview: 'Overview',
-  projects: 'Projects',
-  tasks: 'All tasks',
-  calendar: 'Calendar',
-  timeline: 'Timeline',
-
-  activity: 'Activity',
-  settings: 'Settings',
-
-  archive: 'Archive',
-};
-export const ROUTE_ICONS = {
-  home: 'house',
-  shipped: 'circle-check',
-  inbox: 'inbox',
-  mytasks: 'circle-check',
-  favorites: 'star',
-  notifications: 'bell',
-  search: 'search',
-  overview: 'layout-dashboard',
-  projects: 'folder-kanban',
-  tasks: 'list-checks',
-  calendar: 'calendar',
-  timeline: 'chart-gantt',
-
-  activity: 'activity',
-
-  settings: 'settings',
-
-  archive: 'archive',
-};
-
-let programmaticHash = null;
-const safeSeg = s => encodeURIComponent(String(s ?? '')).replace(/%3A/gi, ':');
-
-function decodeSeg(seg) {
-  try {
-    return decodeURIComponent(seg);
-  } catch {
-    return seg;
-  }
-}
+export { ROUTE_ICONS, ROUTE_NAMES };
 
 export function buildRouteHash(route, params = {}, drawerRef = null, data = D()) {
-  if (drawerRef) {
-    const ref = typeof drawerRef === 'object' ? drawerRef.key || drawerRef.id : (data ? resolveTask(data, drawerRef)?.key : null) || String(drawerRef);
-    return `#/task/${safeSeg(ref)}`;
-  }
-  if (route === 'project') {
-    const p = params?.id && data ? resolveProject(data, params.id) : null;
-    const projRef = p?.key ? p.key.toLowerCase() : params?.id;
-    if (!projRef) return '#/projects';
-    const tab = params?.tab || 'board';
-    if (tab === 'docs') {
-      const pid = p?.id || params?.id;
-      const docRef = params?.doc || S?.ui?.docSel?.[pid] || '';
-      if (docRef) {
-        const docObj = (data?.docs || []).find(d => d.project === pid && (d.id === docRef || d.slug === docRef));
-        const docSeg = docObj?.slug || docObj?.id || docRef;
-        return `#/project/${safeSeg(projRef)}/docs/${safeSeg(docSeg)}`;
-      }
-      return `#/project/${safeSeg(projRef)}/docs`;
-    }
-    if (tab === 'board') return `#/project/${safeSeg(projRef)}`;
-    return `#/project/${safeSeg(projRef)}/${safeSeg(tab)}`;
-  }
-  if (route === 'settings' && params?.sec) return `#/settings/${safeSeg(params.sec)}`;
-  if (ROUTE_NAMES[route]) return `#/${route}`;
-  return '#/home';
+  return buildHash(route, params, drawerRef, data, S?.ui?.docSel);
 }
 
 export function parseRouteHash(hash, data = D()) {
-  const raw = String(hash ?? '').replace(/^#/, '');
-  if (!raw || raw === '/') return { empty: true, route: 'home', params: {}, drawer: null };
-  const parts = raw.replace(/^\/+/, '').split('/').filter(Boolean).map(decodeSeg);
-  if (!parts.length) return { empty: true, route: 'home', params: {}, drawer: null };
-  const [headRaw, arg1, arg2, arg3] = parts;
-  const head = headRaw.toLowerCase();
-
-  if (head === 'project') {
-    if (!arg1) return { route: 'projects', params: {}, drawer: null };
-    const p = resolveProject(data, arg1);
-    if (!p) return { route: '404', params: {}, drawer: null, unresolved: true };
-    const tab = arg2 || 'board';
-    const params = { id: p.id, tab };
-    if (tab === 'docs' && arg3) {
-      const doc = (data?.docs || []).find(d => d.project === p.id && (d.id === arg3 || d.slug === arg3));
-      params.doc = doc ? doc.id : arg3;
-    }
-    return { route: 'project', params, drawer: null };
-  }
-  if (head === 'task') {
-    if (!arg1) return { route: 'tasks', params: {}, drawer: null };
-    const t = resolveTask(data, arg1);
-    if (!t) return { route: '404', params: {}, drawer: null, unresolved: true };
-    const p = resolveProject(data, t.project);
-    const allowed = !p || canSeeProject(data, p, data?.me);
-    return { route: 'project', params: { id: t.project, tab: 'board' }, drawer: allowed ? t.id : null };
-  }
-  if (head === 'settings') {
-    return { route: 'settings', params: arg1 ? { sec: arg1 } : {}, drawer: null };
-  }
-  if (ROUTE_NAMES[head] && !['project', 'member', 'team'].includes(head)) {
-    return { route: head, params: {}, drawer: null };
-  }
-  return { route: '404', params: {}, drawer: null, unresolved: true };
+  return parseHash(hash, data);
 }
 
-export function consumeProgrammaticHash(hash) {
-  return programmaticHash !== null && hash === programmaticHash;
+export function consumeProgrammaticHash() {
+  return false;
 }
 
 export function syncHashToState(replace = false) {
-  const nextHash = buildRouteHash(S.ui.route, S.ui.params);
-  if (location.hash === nextHash) return;
-  if (replace) {
-    history.replaceState(null, '', nextHash);
-  } else {
-    programmaticHash = nextHash;
-    location.hash = nextHash;
-    setTimeout(() => {
-      if (programmaticHash === nextHash) programmaticHash = null;
-    }, 50);
+  const nextHash = buildRouteHash(S.ui.route, S.ui.params, S.ui.drawer);
+  if (!S.ui.drawer) S.ui.drawerHistoryDepth = 0;
+  const sameHash = location.hash === nextHash;
+  if (replace || sameHash) {
+    history.replaceState(buildHistoryState(S.ui.route, S.ui.params, S.ui.drawerHistoryDepth || 0), '', nextHash);
+    return;
   }
+  if (S.ui.drawer) S.ui.drawerHistoryDepth = (S.ui.drawerHistoryDepth || 0) + 1;
+  history.pushState(buildHistoryState(S.ui.route, S.ui.params, S.ui.drawerHistoryDepth || 0), '', nextHash);
+}
+
+export function dismissDrawerInHistory() {
+  const depth = S.ui.drawerHistoryDepth || 0;
+  S.ui.drawer = null;
+  S.ui.specEdit = null;
+  S.ui.drawerFull = false;
+  S.ui.subOpen = null;
+  S.ui.drawerHistoryDepth = 0;
+  if (depth > 0) {
+    history.go(-depth);
+    return true;
+  }
+  syncHashToState(true);
+  return false;
 }
 
 export function applyHashRoute(opt = {}) {
-  if (opt.fromHash) programmaticHash = null;
-  const parsed = parseRouteHash(location.hash, D());
-  if (parsed.empty) {
-    S.ui.route = opt.initial ? S.prefs.home || 'home' : 'home';
-    S.ui.params = {};
-    if (opt.fromHash) {
-      S.ui.drawer = null;
-      S.ui.drawerFull = false;
-    }
-    return parsed;
-  }
-  S.ui.route = parsed.route;
-  S.ui.params = parsed.params;
-  if (parsed.route === 'project' && parsed.params.tab === 'docs' && parsed.params.doc) {
-    S.ui.docSel = S.ui.docSel || {};
-    S.ui.docSel[parsed.params.id] = parsed.params.doc;
-  }
-  if (parsed.drawer) {
-    S.ui.drawer = parsed.drawer;
-    S.ui.drawerFull = S.prefs.openTasks === 'full';
-  } else if (opt.fromHash) {
-    S.ui.drawer = null;
-    S.ui.drawerFull = false;
-  }
-  if (opt.fromHash) {
-    S.ui.mnav = false;
-    S.ui.pop = null;
-    S.ui.palette = null;
-    S.ui.modals = [];
-    S.ui.sel.clear();
-  }
-  return parsed;
+  return applyParsedHashToUi(S.ui, S.prefs, D(), location.hash, { ...opt, historyState: history.state });
 }
 
 export function go(route, params = {}, opt = {}) {
@@ -194,7 +70,12 @@ export function go(route, params = {}, opt = {}) {
   S.ui.pop = null;
   S.ui.composer = null;
   S.ui.editCell = null;
-  if (!opt.keepDrawer && S.ui.drawer && innerWidth < 900) S.ui.drawer = null;
+  if (!opt.keepDrawer && S.ui.drawer) {
+    S.ui.drawer = null;
+    S.ui.drawerFull = false;
+    S.ui.specEdit = null;
+    S.ui.subOpen = null;
+  }
   // Pages render instantly; motion (not a fake wait) carries the transition.
   clearTimeout(go._t);
   S.ui.loading = false;

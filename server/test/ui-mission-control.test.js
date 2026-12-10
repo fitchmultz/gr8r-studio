@@ -14,6 +14,7 @@ import {
   resolveActiveFilter,
   toggleHiddenMissionProject,
 } from '../../src/features/mission-control.js';
+import { applyParsedHashToUi, buildHistoryState, buildRouteHash, parseRouteHash } from '../../src/shell/router.js';
 
 function workspace() {
   const data = seed();
@@ -229,4 +230,90 @@ test('Done column shows latest completions first unless an explicit sort was app
     boardColumn(tasks, 'done', 'title').map(t => t.id),
     ['old', 'recent'],
   );
+});
+
+test('task drawer hash routing pushes #/task/<key> and restores the underlying page on browser Back and Forward', () => {
+  const data = workspace();
+  data.tasks[0].key = 'ENG-1';
+  data.tasks[1].key = 'ENG-2';
+  data.tasks[8].key = 'FIN-1';
+  const ui = {
+    route: 'home',
+    params: {},
+    drawer: null,
+    drawerFull: false,
+    drawerHistoryDepth: 0,
+    specEdit: null,
+    subOpen: null,
+    mnav: false,
+    pop: null,
+    palette: null,
+    modals: [],
+    sel: new Set(),
+  };
+  const prefs = { home: 'home', openTasks: 'drawer' };
+
+  assert.equal(buildRouteHash(ui.route, ui.params, 'old', data), '#/task/ENG-1');
+  assert.equal(buildRouteHash(ui.route, ui.params, null, data), '#/home');
+
+  // Cold boot before workspace sync finishes returns unresolved=true so startup leaves location.hash untouched until sync adopts state.
+  const emptyColdData = { projects: [], tasks: [], projOrder: [], docs: [], members: [] };
+  const unresolvedCold = applyParsedHashToUi({ ...ui, sel: new Set() }, prefs, emptyColdData, '#/task/ENG-1', { initial: true });
+  assert.equal(unresolvedCold.unresolved, true);
+  assert.equal(unresolvedCold.route, '404');
+
+  // Deep-linking cold into #/task/ENG-1 once workspace state is present mounts the task's project board underneath the drawer with depth 0.
+  const coldUi = { ...ui, route: 'home', sel: new Set() };
+  const initialParsed = applyParsedHashToUi(coldUi, prefs, data, '#/task/ENG-1', { initial: true });
+  assert.equal(initialParsed.preserveRoute, true);
+  assert.equal(coldUi.route, 'project');
+  assert.equal(coldUi.params.id, 'ENG');
+  assert.equal(coldUi.params.tab, 'board');
+  assert.equal(coldUi.drawer, 'old');
+  assert.equal(coldUi.drawerHistoryDepth, 0);
+
+  // Opening a task (even a cross-project task!) from a non-board project tab (e.g. ENG table view)
+  // records underlyingRoute/underlyingParams in history.state so Back -> Forward restores the exact table view.
+  ui.route = 'project';
+  ui.params = { id: 'ENG', tab: 'table' };
+  const pushedState1 = buildHistoryState(ui.route, ui.params, 1);
+  const pushedState2 = buildHistoryState(ui.route, ui.params, 2);
+
+  ui.drawer = 'old';
+  ui.drawerHistoryDepth = 1;
+  ui.specEdit = { id: 'old', value: 'draft' };
+
+  // Chained drawer navigation to cross-project FIN-1 keeps ENG table underneath and depth 2
+  applyParsedHashToUi(ui, prefs, data, '#/task/FIN-1', { fromHash: true, historyState: pushedState2 });
+  assert.equal(ui.route, 'project');
+  assert.deepEqual(ui.params, { id: 'ENG', tab: 'table' });
+  assert.equal(ui.drawer, 'money');
+  assert.equal(ui.drawerHistoryDepth, 2);
+  assert.equal(ui.specEdit, null);
+
+  // Back twice returns to #/project/eng/table (depth 0, drawer closed)
+  applyParsedHashToUi(ui, prefs, data, '#/project/eng/table', {
+    fromHash: true,
+    historyState: buildHistoryState('project', { id: 'ENG', tab: 'table' }, 0),
+  });
+  assert.equal(ui.route, 'project');
+  assert.deepEqual(ui.params, { id: 'ENG', tab: 'table' });
+  assert.equal(ui.drawer, null);
+  assert.equal(ui.drawerHistoryDepth, 0);
+
+  // Forward reopens #/task/ENG-1 over ENG table (NOT board!)
+  applyParsedHashToUi(ui, prefs, data, '#/task/ENG-1', { fromHash: true, historyState: pushedState1 });
+  assert.equal(ui.route, 'project');
+  assert.deepEqual(ui.params, { id: 'ENG', tab: 'table' });
+  assert.equal(ui.drawer, 'old');
+  assert.equal(ui.drawerHistoryDepth, 1);
+
+  // Forward again reopens cross-project #/task/FIN-1 still over ENG table!
+  applyParsedHashToUi(ui, prefs, data, '#/task/FIN-1', { fromHash: true, historyState: pushedState2 });
+  assert.equal(ui.route, 'project');
+  assert.deepEqual(ui.params, { id: 'ENG', tab: 'table' });
+  assert.equal(ui.drawer, 'money');
+  assert.equal(ui.drawerHistoryDepth, 2);
+
+  assert.equal(parseRouteHash('#/task/ENG-1', data).drawer, 'old');
 });

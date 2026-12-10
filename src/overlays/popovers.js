@@ -35,10 +35,12 @@ export function openPop(el, extra = {}) {
     S.ui.pop.m = iso(cur ? parse(cur) : TODAY);
   }
   render();
+  const coarsePointer = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+  if (coarsePointer) return;
   setTimeout(() => {
     const q = $('.pop input[data-pop-q]');
     if (q) {
-      q.focus();
+      q.focus({ preventScroll: true });
       return;
     }
     const first = $('.pop.floating .mi[aria-checked="true"]') || $('.pop.floating .mi, .pop.floating button, .pop.floating input');

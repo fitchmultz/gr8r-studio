@@ -16,7 +16,7 @@ import {
   stampRev,
 } from './store.js';
 import { openModal } from '../overlays/modals.js';
-import { applyHashRoute, render } from '../shell/render.js';
+import { applyHashRoute, render, syncHashToState } from '../shell/render.js';
 import { toast } from '../ui/toast.js';
 
 /* Sync config: VITE_SYNC_URL ('/api' when this server serves the app), unset →
@@ -391,7 +391,10 @@ async function pullOnce() {
     else {
       adoptSyncedState(0, null);
       S.ui.loading = false;
-      if (location.hash) applyHashRoute({ initial: true });
+      if (location.hash) {
+        const parsed = applyHashRoute({ initial: true });
+        if (!parsed.unresolved) syncHashToState(true);
+      }
       render();
     }
   } catch {
@@ -399,7 +402,10 @@ async function pullOnce() {
   } finally {
     if (S.ui.loading) {
       S.ui.loading = false;
-      if (location.hash) applyHashRoute({ initial: true });
+      if (location.hash) {
+        const parsed = applyHashRoute({ initial: true });
+        if (!parsed.unresolved) syncHashToState(true);
+      }
       render();
     }
   }
@@ -409,7 +415,10 @@ function adopt(rev, state) {
   adoptSyncedState(rev, state);
   if (!initialAdoptDone) {
     initialAdoptDone = true;
-    if (location.hash) applyHashRoute({ initial: true });
+    if (location.hash) {
+      const parsed = applyHashRoute({ initial: true });
+      if (!parsed.unresolved) syncHashToState(true);
+    }
   }
   S.ui.loading = false;
   render();
