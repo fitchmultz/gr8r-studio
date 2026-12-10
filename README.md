@@ -116,8 +116,6 @@ npm run build:server    # equivalent to: VITE_SYNC_URL=/api npm run build
 cd server && GR8R_TOKEN=<secret> npm start    # app + sync API on 127.0.0.1:4180
 ```
 
-npm tarballs include the server-ready frontend; run `npm --prefix server start` from the extracted package without rebuilding it.
-
 > **Important:** Self-hosted deployments must build with `npm run build:server` (or `VITE_SYNC_URL=/api npm run build`). A bare `npm run build` leaves `VITE_SYNC_URL` unset and builds a standalone IndexedDB-backed frontend that does not sync with `/api`.
 
 - `GR8R_TOKEN` is the single shared bearer token. Clients on private loopback or
