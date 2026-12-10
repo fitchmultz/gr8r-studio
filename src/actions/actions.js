@@ -59,7 +59,7 @@ import { specSource } from '../components/spec-reader.js';
 import { fileType, formatAgentLabel, fsize } from '../ui/helpers.js';
 import { effectiveDark } from '../core/theme.js';
 import { mutate, toast } from '../ui/toast.js';
-import { autosize, buildRouteHash, focusKey, fxSet, go, render, syncHashToState } from '../shell/render.js';
+import { autosize, buildRouteHash, dismissDrawerInHistory, focusKey, fxSet, go, render, syncHashToState } from '../shell/render.js';
 import { viewOf } from '../shell/view-engine.js';
 import { TEMPLATES, closeModal, openModal } from '../overlays/modals.js';
 import { closePop, openPop, tgt } from '../overlays/popovers.js';
@@ -481,12 +481,7 @@ A.openTask = el => {
   if (dr && !dr.contains(document.activeElement)) dr.focus({ preventScroll: true });
 };
 A.closeDrawer = () => {
-  S.ui.drawer = null;
-  S.ui.specEdit = null;
-  S.ui.drawerFull = false;
-  S.ui.subOpen = null;
-  syncHashToState(true);
-  render();
+  if (!dismissDrawerInHistory()) render();
 };
 A.skipToContent = () => {
   const c = $('#main-content');
@@ -592,13 +587,7 @@ A.archiveTask = el => {
   const t = task(el.dataset.id);
   const finish = captureUndo({ tasks: r => r.id === t.id || ((r.parent === t.id || r.deps?.includes(t.id)) && ['parent', 'deps']) });
   S.ui.pop = null;
-  if (S.ui.drawer === t.id) {
-    S.ui.drawer = null;
-    S.ui.specEdit = null;
-    S.ui.drawerFull = false;
-    S.ui.subOpen = null;
-    syncHashToState(true);
-  }
+  if (S.ui.drawer === t.id) dismissDrawerInHistory();
   mutate(() => {
     applyTaskPatch(D(), t, { archived: true }, { by: D().me });
   });
@@ -607,13 +596,7 @@ A.archiveTask = el => {
 export function deleteTasks(ids) {
   const set = new Set(ids);
   domainDeleteTasks(D(), ids);
-  if (set.has(S.ui.drawer)) {
-    S.ui.drawer = null;
-    S.ui.specEdit = null;
-    S.ui.drawerFull = false;
-    S.ui.subOpen = null;
-    syncHashToState(true);
-  }
+  if (set.has(S.ui.drawer)) dismissDrawerInHistory();
   ids.forEach(i => S.ui.sel.delete(i));
 }
 A.delTask = el => {
@@ -827,13 +810,7 @@ KEY.commitTitle = el => DBL._commitTitle(el);
 DBL.editTitle = el => {
   const row = el.closest('[data-task-row]');
   if (!row) return;
-  if (S.ui.drawer) {
-    S.ui.drawer = null;
-    S.ui.specEdit = null;
-    S.ui.drawerFull = false;
-    S.ui.subOpen = null;
-    syncHashToState(true);
-  }
+  if (S.ui.drawer) dismissDrawerInHistory();
   S.ui.editCell = { id: row.dataset.taskRow, f: 'title' };
   render();
   const i = $('#edit-title');
@@ -851,13 +828,7 @@ DBL._commitTitle = el => {
   else render();
 };
 DBL.editCell = el => {
-  if (S.ui.drawer) {
-    S.ui.drawer = null;
-    S.ui.specEdit = null;
-    S.ui.drawerFull = false;
-    S.ui.subOpen = null;
-    syncHashToState(true);
-  }
+  if (S.ui.drawer) dismissDrawerInHistory();
   S.ui.editCell = { id: el.dataset.id || el.closest('[data-id]').dataset.id, f: el.dataset.f };
   render();
   const i = $('#edit-cell');

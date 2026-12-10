@@ -46,6 +46,18 @@ function decodeSeg(seg) {
   }
 }
 
+export function isValidUnderlyingRoute(route, params) {
+  if (route === 'project') return Boolean(params?.id);
+  return Boolean(ROUTE_NAMES[route]);
+}
+
+export function buildHistoryState(route, params = {}, drawerDepth = 0) {
+  const safeParams = params && typeof params === 'object' ? { ...params } : {};
+  return drawerDepth > 0
+    ? { gr8rDrawerDepth: drawerDepth, underlyingRoute: route, underlyingParams: safeParams }
+    : { gr8rDrawerDepth: 0, underlyingRoute: route, underlyingParams: safeParams };
+}
+
 export function buildRouteHash(route, params = {}, drawerRef = null, data = null, docSel = null) {
   if (drawerRef) {
     const ref = typeof drawerRef === 'object' ? drawerRef.key || drawerRef.id : (data ? resolveTask(data, drawerRef)?.key : null) || String(drawerRef);
@@ -113,9 +125,12 @@ export function parseRouteHash(hash, data = null) {
 
 export function applyParsedHashToUi(ui, prefs, data, hash, opt = {}) {
   const parsed = parseRouteHash(hash, data);
+  const histState = opt.historyState;
+  const nextDepth = Number.isInteger(histState?.gr8rDrawerDepth) && histState.gr8rDrawerDepth > 0 ? histState.gr8rDrawerDepth : 0;
   if (parsed.empty) {
     ui.route = opt.initial ? prefs.home || 'home' : 'home';
     ui.params = {};
+    ui.drawerHistoryDepth = 0;
     if (opt.fromHash) {
       ui.drawer = null;
       ui.drawerFull = false;
@@ -124,14 +139,22 @@ export function applyParsedHashToUi(ui, prefs, data, hash, opt = {}) {
     }
     return parsed;
   }
-  const keepUnderlying = opt.fromHash && parsed.preserveRoute && ROUTE_NAMES[ui.route] && ui.route !== '404';
-  if (!keepUnderlying) {
-    ui.route = parsed.route;
-    ui.params = parsed.params;
+  let targetRoute = parsed.route;
+  let targetParams = parsed.params;
+  if (parsed.preserveRoute) {
+    if (isValidUnderlyingRoute(histState?.underlyingRoute, histState?.underlyingParams)) {
+      targetRoute = histState.underlyingRoute;
+      targetParams = { ...histState.underlyingParams };
+    } else if (opt.fromHash && isValidUnderlyingRoute(ui.route, ui.params)) {
+      targetRoute = ui.route;
+      targetParams = ui.params;
+    }
   }
-  if (parsed.route === 'project' && parsed.params.tab === 'docs' && parsed.params.doc) {
+  ui.route = targetRoute;
+  ui.params = targetParams;
+  if (targetRoute === 'project' && targetParams.tab === 'docs' && targetParams.doc) {
     ui.docSel = ui.docSel || {};
-    ui.docSel[parsed.params.id] = parsed.params.doc;
+    ui.docSel[targetParams.id] = targetParams.doc;
   }
   if (parsed.drawer) {
     if (ui.drawer !== parsed.drawer) {
@@ -140,11 +163,15 @@ export function applyParsedHashToUi(ui, prefs, data, hash, opt = {}) {
     }
     ui.drawer = parsed.drawer;
     ui.drawerFull = prefs.openTasks === 'full';
-  } else if (opt.fromHash) {
-    ui.drawer = null;
-    ui.drawerFull = false;
-    ui.specEdit = null;
-    ui.subOpen = null;
+    ui.drawerHistoryDepth = nextDepth;
+  } else {
+    ui.drawerHistoryDepth = 0;
+    if (opt.fromHash) {
+      ui.drawer = null;
+      ui.drawerFull = false;
+      ui.specEdit = null;
+      ui.subOpen = null;
+    }
   }
   if (opt.fromHash) {
     ui.mnav = false;

@@ -53,7 +53,7 @@ import './actions/archive.js';
 import { initSync, isSyncEnabled } from './core/sync.js';
 import { S, D, getPendingSave, getSyncedBase, loadCache, setColdWorkspace } from './core/store.js';
 import { A } from './actions/actions.js';
-import { applyHashRoute, buildRouteHash, consumeProgrammaticHash, go, render } from './shell/render.js';
+import { applyHashRoute, go, render, syncHashToState } from './shell/render.js';
 
 (async function init() {
   await loadCache();
@@ -67,17 +67,14 @@ import { applyHashRoute, buildRouteHash, consumeProgrammaticHash, go, render } f
     l.setAttribute('aria-live', 'polite');
     document.body.appendChild(l);
   }
-  const parsed = applyHashRoute({ initial: true });
-  if (parsed.empty) {
-    history.replaceState(null, '', buildRouteHash(S.ui.route, S.ui.params, S.ui.drawer));
-  }
+  applyHashRoute({ initial: true });
+  syncHashToState(true);
   S.ui.loading = cold;
   render();
   initSync();
 })();
 
-window.addEventListener('hashchange', () => {
-  if (consumeProgrammaticHash(location.hash)) return;
+window.addEventListener('popstate', () => {
   applyHashRoute({ fromHash: true });
   render();
 });

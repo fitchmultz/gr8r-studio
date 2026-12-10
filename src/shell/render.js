@@ -11,11 +11,9 @@ import { tlAfter } from '../views/timeline.js';
 import { renderLayer } from '../overlays/drawer.js';
 import { loadNeedsInbox } from '../features/needs-inbox.js';
 import { placePop } from '../overlays/popovers.js';
-import { ROUTE_ICONS, ROUTE_NAMES, applyParsedHashToUi, buildRouteHash as buildHash, parseRouteHash as parseHash } from './router.js';
+import { ROUTE_ICONS, ROUTE_NAMES, applyParsedHashToUi, buildHistoryState, buildRouteHash as buildHash, parseRouteHash as parseHash } from './router.js';
 
 export { ROUTE_ICONS, ROUTE_NAMES };
-
-let programmaticHash = null;
 
 export function buildRouteHash(route, params = {}, drawerRef = null, data = D()) {
   return buildHash(route, params, drawerRef, data, S?.ui?.docSel);
@@ -25,27 +23,39 @@ export function parseRouteHash(hash, data = D()) {
   return parseHash(hash, data);
 }
 
-export function consumeProgrammaticHash(hash) {
-  return programmaticHash !== null && hash === programmaticHash;
+export function consumeProgrammaticHash() {
+  return false;
 }
 
 export function syncHashToState(replace = false) {
   const nextHash = buildRouteHash(S.ui.route, S.ui.params, S.ui.drawer);
-  if (location.hash === nextHash) return;
-  if (replace) {
-    history.replaceState(null, '', nextHash);
-  } else {
-    programmaticHash = nextHash;
-    location.hash = nextHash;
-    setTimeout(() => {
-      if (programmaticHash === nextHash) programmaticHash = null;
-    }, 50);
+  if (!S.ui.drawer) S.ui.drawerHistoryDepth = 0;
+  const sameHash = location.hash === nextHash;
+  if (replace || sameHash) {
+    history.replaceState(buildHistoryState(S.ui.route, S.ui.params, S.ui.drawerHistoryDepth || 0), '', nextHash);
+    return;
   }
+  if (S.ui.drawer) S.ui.drawerHistoryDepth = (S.ui.drawerHistoryDepth || 0) + 1;
+  history.pushState(buildHistoryState(S.ui.route, S.ui.params, S.ui.drawerHistoryDepth || 0), '', nextHash);
+}
+
+export function dismissDrawerInHistory() {
+  const depth = S.ui.drawerHistoryDepth || 0;
+  S.ui.drawer = null;
+  S.ui.specEdit = null;
+  S.ui.drawerFull = false;
+  S.ui.subOpen = null;
+  S.ui.drawerHistoryDepth = 0;
+  if (depth > 0) {
+    history.go(-depth);
+    return true;
+  }
+  syncHashToState(true);
+  return false;
 }
 
 export function applyHashRoute(opt = {}) {
-  if (opt.fromHash) programmaticHash = null;
-  return applyParsedHashToUi(S.ui, S.prefs, D(), location.hash, opt);
+  return applyParsedHashToUi(S.ui, S.prefs, D(), location.hash, { ...opt, historyState: history.state });
 }
 
 export function go(route, params = {}, opt = {}) {
