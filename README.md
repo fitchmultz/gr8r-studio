@@ -7,7 +7,7 @@ UI framework and no runtime dependency.
 
 ## Getting started
 
-Requires Node.js 24.5+ (`.nvmrc` pins 26 Active LTS). macOS and Linux are actively tested. The Pi extension and skill support Windows on a best-effort basis; file an issue or PR for Windows bugs.
+Requires Node.js 24.5+ (`.nvmrc` pins 26 Active LTS). macOS, Linux, and Android (Termux) are actively tested. The Pi extension and skill support Windows on a best-effort basis; file an issue or PR for Windows bugs.
 
 ```bash
 npm install
