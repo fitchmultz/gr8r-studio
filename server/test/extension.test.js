@@ -91,11 +91,18 @@ async function startWorkspace(t) {
       getSessionFile: () => sessionFile,
     },
   };
-  const invoke = (args, signal, context = ctx) => tool.execute('call', args, signal, undefined, context);
+  const { compile } = await import('@earendil-works/pi-schema');
+  const output = compile(tool.outputSchema);
+  const invoke = async (args, signal, context = ctx) => {
+    const result = await tool.execute('call', args, signal, undefined, context);
+    assert.equal(output.check(result.structuredContent), true);
+    assert.equal(result.structuredContent.text, result.content[0].text);
+    return result;
+  };
   const call = async args => {
     const result = await invoke(args);
     assert.equal(result.isError, undefined, result.content[0].text);
-    return { text: result.content[0].text, details: result.details };
+    return { text: result.content[0].text, details: result.details, structuredContent: result.structuredContent };
   };
   return { client, ctx, call, invoke };
 }
@@ -110,6 +117,7 @@ test('native gr8r runs workspace actions against the server and attributes chang
   const dependent = await call({ action: 'task_create', project: 'AA', title: 'Follow-up test', deps: ['AA-201'], discoveredFrom: 'AA-201' });
   const listed = await call({ action: 'tasks', project: 'AA', limit: 1 });
   assert.equal(listed.details.count, 2);
+  assert.equal(listed.structuredContent.nextOffset, 1);
   assert.match(listed.text, /"offset":1/);
   assert.match((await call({ action: 'tasks', project: 'AA', offset: 1, limit: 1 })).text, /Follow-up test \(blocked by AA-201\)/);
   assert.match((await call({ action: 'tasks', project: 'AA', offset: 20 })).text, /End of 2/);
@@ -198,6 +206,7 @@ test('native gr8r returns actionable failures and reports which batch changes ap
   assert.equal(partial.isError, true);
   assert.deepEqual(partial.details.keys, ['AA-201']);
   assert.equal(partial.details.count, 1);
+  assert.deepEqual(partial.structuredContent.keys, ['AA-201']);
   assert.match(partial.content[0].text, /applied: AA-201.*\n.*task_view/);
   assert.equal((await client.request('GET', '/tasks/AA-202')).task.status, 'todo');
 });

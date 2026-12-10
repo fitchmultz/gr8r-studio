@@ -7,6 +7,19 @@
   "bin": {
     "gr8r": "./cli/gr8r.js"
   },
+  "files": [
+    "cli/gr8r.js",
+    "dist/",
+    "extensions/gr8r.js",
+    "server/*.js",
+    "server/package.json",
+    "skills/",
+    "src/core/constants.js",
+    "src/core/dates.js",
+    "src/core/domain.js",
+    "src/core/markdown.js",
+    "src/data/seed.js"
+  ],
   "pi": {
     "extensions": [
       "./extensions/gr8r.js"
@@ -20,11 +33,17 @@
     "build": "vite build",
     "build:server": "VITE_SYNC_URL=/api vite build",
     "preview": "vite preview",
+    "prepack": "npm run build:server >&2",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "node --test 'server/test/*.test.js'"
   },
+  "os": [
+    "darwin",
+    "linux",
+    "android"
+  ],
   "engines": {
     "node": ">=24.5.0"
   },

@@ -80,6 +80,20 @@ const parameters = {
   },
 };
 
+const outputSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['action', 'keys', 'count', 'text'],
+  properties: {
+    action: parameters.properties.action,
+    rev: integer(0, 'Workspace revision when available.'),
+    keys: strings('Affected or displayed task, project, or document identifiers.'),
+    count: integer(0, 'Total matches for paged results, or confirmed changes for mutations.'),
+    text: string('The result or error shown to the caller.'),
+    nextOffset: integer(0, 'Offset for the next page when more results are available.'),
+  },
+};
+
 const pick = (args, fields) => Object.fromEntries(fields.filter(field => args[field] !== undefined).map(field => [field, args[field]]));
 const isBlank = value => typeof value !== 'string' || !value.trim();
 const taskPath = key => `/tasks/${encodeURIComponent(key)}`;
@@ -353,9 +367,10 @@ export default function gr8rExtension(pi) {
       'Use gr8r task_view to find task keys, subtasks, and comment IDs before editing them.',
     ],
     parameters,
+    outputSchema,
     async execute(_toolCallId, args, signal, _onUpdate, ctx) {
       const { action } = args;
-      const details = { action, rev: undefined, keys: [], count: 0 };
+      const details = { action, keys: [], count: 0 };
       const record = (rev, key) => {
         details.rev = rev;
         if (!details.keys.includes(key)) details.keys.push(key);
@@ -401,12 +416,18 @@ export default function gr8rExtension(pi) {
           const continuation = !paged ? '' : Buffer.byteLength(followup) <= 1500 ? `Continue with ${followup}.` : `Repeat this gr8r call with offset ${next}.`;
           output.push(`[${[continuation, saved].filter(Boolean).join(' ')}]`);
         }
-        details.rev = result.rev ?? details.rev;
+        if (result.rev !== undefined) details.rev = result.rev;
         if (paged) {
           details.keys = result.keys ?? [...new Set(shown.map(item => item.key).filter(Boolean))];
           details.count = result.count ?? rows.length;
         }
-        return { content: [{ type: 'text', text: output.join('\n') }], details };
+        const text = output.join('\n');
+        const structuredContent = {
+          ...details,
+          text,
+          ...(paged && next < rows.length ? { nextOffset: next } : {}),
+        };
+        return { content: [{ type: 'text', text }], details, structuredContent };
       } catch (err) {
         const applied = details.count
           ? `${details.count} change(s) applied: ${short(details.keys.join(', '), 400)}.`
@@ -423,7 +444,8 @@ export default function gr8rExtension(pi) {
               ? 'Check task or project keys with gr8r search, or check connectivity with gr8r status.'
               : 'Correct the inputs and call gr8r again if still needed.';
         const problem = signal?.aborted ? 'Cancelled' : short(err?.message ?? err, 500);
-        return { isError: true, content: [{ type: 'text', text: `${action} failed: ${problem}\n${applied}${uncertain}\n${hint}` }], details };
+        const text = `${action} failed: ${problem}\n${applied}${uncertain}\n${hint}`;
+        return { isError: true, content: [{ type: 'text', text }], details, structuredContent: { ...details, text } };
       }
     },
   });
