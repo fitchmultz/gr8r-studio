@@ -91,13 +91,24 @@ async function startWorkspace(t) {
       getSessionFile: () => sessionFile,
     },
   };
-  const invoke = (args, signal, context = ctx) => tool.execute('call', args, signal, undefined, context);
+  const { compile } = await import('@earendil-works/pi-schema');
+  const output = compile(tool.outputSchema);
+  const invoke = async (args, signal, context = ctx) => {
+    const result = await tool.execute('call', args, signal, undefined, context);
+    if (result.isError) {
+      assert.equal(result.structuredContent, undefined);
+    } else {
+      assert.equal(output.check(result.structuredContent), true);
+      assert.equal(result.structuredContent.text, result.content[0].text);
+    }
+    return result;
+  };
   const call = async args => {
     const result = await invoke(args);
     assert.equal(result.isError, undefined, result.content[0].text);
-    return { text: result.content[0].text, details: result.details };
+    return { text: result.content[0].text, details: result.details, structuredContent: result.structuredContent };
   };
-  return { client, ctx, call, invoke };
+  return { client, ctx, call, invoke, tool };
 }
 
 test('native gr8r runs workspace actions against the server and attributes changes to the current Pi session', async t => {
@@ -110,6 +121,7 @@ test('native gr8r runs workspace actions against the server and attributes chang
   const dependent = await call({ action: 'task_create', project: 'AA', title: 'Follow-up test', deps: ['AA-201'], discoveredFrom: 'AA-201' });
   const listed = await call({ action: 'tasks', project: 'AA', limit: 1 });
   assert.equal(listed.details.count, 2);
+  assert.equal(listed.structuredContent.nextOffset, 1);
   assert.match(listed.text, /"offset":1/);
   assert.match((await call({ action: 'tasks', project: 'AA', offset: 1, limit: 1 })).text, /Follow-up test \(blocked by AA-201\)/);
   assert.match((await call({ action: 'tasks', project: 'AA', offset: 20 })).text, /End of 2/);
@@ -180,8 +192,8 @@ test('native gr8r runs workspace actions against the server and attributes chang
   assert.match(searchPage2.text, /\[26-31 of 31\]/);
 });
 
-test('native gr8r returns actionable failures and reports which batch changes applied', async t => {
-  const { client, invoke } = await startWorkspace(t);
+test('native gr8r failures reject through codemode and report which batch changes applied', async t => {
+  const { client, invoke, tool } = await startWorkspace(t);
   await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
   await client.request('POST', '/tasks', { project: 'AA', title: 'First' });
   await client.request('POST', '/tasks', { project: 'AA', title: 'Second' });
@@ -194,7 +206,42 @@ test('native gr8r returns actionable failures and reports which batch changes ap
   const invalid = await invoke({ action: 'task_create', project: 'AA', ttlMs: 1000 });
   assert.equal(invalid.isError, true);
   assert.match(invalid.content[0].text, /ttlMs does not apply to task_create/);
-  const partial = await invoke({ action: 'task_done', keys: ['AA-201', 'AA-999', 'AA-202'] });
+  const { createCodemodeExtension } = await import('@earendil-works/pi-coding-agent');
+  let codemode;
+  createCodemodeExtension({ models: false })({
+    registerTool: definition => {
+      codemode = definition;
+    },
+    on() {},
+    getAllTools: () => [tool],
+  });
+  let partial;
+  const script = await codemode.execute(
+    'gr8r-batch',
+    {
+      code: `
+        try {
+          await tools.gr8r({ action: "task_done", keys: ["AA-201", "AA-999", "AA-202"] });
+          return "Unexpected success";
+        } catch (error) {
+          return error.message;
+        }
+      `,
+    },
+    new AbortController().signal,
+    undefined,
+    {
+      tools: [tool],
+      sessionManager: { getBranch: () => [] },
+      executeTool: async (name, args, { signal }) => {
+        assert.equal(name, 'gr8r');
+        partial = await invoke(args, signal);
+        return { toolCall: { id: 'gr8r-batch/1' }, result: partial, isError: partial.isError };
+      },
+    },
+  );
+  assert.notEqual(script.isError, true, JSON.stringify(script));
+  assert.match(script.content.map(part => part.text).join('\n'), /1 change\(s\) applied: AA-201/);
   assert.equal(partial.isError, true);
   assert.deepEqual(partial.details.keys, ['AA-201']);
   assert.equal(partial.details.count, 1);

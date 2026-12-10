@@ -7,7 +7,7 @@ UI framework and no runtime dependency.
 
 ## Getting started
 
-Requires Node.js 24.5+ (`.nvmrc` pins 26 Active LTS).
+Requires Node.js 24.5+ (`.nvmrc` pins 26 Active LTS) on macOS, Linux, or Android.
 
 ```bash
 npm install
@@ -115,6 +115,8 @@ such as default nginx that omits `X-Forwarded-*` headers and rewrites `Host` to
 npm run build:server    # equivalent to: VITE_SYNC_URL=/api npm run build
 cd server && GR8R_TOKEN=<secret> npm start    # app + sync API on 127.0.0.1:4180
 ```
+
+npm tarballs include the server-ready frontend; run `npm --prefix server start` from the extracted package without rebuilding it.
 
 > **Important:** Self-hosted deployments must build with `npm run build:server` (or `VITE_SYNC_URL=/api npm run build`). A bare `npm run build` leaves `VITE_SYNC_URL` unset and builds a standalone IndexedDB-backed frontend that does not sync with `/api`.
 
