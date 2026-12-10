@@ -3,6 +3,7 @@ import { ic } from '../core/icons.js';
 import { visibleProjectsOf } from '../core/domain.js';
 import { S, proj } from '../core/store.js';
 import { agentBadge } from '../ui/helpers.js';
+import { prLink } from '../ui/execution.js';
 import { workRow } from '../components/work-row.js';
 import { needsInboxData, inboxCoverage } from '../features/needs-inbox.js';
 import { completedTime, hiddenMissionProjectIds, missionLanes } from '../features/mission-control.js';
@@ -39,7 +40,7 @@ export function pageHome() {
           'octagon-alert',
           (S.ui.showNeeds === 'all' ? needs : needs.slice(0, 5)).map(n => {
             const t = byId.get(n.task);
-            return `<div class="work-row"><div class="work-main"><div class="work-context"><span class="mono">${esc(t?.key || proj(n.project)?.key || 'Workspace')}</span>${agentBadge(n.agent)}</div><button class="work-title" ${t ? `data-a="openTask" data-id="${esc(t.id)}"` : 'data-a="go" data-r="inbox"'}>${esc(t?.title || n.text)}</button><div class="work-summary">${esc(n.snippet || n.text)}</div></div><button class="btn btn-ghost btn-sm" data-a="dismissNeeds" data-id="${esc(n.id)}">Dismiss</button></div>`;
+            return `<div class="work-row"><div class="work-main"><div class="work-context"><span class="mono">${esc(t?.key || proj(n.project)?.key || 'Workspace')}</span>${agentBadge(n.agent)}</div><button class="work-title" ${t ? `data-a="openTask" data-id="${esc(t.id)}"` : 'data-a="go" data-r="inbox"'}>${esc(t?.title || n.text)}</button><div class="work-summary">${esc(n.snippet || n.text)}</div></div><div class="work-meta">${(t?.prs || []).map(pr => prLink(pr)).join('')}<button class="btn btn-ghost btn-sm" data-a="dismissNeeds" data-id="${esc(n.id)}">Dismiss</button></div></div>`;
           }),
           '',
           needs.length > 5

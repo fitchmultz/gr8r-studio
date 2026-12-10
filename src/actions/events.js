@@ -82,8 +82,11 @@ document.addEventListener('mouseover', e => {
   $$('.pi.hl').forEach(x => x.classList.remove('hl'));
   el.classList.add('hl');
 });
+let lastViewportWidth = typeof innerWidth === 'number' ? innerWidth : 0;
 addEventListener('resize', () => {
-  if (S.ui.pop) {
+  const widthChanged = Math.abs(innerWidth - lastViewportWidth) > 1;
+  lastViewportWidth = innerWidth;
+  if (S.ui.pop && widthChanged) {
     S.ui.pop = null;
     render();
   }

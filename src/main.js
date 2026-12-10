@@ -69,7 +69,7 @@ import { applyHashRoute, buildRouteHash, consumeProgrammaticHash, go, render } f
   }
   const parsed = applyHashRoute({ initial: true });
   if (parsed.empty) {
-    history.replaceState(null, '', buildRouteHash(S.ui.route, S.ui.params));
+    history.replaceState(null, '', buildRouteHash(S.ui.route, S.ui.params, S.ui.drawer));
   }
   S.ui.loading = cold;
   render();

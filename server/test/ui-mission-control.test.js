@@ -14,6 +14,7 @@ import {
   resolveActiveFilter,
   toggleHiddenMissionProject,
 } from '../../src/features/mission-control.js';
+import { applyParsedHashToUi, buildRouteHash, parseRouteHash } from '../../src/shell/router.js';
 
 function workspace() {
   const data = seed();
@@ -229,4 +230,48 @@ test('Done column shows latest completions first unless an explicit sort was app
     boardColumn(tasks, 'done', 'title').map(t => t.id),
     ['old', 'recent'],
   );
+});
+
+test('task drawer hash routing pushes #/task/<key> and restores the underlying page on browser Back', () => {
+  const data = workspace();
+  data.tasks[0].key = 'ENG-1';
+  data.tasks[1].key = 'ENG-2';
+  const ui = {
+    route: 'home',
+    params: {},
+    drawer: null,
+    drawerFull: false,
+    specEdit: null,
+    subOpen: null,
+    mnav: false,
+    pop: null,
+    palette: null,
+    modals: [],
+    sel: new Set(),
+  };
+  const prefs = { home: 'home', openTasks: 'drawer' };
+
+  assert.equal(buildRouteHash(ui.route, ui.params, 'old', data), '#/task/ENG-1');
+  assert.equal(buildRouteHash(ui.route, ui.params, null, data), '#/home');
+
+  // Deep-linking cold into #/task/ENG-1 mounts the task's project board underneath the drawer.
+  const coldUi = { ...ui, route: 'home', sel: new Set() };
+  const initialParsed = applyParsedHashToUi(coldUi, prefs, data, '#/task/ENG-1', { initial: true });
+  assert.equal(initialParsed.preserveRoute, true);
+  assert.equal(coldUi.route, 'project');
+  assert.equal(coldUi.params.id, 'ENG');
+  assert.equal(coldUi.drawer, 'old');
+
+  // Navigating forward/back over hashchange between #/home -> #/task/ENG-1 -> #/task/ENG-2 -> #/home preserves Mission Control underneath.
+  ui.drawer = 'old';
+  ui.specEdit = { id: 'old', value: 'draft' };
+  applyParsedHashToUi(ui, prefs, data, '#/task/ENG-2', { fromHash: true });
+  assert.equal(ui.route, 'home');
+  assert.equal(ui.drawer, 'recent');
+  assert.equal(ui.specEdit, null);
+
+  applyParsedHashToUi(ui, prefs, data, '#/home', { fromHash: true });
+  assert.equal(ui.route, 'home');
+  assert.equal(ui.drawer, null);
+  assert.equal(parseRouteHash('#/task/ENG-1', data).drawer, 'old');
 });

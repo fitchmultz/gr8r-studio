@@ -5,7 +5,7 @@ import { MOD, TODAY, ago, diffD, esc, parse, relDate } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { specHtml, executionHtml } from '../components/spec-reader.js';
 import { markdownToHtml } from '../core/markdown.js';
-import { needsPill, soloAssignee } from '../ui/execution.js';
+import { needsPill, prLink, soloAssignee } from '../ui/execution.js';
 import { isClosedStatus } from '../core/constants.js';
 import { D, S, childrenOf, commentsOf, isOver, mem, pColor, proj, task } from '../core/store.js';
 import { FT, agentBadge, av, filePrev, fileType, progBar, stIcon } from '../ui/helpers.js';
@@ -75,7 +75,7 @@ export function drawerHtml(t) {
         : `
       ${t.status === 'done' ? `<div class="alert ok" style="margin-bottom:12px">${ic('circle-check', 15)}<span>Completed ${t.completedAt ? ago(t.completedAt) : ''}. <button class="link" data-a="toggleDone" data-id="${esc(t.id)}">Reopen task</button></span></div>` : t.status === 'canceled' ? `<div class="alert" style="margin-bottom:12px">${ic('circle-slash', 15)}<span>Canceled ${t.canceledAt ? ago(t.canceledAt) : ''}. <button class="link" data-a="toggleDone" data-id="${esc(t.id)}">Reopen task</button></span></div>` : isOver(t) ? `<div class="alert danger" style="margin-bottom:12px">${ic('clock-alert', 15)}<span>Overdue by ${-diffD(parse(t.due), TODAY)} day${-diffD(parse(t.due), TODAY) > 1 ? 's' : ''}. <button class="link" data-a="pop" data-pop="date" data-field="due" data-id="${esc(t.id)}">Reschedule</button></span></div>` : ''}
       <textarea class="ttl-edit" id="d-title" rows="1" data-autosize data-blur="commitDrawerTitle" data-key-enter="blur" data-id="${esc(t.id)}" aria-label="Task title">${esc(t.title)}</textarea>
-      <div class="reader-meta"><div>${cellStatus(t)}${cellPrio(t)}${cellProject(t)}${cellLabels(t)}</div><div>
+      <div class="reader-meta"><div>${cellStatus(t)}${(t.prs || []).map(pr => prLink(pr)).join('')}${cellPrio(t)}${cellProject(t)}${cellLabels(t)}</div><div>
         <button class="pillbtn" data-a="pop" data-pop="parent" data-id="${esc(t.id)}">${ic('corner-left-up', 13)}${esc(parentTask?.key || 'Parent')}</button>${cellDue(t)}
         <button class="pillbtn" data-a="pop" data-pop="estimate" data-id="${esc(t.id)}">${ic('timer', 13)}${esc(t.estimate || 'Estimate')}</button>
         <button class="pillbtn" data-a="pop" data-pop="deps" data-id="${esc(t.id)}">${ic('git-branch', 13)}Dependencies</button></div></div>
