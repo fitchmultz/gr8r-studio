@@ -67,8 +67,8 @@ import { applyHashRoute, go, render, syncHashToState } from './shell/render.js';
     l.setAttribute('aria-live', 'polite');
     document.body.appendChild(l);
   }
-  applyHashRoute({ initial: true });
-  syncHashToState(true);
+  const parsed = applyHashRoute({ initial: true });
+  if (!parsed.unresolved) syncHashToState(true);
   S.ui.loading = cold;
   render();
   initSync();

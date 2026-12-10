@@ -256,7 +256,13 @@ test('task drawer hash routing pushes #/task/<key> and restores the underlying p
   assert.equal(buildRouteHash(ui.route, ui.params, 'old', data), '#/task/ENG-1');
   assert.equal(buildRouteHash(ui.route, ui.params, null, data), '#/home');
 
-  // Deep-linking cold into #/task/ENG-1 mounts the task's project board underneath the drawer with depth 0.
+  // Cold boot before workspace sync finishes returns unresolved=true so startup leaves location.hash untouched until sync adopts state.
+  const emptyColdData = { projects: [], tasks: [], projOrder: [], docs: [], members: [] };
+  const unresolvedCold = applyParsedHashToUi({ ...ui, sel: new Set() }, prefs, emptyColdData, '#/task/ENG-1', { initial: true });
+  assert.equal(unresolvedCold.unresolved, true);
+  assert.equal(unresolvedCold.route, '404');
+
+  // Deep-linking cold into #/task/ENG-1 once workspace state is present mounts the task's project board underneath the drawer with depth 0.
   const coldUi = { ...ui, route: 'home', sel: new Set() };
   const initialParsed = applyParsedHashToUi(coldUi, prefs, data, '#/task/ENG-1', { initial: true });
   assert.equal(initialParsed.preserveRoute, true);
