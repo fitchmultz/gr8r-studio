@@ -1,6 +1,6 @@
 import { ago, esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
-import { isClaimActive, projectLastAt } from '../core/domain.js';
+import { isClaimActive, isTaskPrUrl, projectLastAt } from '../core/domain.js';
 import { D, S } from '../core/store.js';
 import { agentBadge, stIcon } from './helpers.js';
 import { resolveActiveFilter } from '../features/mission-control.js';
@@ -18,9 +18,7 @@ export function prLink(pr, detailed = false) {
   const label = `${(pr.repo || '').split('/').pop()}#${pr.number}`;
   const body = `${ic(state === 'merged' ? 'git-merge' : 'git-pull-request', 12)}${esc(label)}${detailed ? ` · ${esc(state)}` : ''}`;
   const attrs = `class="exec-pill pr-link" data-state="${esc(state)}" title="${esc(pr.title || label)} (${esc(state)})"`;
-  return /^https?:\/\/\S+$/i.test(pr.url || '')
-    ? `<a ${attrs} href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer">${body}</a>`
-    : `<span ${attrs}>${body}</span>`;
+  return isTaskPrUrl(pr.url) ? `<a ${attrs} href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer">${body}</a>` : `<span ${attrs}>${body}</span>`;
 }
 export function taskSignals(t) {
   const needs = t.hasNeedsOwner || D().notifs.some(n => n.task === t.id && n.type === 'blocker' && !n.read);

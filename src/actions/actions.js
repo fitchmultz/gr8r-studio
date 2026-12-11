@@ -230,14 +230,14 @@ A.setPref = el => {
 };
 
 /* ---------- popovers ---------- */
-A.pop = el => {
+A.pop = (el, e) => {
   const d = el.dataset;
   const p = S.ui.pop;
   if (p && p.type === d.pop && p.id === d.id && p.key === d.key && p.i == (d.i != null ? +d.i : undefined) && p.field === d.field) {
     closePop();
     return;
   }
-  openPop(el);
+  openPop(el, e);
 };
 A.ctxBtn = el => {
   const r = el.getBoundingClientRect();
