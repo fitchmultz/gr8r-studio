@@ -214,6 +214,7 @@ test('native gr8r failures reject through codemode and report which batch change
     },
     on() {},
     getAllTools: () => [tool],
+    getPendingNamespaces: () => [],
   });
   let partial;
   const script = await codemode.execute(
