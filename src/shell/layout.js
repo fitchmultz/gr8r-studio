@@ -5,7 +5,7 @@ import { projectWork, recentProject } from '../features/mission-control.js';
 import { pageShipped } from '../pages/shipped.js';
 import { D, S, pColor, proj, unreadNotifCount } from '../core/store.js';
 import { av } from '../ui/helpers.js';
-import { ROUTE_NAMES } from './render.js';
+import { ROUTE_NAMES } from './router.js';
 import { skeleton } from './skeletons.js';
 import { pageHome } from '../pages/home.js';
 import { pageOverview } from '../pages/overview.js';
@@ -60,7 +60,7 @@ export function renderPage() {
 
       archive: pageArchive,
     };
-    return (P[r] || page404)();
+    return (Object.hasOwn(P, r) ? P[r] : page404)();
   } catch (e) {
     console.error(e);
     return stateFailed();
@@ -135,7 +135,7 @@ export function crumbs() {
       );
   } else if (r === 'settings') {
     out.push(c('Settings', '', true));
-  } else out.push(c(ROUTE_NAMES[r] || 'Not found', '', true));
+  } else out.push(c(Object.hasOwn(ROUTE_NAMES, r) ? ROUTE_NAMES[r] : 'Not found', '', true));
   return out.join('<span class="sep">/</span>');
 }
 export function renderTopbar() {

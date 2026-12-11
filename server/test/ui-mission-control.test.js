@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { seed } from '../../src/data/seed.js';
 import { VIEW_GROUP_OPTIONS, VIEW_SORT_OPTIONS, sortableColumnField } from '../../src/core/constants.js';
-import { createDefaultState, validateWorkspaceImport } from '../../src/core/domain.js';
+import { createDefaultState, isTaskPrUrl, validateWorkspaceImport } from '../../src/core/domain.js';
 import {
   activeHiddenMissionProjectIds,
   boardColumn,
@@ -14,7 +14,17 @@ import {
   resolveActiveFilter,
   toggleHiddenMissionProject,
 } from '../../src/features/mission-control.js';
-import { applyParsedHashToUi, buildHistoryState, buildRouteHash, parseRouteHash } from '../../src/shell/router.js';
+import { focusPopover, positionPopover, watchPopoverViewport } from '../../src/overlays/popover-interaction.js';
+import {
+  applyParsedHashToUi,
+  buildHistoryState,
+  buildRouteHash,
+  dismissDrawerInHistory,
+  isValidUnderlyingRoute,
+  navigatePageRoute,
+  parseRouteHash,
+  syncRouteHistory,
+} from '../../src/shell/router.js';
 
 function workspace() {
   const data = seed();
@@ -232,88 +242,246 @@ test('Done column shows latest completions first unless an explicit sort was app
   );
 });
 
-test('task drawer hash routing pushes #/task/<key> and restores the underlying page on browser Back and Forward', () => {
-  const data = workspace();
-  data.tasks[0].key = 'ENG-1';
-  data.tasks[1].key = 'ENG-2';
+test('cross-project task drill-down restores the exact underlying project tab on Back and Forward', t => {
+  const { data, ui, location, history, load, open } = taskHistory(t, '#/project/gs/table');
   data.tasks[8].key = 'FIN-1';
-  const ui = {
-    route: 'home',
-    params: {},
-    drawer: null,
-    drawerFull: false,
-    drawerHistoryDepth: 0,
-    specEdit: null,
-    subOpen: null,
-    mnav: false,
-    pop: null,
-    palette: null,
-    modals: [],
-    sel: new Set(),
-  };
-  const prefs = { home: 'home', openTasks: 'drawer' };
+  load();
+  open('old');
+  open('money');
+  assert.equal(location.hash, '#/task/FIN-1');
+  assert.equal(ui.drawerHistoryDepth, 2);
+  ui.specEdit = { id: 'money', value: 'draft' };
 
-  assert.equal(buildRouteHash(ui.route, ui.params, 'old', data), '#/task/ENG-1');
-  assert.equal(buildRouteHash(ui.route, ui.params, null, data), '#/home');
-
-  // Cold boot before workspace sync finishes returns unresolved=true so startup leaves location.hash untouched until sync adopts state.
-  const emptyColdData = { projects: [], tasks: [], projOrder: [], docs: [], members: [] };
-  const unresolvedCold = applyParsedHashToUi({ ...ui, sel: new Set() }, prefs, emptyColdData, '#/task/ENG-1', { initial: true });
-  assert.equal(unresolvedCold.unresolved, true);
-  assert.equal(unresolvedCold.route, '404');
-
-  // Deep-linking cold into #/task/ENG-1 once workspace state is present mounts the task's project board underneath the drawer with depth 0.
-  const coldUi = { ...ui, route: 'home', sel: new Set() };
-  const initialParsed = applyParsedHashToUi(coldUi, prefs, data, '#/task/ENG-1', { initial: true });
-  assert.equal(initialParsed.preserveRoute, true);
-  assert.equal(coldUi.route, 'project');
-  assert.equal(coldUi.params.id, 'ENG');
-  assert.equal(coldUi.params.tab, 'board');
-  assert.equal(coldUi.drawer, 'old');
-  assert.equal(coldUi.drawerHistoryDepth, 0);
-
-  // Opening a task (even a cross-project task!) from a non-board project tab (e.g. ENG table view)
-  // records underlyingRoute/underlyingParams in history.state so Back -> Forward restores the exact table view.
-  ui.route = 'project';
-  ui.params = { id: 'ENG', tab: 'table' };
-  const pushedState1 = buildHistoryState(ui.route, ui.params, 1);
-  const pushedState2 = buildHistoryState(ui.route, ui.params, 2);
-
-  ui.drawer = 'old';
-  ui.drawerHistoryDepth = 1;
-  ui.specEdit = { id: 'old', value: 'draft' };
-
-  // Chained drawer navigation to cross-project FIN-1 keeps ENG table underneath and depth 2
-  applyParsedHashToUi(ui, prefs, data, '#/task/FIN-1', { fromHash: true, historyState: pushedState2 });
+  history.go(-1);
+  assert.equal(location.hash, '#/task/GS-103');
+  assert.equal(ui.drawer, 'old');
+  assert.equal(ui.specEdit, null);
+  history.go(-1);
+  assert.equal(location.hash, '#/project/gs/table');
+  assert.equal(ui.drawer, null);
+  history.go(1);
+  history.go(1);
   assert.equal(ui.route, 'project');
   assert.deepEqual(ui.params, { id: 'ENG', tab: 'table' });
   assert.equal(ui.drawer, 'money');
   assert.equal(ui.drawerHistoryDepth, 2);
-  assert.equal(ui.specEdit, null);
+});
 
-  // Back twice returns to #/project/eng/table (depth 0, drawer closed)
-  applyParsedHashToUi(ui, prefs, data, '#/project/eng/table', {
-    fromHash: true,
-    historyState: buildHistoryState('project', { id: 'ENG', tab: 'table' }, 0),
+function taskHistory(t, hash) {
+  const data = workspace();
+  data.projects[0].key = 'GS';
+  data.tasks[0].key = 'GS-103';
+  data.tasks[1].key = 'GS-106';
+  const ui = { route: 'home', params: {} };
+  const prefs = { home: 'home', openTasks: 'drawer' };
+  const entries = [{ hash, state: null }];
+  let index = 0;
+  const location = {
+    get hash() {
+      return entries[index].hash;
+    },
+  };
+  const applyHash = opt => applyParsedHashToUi(ui, prefs, data, location.hash, { ...opt, historyState: entries[index].state });
+  const history = {
+    pushState(state, _, hash) {
+      entries.splice(++index, entries.length, { hash, state: structuredClone(state) });
+    },
+    replaceState(state, _, hash) {
+      entries[index] = { hash, state: structuredClone(state) };
+    },
+    go(offset) {
+      const next = index + offset;
+      assert.ok(next >= 0 && next < entries.length, `History index ${next} is out of range`);
+      index = next;
+      applyHash({ fromHash: true });
+    },
+  };
+  Object.assign(globalThis, { location, history });
+  t.after(() => {
+    delete globalThis.location;
+    delete globalThis.history;
   });
+  const load = () => {
+    assert.equal(!!applyHash({ initial: true }).unresolved, false);
+    syncRouteHistory(ui, data, { replace: true });
+  };
+  const open = id => {
+    ui.drawer = id;
+    syncRouteHistory(ui, data);
+  };
+  return { data, ui, location, history, entries, load, open, close: () => dismissDrawerInHistory(ui, data) };
+}
+
+test('cold task deep link seeds a page entry, Back visits each task, and Close skips both tasks', t => {
+  const { ui, location, history, entries, load, open, close } = taskHistory(t, '#/task/GS-103');
+  const unresolved = applyParsedHashToUi(ui, {}, { projects: [], tasks: [] }, location.hash, { initial: true });
+  assert.equal(unresolved.unresolved, true);
+  assert.equal(ui.route, '404');
+
+  load();
   assert.equal(ui.route, 'project');
-  assert.deepEqual(ui.params, { id: 'ENG', tab: 'table' });
+  assert.deepEqual(ui.params, { id: 'ENG', tab: 'board' });
+  assert.equal(ui.drawer, 'old');
+  assert.equal(ui.drawerHistoryDepth, 1);
+  load(); // Reloading an already managed entry must not duplicate it.
+  open('recent');
+  open('recent'); // Opening the same task twice must not add a step.
+  assert.deepEqual(
+    entries.map(e => e.hash),
+    ['#/project/gs', '#/task/GS-103', '#/task/GS-106'],
+  );
+  assert.equal(ui.drawerHistoryDepth, 2);
+
+  history.go(-1);
+  assert.equal(location.hash, '#/task/GS-103');
+  assert.equal(ui.drawer, 'old');
+  history.go(-1);
+  assert.equal(location.hash, '#/project/gs');
+  assert.equal(ui.drawer, null);
+  history.go(1);
+  history.go(1);
+  assert.equal(location.hash, '#/task/GS-106');
+  assert.equal(ui.drawer, 'recent');
+
+  assert.equal(close(), true);
+  assert.equal(location.hash, '#/project/gs');
+  assert.equal(ui.drawer, null);
+  assert.equal(ui.drawerHistoryDepth, 0);
+});
+
+test('desktop page navigation preserves the open drawer and its draft; Close lands on the new page', t => {
+  const { data, ui, location, history, load, open, close } = taskHistory(t, '#/home');
+  load();
+  open('old');
+  const draft = { id: 'old', value: 'unsaved specification' };
+  ui.specEdit = draft;
+
+  navigatePageRoute(ui, data, 'shipped', {}, { mobile: false, changed: true });
+  navigatePageRoute(ui, data, 'inbox', {}, { mobile: false, changed: true });
+  assert.equal(ui.route, 'inbox');
+  assert.equal(ui.drawer, 'old');
+  assert.equal(ui.specEdit, draft);
+  assert.equal(location.hash, '#/task/GS-103');
+
+  assert.equal(close(), true);
+  assert.equal(location.hash, '#/inbox');
+  assert.equal(ui.drawer, null);
+  history.go(1);
+  assert.equal(ui.route, 'inbox');
+  assert.equal(ui.drawer, 'old');
+
+  navigatePageRoute(ui, data, 'settings', { sec: 'appearance' }, { mobile: true, changed: true });
+  assert.equal(location.hash, '#/settings/appearance');
   assert.equal(ui.drawer, null);
   assert.equal(ui.drawerHistoryDepth, 0);
 
-  // Forward reopens #/task/ENG-1 over ENG table (NOT board!)
-  applyParsedHashToUi(ui, prefs, data, '#/task/ENG-1', { fromHash: true, historyState: pushedState1 });
-  assert.equal(ui.route, 'project');
-  assert.deepEqual(ui.params, { id: 'ENG', tab: 'table' });
-  assert.equal(ui.drawer, 'old');
-  assert.equal(ui.drawerHistoryDepth, 1);
+  open('old');
+  data.tasks = data.tasks.filter(task => task.id !== 'old');
+  navigatePageRoute(ui, data, 'home', {}, { mobile: false, changed: true });
+  assert.equal(location.hash, '#/home');
+  assert.equal(ui.drawer, null);
+});
 
-  // Forward again reopens cross-project #/task/FIN-1 still over ENG table!
-  applyParsedHashToUi(ui, prefs, data, '#/task/FIN-1', { fromHash: true, historyState: pushedState2 });
-  assert.equal(ui.route, 'project');
-  assert.deepEqual(ui.params, { id: 'ENG', tab: 'table' });
-  assert.equal(ui.drawer, 'money');
-  assert.equal(ui.drawerHistoryDepth, 2);
+test('prototype keys are neither routes nor trusted underlying history pages', () => {
+  const data = workspace();
+  data.tasks[0].key = 'ENG-1';
+  for (const key of ['constructor', '__proto__', 'toString']) {
+    assert.equal(parseRouteHash(`#/${key}`, data).route, '404');
+    assert.equal(buildRouteHash(key), '#/home');
+    assert.equal(isValidUnderlyingRoute(key, {}), false);
+    const ui = { route: 'home', params: {} };
+    applyParsedHashToUi(ui, {}, data, '#/task/ENG-1', { historyState: buildHistoryState(key, {}, 2) });
+    assert.equal(ui.route, 'project');
+    assert.equal(ui.drawerHistoryDepth, 0);
+  }
+  assert.equal(isValidUnderlyingRoute(['home'], {}), false);
+});
 
-  assert.equal(parseRouteHash('#/task/ENG-1', data).drawer, 'old');
+test('height-only and visual viewport resize keep the picker open and inside the visible area', () => {
+  const viewport = Object.assign(new EventTarget(), { innerWidth: 390, innerHeight: 844 });
+  const style = {
+    setProperty(name, value) {
+      this[name] = value;
+    },
+  };
+  const pop = {
+    style,
+    offsetWidth: 200,
+    get offsetHeight() {
+      return Math.min(370, parseFloat(style['--pop-available-height']));
+    },
+  };
+  const anchor = { x: 120, y: 520, top: 488 };
+  let closed = false;
+  const place = () => positionPopover(pop, anchor, viewport);
+  viewport.visualViewport = new EventTarget();
+  watchPopoverViewport(viewport, {
+    place,
+    close: () => {
+      closed = true;
+    },
+  });
+  place();
+  assert.equal(style.top, '114px');
+
+  viewport.innerHeight = 275;
+  viewport.dispatchEvent(new Event('resize'));
+  assert.equal(closed, false);
+  assert.equal(parseFloat(style.top) + pop.offsetHeight, 267);
+
+  Object.assign(viewport.visualViewport, { offsetTop: 30, height: 200 });
+  viewport.visualViewport.dispatchEvent(new Event('resize'));
+  assert.equal(style.top, '38px');
+  assert.equal(parseFloat(style.top) + pop.offsetHeight, 222);
+
+  viewport.innerWidth = 450;
+  viewport.dispatchEvent(new Event('resize'));
+  assert.equal(closed, true);
+});
+
+test('only touch activation skips picker search focus', () => {
+  let focused = 0;
+  const search = {
+    focus(options) {
+      assert.deepEqual(options, { preventScroll: true });
+      focused++;
+    },
+  };
+  const pop = { querySelector: selector => (selector === 'input[data-pop-q]' ? search : null) };
+  focusPopover(pop, { detail: 1, pointerType: 'touch' });
+  focusPopover(pop, { detail: 1, sourceCapabilities: { firesTouchEvents: true } });
+  assert.equal(focused, 0);
+  focusPopover(pop, { detail: 0, sourceCapabilities: { firesTouchEvents: true } });
+  focusPopover(pop, { detail: 1, pointerType: 'mouse' });
+  focusPopover(pop, { detail: 1, pointerType: 'pen' });
+  assert.equal(focused, 3);
+});
+
+test('workspace import normalizes PR lists and preserves only valid HTTP(S) link destinations', () => {
+  const state = createDefaultState();
+  state.data.tasks[0].prs = {};
+  state.data.tasks[1].prs = [
+    null,
+    { repo: { toString: null }, number: 1 },
+    { repo: 'owner/repo', number: '2', url: 'https://git.example.com/custom/2' },
+    { repo: 'owner/repo', number: 3, url: 'javascript:alert(1)' },
+    { repo: 'owner/repo', number: 4, url: 'https://[invalid' },
+    { repo: 'owner/repo', number: 5, url: 'http://git.example.com/custom/5' },
+  ];
+  delete state.data.tasks[2].prs;
+  const { tasks } = validateWorkspaceImport(state).data;
+  assert.deepEqual(tasks[0].prs, []);
+  assert.deepEqual(tasks[2].prs, []);
+  assert.deepEqual(state.data.tasks[0].prs, {});
+  assert.deepEqual(
+    tasks[1].prs.map(pr => [pr.number, pr.url]),
+    [
+      [2, 'https://git.example.com/custom/2'],
+      [3, 'https://github.com/owner/repo/pull/3'],
+      [4, 'https://github.com/owner/repo/pull/4'],
+      [5, 'http://git.example.com/custom/5'],
+    ],
+  );
+  assert.ok(tasks[1].prs.every(pr => isTaskPrUrl(pr.url)));
+  for (const url of ['javascript:alert(1)', 'data:text/plain,PR', 'https://[invalid', '//example.com']) assert.equal(isTaskPrUrl(url), false);
 });

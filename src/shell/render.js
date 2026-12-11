@@ -11,76 +11,47 @@ import { tlAfter } from '../views/timeline.js';
 import { renderLayer } from '../overlays/drawer.js';
 import { loadNeedsInbox } from '../features/needs-inbox.js';
 import { placePop } from '../overlays/popovers.js';
-import { ROUTE_ICONS, ROUTE_NAMES, applyParsedHashToUi, buildHistoryState, buildRouteHash as buildHash, parseRouteHash as parseHash } from './router.js';
-
-export { ROUTE_ICONS, ROUTE_NAMES };
+import {
+  ROUTE_NAMES,
+  applyParsedHashToUi,
+  buildRouteHash as buildHash,
+  dismissDrawerInHistory as dismissDrawer,
+  navigatePageRoute,
+  syncRouteHistory,
+} from './router.js';
 
 export function buildRouteHash(route, params = {}, drawerRef = null, data = D()) {
   return buildHash(route, params, drawerRef, data, S?.ui?.docSel);
 }
 
-export function parseRouteHash(hash, data = D()) {
-  return parseHash(hash, data);
-}
-
-export function consumeProgrammaticHash() {
-  return false;
-}
-
 export function syncHashToState(replace = false) {
-  const nextHash = buildRouteHash(S.ui.route, S.ui.params, S.ui.drawer);
-  if (!S.ui.drawer) S.ui.drawerHistoryDepth = 0;
-  const sameHash = location.hash === nextHash;
-  if (replace || sameHash) {
-    history.replaceState(buildHistoryState(S.ui.route, S.ui.params, S.ui.drawerHistoryDepth || 0), '', nextHash);
-    return;
-  }
-  if (S.ui.drawer) S.ui.drawerHistoryDepth = (S.ui.drawerHistoryDepth || 0) + 1;
-  history.pushState(buildHistoryState(S.ui.route, S.ui.params, S.ui.drawerHistoryDepth || 0), '', nextHash);
+  syncRouteHistory(S.ui, D(), { replace });
 }
 
 export function dismissDrawerInHistory() {
-  const depth = S.ui.drawerHistoryDepth || 0;
-  S.ui.drawer = null;
-  S.ui.specEdit = null;
-  S.ui.drawerFull = false;
-  S.ui.subOpen = null;
-  S.ui.drawerHistoryDepth = 0;
-  if (depth > 0) {
-    history.go(-depth);
-    return true;
-  }
-  syncHashToState(true);
-  return false;
+  return dismissDrawer(S.ui, D());
 }
 
 export function applyHashRoute(opt = {}) {
-  return applyParsedHashToUi(S.ui, S.prefs, D(), location.hash, { ...opt, historyState: history.state });
+  const parsed = applyParsedHashToUi(S.ui, S.prefs, D(), location.hash, { ...opt, historyState: history.state });
+  if (opt.fromHash && parsed.drawer && !S.ui.drawerHistoryDepth) syncHashToState(true);
+  return parsed;
 }
 
 export function go(route, params = {}, opt = {}) {
   const nextParams = { ...params };
   if (route === 'project' && !nextParams.tab) nextParams.tab = 'board';
-  if (!opt.back && !opt.fromHash) S.ui.history.push({ route: S.ui.route, params: S.ui.params });
+  if (!opt.back) S.ui.history.push({ route: S.ui.route, params: S.ui.params });
   const same = S.ui.route === route && JSON.stringify(S.ui.params) === JSON.stringify(nextParams);
-  S.ui.route = route;
-  S.ui.params = nextParams;
+  navigatePageRoute(S.ui, D(), route, nextParams, { mobile: matchMedia('(max-width: 640px)').matches, changed: !same });
   S.ui.mnav = false;
   S.ui.sel.clear();
   S.ui.pop = null;
   S.ui.composer = null;
   S.ui.editCell = null;
-  if (!opt.keepDrawer && S.ui.drawer) {
-    S.ui.drawer = null;
-    S.ui.drawerFull = false;
-    S.ui.specEdit = null;
-    S.ui.subOpen = null;
-  }
   // Pages render instantly; motion (not a fake wait) carries the transition.
-  clearTimeout(go._t);
   S.ui.loading = false;
   if (!same) fxSet(opt.tab ? { tab: true, tabs: true } : { route: true, tabs: true });
-  if (!opt.fromHash) syncHashToState(!!opt.replaceHash);
   render();
   const c = $('.content');
   if (c && !same) c.scrollTop = 0;
@@ -117,7 +88,7 @@ export function tryFocus(key) {
 }
 export function pageTitle() {
   const u = S.ui;
-  let t = ROUTE_NAMES[u.route] || 'Not found';
+  let t = Object.hasOwn(ROUTE_NAMES, u.route) ? ROUTE_NAMES[u.route] : 'Not found';
   if (u.route === 'project' && proj(u.params.id)) t = `${(PTABS.find(x => x[0] === u.params.tab) || [0, 'Saved view'])[1]} · ${proj(u.params.id).name}`;
   return `${t} · ${D().ws.name}`;
 }

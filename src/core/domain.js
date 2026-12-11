@@ -248,6 +248,7 @@ export function validateWorkspaceImport(raw) {
     t.labels = Array.isArray(t.labels) ? t.labels : [];
     t.deps = Array.isArray(t.deps) ? t.deps : [];
     t.attachments = Array.isArray(t.attachments) ? t.attachments : [];
+    t.prs = normalizeTaskPrLinks(t.prs);
   }
   for (const f of normalized.data.files) {
     if (f.type !== undefined && !FILE_TYPES.has(f.type)) {
@@ -1580,20 +1581,28 @@ function normalizeSubtaskInput(data, raw) {
   return out;
 }
 
+export function isTaskPrUrl(url) {
+  return typeof url === 'string' && /^https?:\/\/\S+$/i.test(url) && URL.canParse(url);
+}
+
+function normalizeTaskPrLinks(raw) {
+  return Array.isArray(raw) ? raw.map(normalizeTaskPrLink).filter(Boolean) : [];
+}
+
 export function normalizeTaskPrLink(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const repo = String(raw.repo ?? '').trim();
+  if (typeof raw?.repo !== 'string' || !['string', 'number'].includes(typeof raw.number)) return null;
+  const repo = raw.repo.trim();
   const number = Number(raw.number);
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0) return null;
-  const rawUrl = String(raw.url ?? '').trim();
-  const url = /^https?:\/\/\S+$/i.test(rawUrl) ? rawUrl : `https://github.com/${repo}/pull/${number}`;
+  const rawUrl = typeof raw.url === 'string' ? raw.url.trim() : '';
+  const url = isTaskPrUrl(rawUrl) ? rawUrl : `https://github.com/${repo}/pull/${number}`;
   const state = raw.merged || raw.state === 'merged' ? 'merged' : raw.state === 'closed' ? 'closed' : 'open';
   const out = {
     repo,
     number,
-    title: String(raw.title ?? '').trim(),
+    title: typeof raw.title === 'string' ? raw.title.trim() : '',
     url,
-    headRef: String(raw.headRef ?? '').trim(),
+    headRef: typeof raw.headRef === 'string' ? raw.headRef.trim() : '',
     state,
     draft: state === 'open' ? !!raw.draft : false,
     closing: raw.closing !== undefined ? !!raw.closing : true,
@@ -1689,7 +1698,7 @@ export function createTask(data, fields = {}, opts = {}) {
   const labels = fields.labels ? validateLabels(data, fields.labels) : [];
   const recur = validateRecur(fields.recur);
   const subtasks = Array.isArray(fields.subtasks) ? fields.subtasks.map(s => normalizeSubtaskInput(data, s)) : [];
-  const prs = Array.isArray(fields.prs) ? fields.prs.map(normalizeTaskPrLink).filter(Boolean) : [];
+  const prs = normalizeTaskPrLinks(fields.prs);
   const id = fields.id || uid('t');
   const candidate = { id, key: fields.key ?? findTask(data, id)?.key ?? id, project: p.id };
   const deps = fields.deps !== undefined ? resolveDepIds(data, p.id, fields.deps, candidate) : [];
@@ -1894,7 +1903,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
   }
   if (rawPatch.prs !== undefined) {
     if (!Array.isArray(rawPatch.prs)) throw new DomainError('prs must be an array');
-    patch.prs = rawPatch.prs.map(normalizeTaskPrLink).filter(Boolean);
+    patch.prs = normalizeTaskPrLinks(rawPatch.prs);
   }
   const resolvedDesc = resolveDescInput(rawPatch);
   if (resolvedDesc !== undefined) patch.descMd = resolvedDesc;

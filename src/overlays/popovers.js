@@ -10,8 +10,9 @@ import { FIELDS, viewOf } from '../shell/view-engine.js';
 import { TCOLS } from '../views/table.js';
 import { startOfWeek } from '../views/calendar.js';
 import { ctxMenu } from './context-menu.js';
+import { focusPopover, positionPopover } from './popover-interaction.js';
 
-export function openPop(el, extra = {}) {
+export function openPop(el, activation) {
   const r = el.getBoundingClientRect();
   const d = el.dataset;
   S.ui.popOpener = focusKey(el);
@@ -27,7 +28,6 @@ export function openPop(el, extra = {}) {
     top: r.top,
     w: r.width,
     q: '',
-    ...extra,
   };
   if (d.pop === 'date') {
     const tk = task(d.id);
@@ -35,30 +35,12 @@ export function openPop(el, extra = {}) {
     S.ui.pop.m = iso(cur ? parse(cur) : TODAY);
   }
   render();
-  const coarsePointer = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
-  if (coarsePointer) return;
-  setTimeout(() => {
-    const q = $('.pop input[data-pop-q]');
-    if (q) {
-      q.focus({ preventScroll: true });
-      return;
-    }
-    const first = $('.pop.floating .mi[aria-checked="true"]') || $('.pop.floating .mi, .pop.floating button, .pop.floating input');
-    first?.focus({ preventScroll: true });
-  }, 10);
+  focusPopover($('.pop.floating'), activation);
 }
 export function placePop() {
   const el = $('.pop.floating');
   const p = S.ui.pop;
-  if (!el || !p) return;
-  const w = el.offsetWidth,
-    h = el.offsetHeight;
-  let x = p.x,
-    y = p.y;
-  if (x + w > innerWidth - 8) x = Math.max(8, (p.right ? p.x : p.x + (p.w || 0)) - w);
-  if (y + h > innerHeight - 8) y = Math.max(8, (p.top != null ? p.top - 4 : p.y) - h);
-  el.style.left = x + 'px';
-  el.style.top = y + 'px';
+  if (el && p) positionPopover(el, p, window);
 }
 export function closePop() {
   if (S.ui.pop) {

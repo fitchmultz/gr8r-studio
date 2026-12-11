@@ -4,6 +4,8 @@
 import { $$ } from '../core/utils.js';
 import { S } from '../core/store.js';
 import { render } from '../shell/render.js';
+import { closePop, placePop } from '../overlays/popovers.js';
+import { watchPopoverViewport } from '../overlays/popover-interaction.js';
 import { A, BLUR, DBL, IN } from './actions.js';
 
 document.addEventListener(
@@ -82,15 +84,7 @@ document.addEventListener('mouseover', e => {
   $$('.pi.hl').forEach(x => x.classList.remove('hl'));
   el.classList.add('hl');
 });
-let lastViewportWidth = typeof innerWidth === 'number' ? innerWidth : 0;
-addEventListener('resize', () => {
-  const widthChanged = Math.abs(innerWidth - lastViewportWidth) > 1;
-  lastViewportWidth = innerWidth;
-  if (S.ui.pop && widthChanged) {
-    S.ui.pop = null;
-    render();
-  }
-});
+watchPopoverViewport(window, { place: placePop, close: closePop });
 try {
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
     if (S.prefs.theme === 'system') render();
