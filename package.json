@@ -41,9 +41,9 @@
     }
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.9.0",
-    "@earendil-works/pi-coding-agent": "1.9.0",
-    "@earendil-works/pi-schema": "1.9.0",
+    "@earendil-works/pi-ai": "1.9.1",
+    "@earendil-works/pi-coding-agent": "1.9.1",
+    "@earendil-works/pi-schema": "1.9.1",
     "@eslint/js": "^10.0.1",
     "eslint": "^10.14.0",
     "eslint-plugin-import-x": "4.19.0",
