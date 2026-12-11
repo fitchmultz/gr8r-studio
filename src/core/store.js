@@ -457,15 +457,12 @@ export function logAct(verb, t, extra = '') {
 }
 
 /* ---------- teams (workspace data, seeded on first use) ---------- */
-export const NO_TEAM = { id: '', name: 'No team', icon: 'users', c: '#8A867E', desc: '' };
-export function teamsList() {
+function teamsList() {
   return ensureTeams(D());
 }
 export function team(id) {
   return teamsList().find(t => t.id === id) || null;
 }
-export const TM = new Proxy({}, { get: (_, k) => team(k) || NO_TEAM });
-
 /* ---------- workspace labels ---------- */
 export function labelsList() {
   return ensureLabels(D());

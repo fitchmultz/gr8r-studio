@@ -63,7 +63,6 @@ export const PICONS = [
   'folder',
   'sparkles',
 ];
-export const ROLES = ['Owner', 'Admin', 'Member', 'Guest'];
 export const VIEW_FILTER_FIELD_KEYS = ['status', 'assignee', 'priority', 'due', 'project', 'labels', 'created', 'updated'];
 export const VIEW_SORT_OPTIONS = [
   ['manual', 'Manual', true],

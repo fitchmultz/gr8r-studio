@@ -42,8 +42,6 @@ import {
   deleteTasks as domainDeleteTasks,
   duplicateProject as domainDuplicateProject,
   duplicateTask as domainDuplicateTask,
-  makeProjectKey,
-  nextTaskKey,
   releaseTask as domainReleaseTask,
   removeSubtask as domainRemoveSubtask,
   toggleReaction as domainToggleReaction,
@@ -73,9 +71,6 @@ export const A = {},
 export { RECUR_DAYS };
 
 /* ---------- task mutations ---------- */
-export function nextKey(p) {
-  return nextTaskKey(D(), p);
-}
 export function createTask(f) {
   const t = domainCreateTask(D(), f, { by: D().me, allowUntitled: true });
   fxSet({ added: t.id });
@@ -1473,9 +1468,6 @@ A.pformSet = el => {
   }
   render();
 };
-export function makeKey(name) {
-  return makeProjectKey(D(), name);
-}
 export function createProject(f, tmplId) {
   const tm = TEMPLATES.find(t => t.id === tmplId);
   return domainCreateProject(D(), f, { by: D().me, starterTasks: tm?.tasks || [] });
