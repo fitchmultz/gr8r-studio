@@ -283,6 +283,9 @@ function taskHistory(t, hash) {
   };
   const applyHash = opt => applyParsedHashToUi(ui, prefs, data, location.hash, { ...opt, historyState: entries[index].state });
   const history = {
+    get state() {
+      return entries[index].state;
+    },
     pushState(state, _, hash) {
       entries.splice(++index, entries.length, { hash, state: structuredClone(state) });
     },
@@ -380,6 +383,31 @@ test('desktop page navigation preserves the open drawer and its draft; Close lan
   navigatePageRoute(ui, data, 'home', {}, { mobile: false, changed: true });
   assert.equal(location.hash, '#/home');
   assert.equal(ui.drawer, null);
+});
+
+test('closing a desktop task drawer keeps the document selected while it was open', t => {
+  const { data, ui, location, history, load, open, close } = taskHistory(t, '#/project/gs/docs/doc-a');
+  data.docs = [
+    { id: 'a', slug: 'doc-a', project: 'ENG' },
+    { id: 'b', slug: 'doc-b', project: 'ENG' },
+  ];
+  load();
+  assert.equal(ui.params.doc, 'a');
+  open('old');
+
+  ui.docSel.ENG = 'b';
+  ui.params = { ...ui.params, doc: 'b' };
+  syncRouteHistory(ui, data, { replace: true });
+  assert.equal(location.hash, '#/task/GS-103');
+  assert.equal(ui.drawer, 'old');
+
+  assert.equal(close(), true);
+  assert.equal(location.hash, '#/project/gs/docs/doc-b');
+  assert.equal(ui.params.doc, 'b');
+  assert.equal(ui.drawer, null);
+  history.go(1);
+  assert.equal(ui.params.doc, 'b');
+  assert.equal(ui.drawer, 'old');
 });
 
 test('prototype keys are neither routes nor trusted underlying history pages', () => {

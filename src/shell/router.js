@@ -116,6 +116,14 @@ export function syncRouteHistory(ui, data, { replace = false, pageChanged = fals
   const nextHash = buildRouteHash(route, params, drawer, data, docSel);
   let depth = drawer ? ui.drawerHistoryDepth || 0 : 0;
 
+  if (depth && !pageChanged) {
+    const { underlyingRoute, underlyingParams } = history.state || {};
+    // Compare explicit route params: the live document selection may already have changed.
+    pageChanged =
+      isValidUnderlyingRoute(underlyingRoute, underlyingParams) &&
+      buildRouteHash(route, params, null, data) !== buildRouteHash(underlyingRoute, underlyingParams, null, data);
+  }
+
   if (drawer && (pageChanged || (!depth && (replace || parseRouteHash(location.hash, data).preserveRoute)))) {
     // Keep a real page entry below the drawer. A cold task URL already occupies
     // the current entry; an in-app desktop navigation instead adds a new page.
