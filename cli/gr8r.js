@@ -300,6 +300,26 @@ export class Gr8rClient {
     return res.json;
   }
 
+  async *patchTasks(refs, patch) {
+    if (refs.length === 1) {
+      yield await this.request('PATCH', `/tasks/${encodeURIComponent(refs[0])}`, patch);
+      return;
+    }
+    try {
+      const { results } = await this.request('PATCH', '/tasks', { refs, patch });
+      yield* results;
+    } catch (err) {
+      const { results, failedRef } = err.payload ?? {};
+      if (failedRef !== undefined) {
+        yield* results;
+        err.message = `Stopped at ${failedRef}: ${err.message}`;
+      } else if (err.status === 404) {
+        err.message = 'Update the Gr8r server before changing multiple tasks.';
+      }
+      throw err;
+    }
+  }
+
   async markSubtasksDone(ref, targets, { all = false, onMarked, ...fields } = {}) {
     if (all === Boolean(targets?.length)) throw new Error('Pass either subtask targets or all, not both');
     const taskPath = `/tasks/${encodeURIComponent(ref)}`;
@@ -1602,23 +1622,18 @@ export async function runCli(argv, io = {}) {
         body.ifRev = rev;
       }
       const results = [];
-      for (const ref of refs) {
-        let res;
-        try {
-          res = await client.request('PATCH', `/tasks/${encodeURIComponent(ref)}`, body);
-        } catch (err) {
-          if (!results.length) throw err;
-          throw new Error(`Stopped at ${ref} after updating ${results.map(result => result.task.key).join(', ')}: ${err.message}`, { cause: err });
+      try {
+        for await (const res of client.patchTasks(refs, body)) {
+          results.push(res);
+          if (!opts.json) {
+            stdout(`Updated ${res.task.key} -> ${res.task.status}: ${res.task.title} [rev ${res.rev}]`);
+            if (res.spawned) stdout(`Spawned next occurrence ${res.spawned.key} (due ${res.spawned.due})`);
+            for (const t of res.unblocked || []) stdout(`Unblocked: ${t.key} (${t.title})`);
+          }
         }
-        results.push(res);
-        if (body.ifRev !== undefined) body.ifRev = res.rev;
-        if (!opts.json) {
-          stdout(`Updated ${res.task.key} -> ${res.task.status}: ${res.task.title} [rev ${res.rev}]`);
-          if (res.spawned) stdout(`Spawned next occurrence ${res.spawned.key} (due ${res.spawned.due})`);
-          for (const t of res.unblocked || []) stdout(`Unblocked: ${t.key} (${t.title})`);
-        }
+      } finally {
+        if (opts.json && results.length) outJson(refs.length === 1 ? results[0] : { rev: results.at(-1).rev, results });
       }
-      if (opts.json) return outJson(results.length === 1 ? results[0] : { rev: results.at(-1).rev, results });
       return 0;
     }
     if (sub === 'delete') {

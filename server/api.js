@@ -1,5 +1,6 @@
 /* Domain REST API for Gr8r Studio: atomic project, task, subtask, comment,
    activity, and search operations backed by src/core/domain.js. */
+import { setImmediate } from 'node:timers/promises';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
 import { blobRefCounts, normalizeBlobRef, sanitizeStateBlobs } from './blobs.js';
 import { FEED_PAGE_SIZE, MAX_FEED_PAGE_SIZE, compareFeedRows, liteState } from './store-sqlite.js';
@@ -52,7 +53,6 @@ import {
   requireDoc,
   requireProject,
   requireTask,
-  resolveDoc,
   resolveMember,
   resolveProject,
   resolveTask,
@@ -64,6 +64,7 @@ import {
   updateLabel,
   updateProject,
   updateSubtask,
+  upsertDoc,
 } from '../src/core/domain.js';
 
 function enrichComment(data, c) {
@@ -144,6 +145,65 @@ function commentWillPushNotif(data, taskAssignee, { by, agent, needsOwner, text 
   return data.notifPrefs?.push_comment !== false && taskAssignee === data.me;
 }
 
+function patchTask(req, data, targetBefore, body) {
+  const { comment: rawComment, sessionId: reqSessionId, ...patchBody } = body;
+  if (
+    reqSessionId !== undefined &&
+    (patchBody.commit !== undefined || patchBody.pr !== undefined || patchBody.verified !== undefined || patchBody.receipt !== undefined)
+  ) {
+    patchBody.sessionId = reqSessionId;
+  }
+  const hasComment = rawComment !== undefined;
+  if (hasComment && (typeof rawComment !== 'string' || !rawComment.trim())) {
+    throw new DomainError('Comment text cannot be empty', 400);
+  }
+  const by = resolveActor(data, body.by);
+  const agent = resolveRequestAgent(req, body);
+  const notifsBeforePatch = (data.notifs || []).length;
+  const trimmedComment = hasComment ? rawComment.trim() : '';
+  const closing = isClosedStatus(patchBody.status) && !isClosedStatus(targetBefore.status);
+  const blockedBefore = closing
+    ? queryTasks(data, { status: 'open' }).filter(t => {
+        const deps = openDepsOfTask(data, t);
+        return deps.length === 1 && deps[0].id === targetBefore.id;
+      })
+    : [];
+  const effectiveAssignee = hasComment && patchBody.assignee !== undefined ? resolveMember(data, patchBody.assignee) : (targetBefore.assignee ?? null);
+  const willCommentNotify = hasComment && commentWillPushNotif(data, effectiveAssignee, { by, agent, needsOwner: !!body.needsOwner, text: trimmedComment });
+  const out = applyTaskPatch(data, targetBefore, mapApiTaskInput(patchBody), {
+    by,
+    agent,
+    needsOwner: !!body.needsOwner,
+    sessionId: reqSessionId,
+    skipNeedsOwnerNotif: hasComment ? true : !!body.skipNeedsOwnerNotif,
+    skipStatusNotif: hasComment ? Boolean(body.skipStatusNotif || willCommentNotify) : !!body.skipStatusNotif,
+    ...(hasComment ? { comment: trimmedComment, snippet: trimmedComment } : {}),
+  });
+  const addedNotifs = (data.notifs || []).slice(0, (data.notifs || []).length - notifsBeforePatch);
+  const statusFoldedComment =
+    hasComment && addedNotifs.some(n => n.task === out.task.id && n.type === 'update' && n.snippet === trimmedComment.replace(/\s+/g, ' ').trim());
+  const comment = hasComment
+    ? enrichComment(
+        data,
+        addComment(data, out.task, rawComment, {
+          by,
+          agent,
+          needsOwner: !!body.needsOwner,
+          skipNotif: statusFoldedComment && !body.needsOwner && !mentionsWorkspaceOwner(data, rawComment),
+        }),
+      )
+    : undefined;
+  const unblocked = blockedBefore
+    .filter(t => !t.archived && !isClosedStatus(t.status) && !openDepsOfTask(data, t).length)
+    .map(({ key, title }) => ({ key, title }));
+  return {
+    task: formatTaskForApi(data, out.task),
+    spawned: out.spawned ? formatTaskForApi(data, out.spawned) : null,
+    ...(comment ? { comment } : {}),
+    ...(unblocked.length ? { unblocked } : {}),
+  };
+}
+
 function parseJsonBody(raw) {
   if (!raw || !raw.trim()) return {};
   try {
@@ -178,16 +238,18 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
     return { rev: cur.rev, initialized: !!cur.state, state: cur.state ? { ...cur.state, data: { ...cur.state.data } } : createDefaultState() };
   };
 
-  const mutate = async fn => {
-    const body = parseJsonBody(await readBody(req));
+  const mutationBase = (body, progress) => {
     const cur = getStore();
     if (body.ifRev !== undefined) {
       if (!Number.isInteger(body.ifRev)) throw new DomainError('ifRev must be an integer', 400);
       if (body.ifRev !== cur.rev) {
-        send(res, 409, { error: 'conflict', rev: cur.rev });
+        send(res, 409, { error: 'conflict', rev: cur.rev, ...progress });
         return null;
       }
     }
+    return cur;
+  };
+  const commitMutation = (cur, body, fn) => {
     const draft = cur.state ? structuredClone(cur.state) : createDefaultState();
     const out = fn(draft.data, body, draft);
     if (out?.__unchanged && cur.state) {
@@ -197,6 +259,11 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
     }
     const committed = commitState(draft);
     return { rev: committed.rev, ...out };
+  };
+  const mutate = async fn => {
+    const body = parseJsonBody(await readBody(req));
+    const cur = mutationBase(body);
+    return cur && commitMutation(cur, body, fn);
   };
 
   try {
@@ -542,23 +609,8 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         const result = await mutate((data, body) => {
           const by = resolveActor(data, body.by);
           const agent = resolveRequestAgent(req, body);
-          const ref = body.doc ?? body.slug ?? body.title;
-          const existing = ref ? resolveDoc(data, ref, body.project ?? null) : null;
-          const fields = { ...body };
-          delete fields.doc;
-          if (existing) {
-            const updatable = ['title', 'slug', 'pinned', 'body', 'bodyMarkdown', 'appendBody'];
-            if (updatable.every(k => fields[k] === undefined)) {
-              throw new DomainError('No document changes supplied; send a field to update.', 400);
-            }
-            const updated = updateDoc(data, existing.id, fields, { project: body.project, by, agent });
-            return { created: false, doc: formatDocForApi(data, updated) };
-          }
-          if (!body.project || !body.title || !String(body.title).trim()) {
-            throw new DomainError(`Doc not found: ${ref}`, 404);
-          }
-          const created = createDoc(data, { ...fields, slug: fields.slug ?? body.doc }, { by, agent });
-          return { created: true, doc: formatDocForApi(data, created) };
+          const { created, doc } = upsertDoc(data, body, { by, agent });
+          return { created, doc: formatDocForApi(data, doc) };
         });
         if (result) send(res, result.created ? 201 : 200, result);
         return;
@@ -658,15 +710,43 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         if (result) send(res, 201, result);
         return;
       }
-      if (segments.length === 2 && segments[1] === 'claim-next' && method === 'POST') {
-        const body = parseJsonBody(await readBody(req));
-        const cur = getStore();
-        if (body.ifRev !== undefined) {
-          if (!Number.isInteger(body.ifRev)) throw new DomainError('ifRev must be an integer', 400);
-          if (body.ifRev !== cur.rev) {
-            return send(res, 409, { error: 'conflict', rev: cur.rev });
+      if (segments.length === 1 && method === 'PATCH') {
+        const { refs, patch } = parseJsonBody(await readBody(req));
+        if (!Array.isArray(refs) || !refs.length) throw new DomainError('refs must be a non-empty array');
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new DomainError('patch object is required');
+        const seen = new Set();
+        const moved = new Set();
+        const results = [];
+        for (const [index, ref] of refs.entries()) {
+          // Allow other requests and socket closures between items, never between resolution and commit.
+          if (index) await setImmediate();
+          if (res.destroyed || req.socket.destroyed) return;
+          try {
+            const cur = mutationBase(patch, { failedRef: ref, results });
+            if (!cur) return;
+            if (typeof ref !== 'string' || !ref.trim()) throw new DomainError('Task reference must be a non-empty string');
+            const current = cur.state?.data ?? createDefaultState().data;
+            // Current IDs and keys take precedence over aliases moved earlier in this batch.
+            if (moved.has(ref.trim().toUpperCase()) && !resolveTask(current, ref)) continue;
+            const task = requireTask(current, ref);
+            if (seen.has(task.id)) continue;
+            const result = commitMutation(cur, patch, data => patchTask(req, data, findTask(data, task.id), patch));
+            if (result.task.key !== task.key) moved.add(task.key.toUpperCase());
+            seen.add(result.task.id);
+            results.push(result);
+            if (patch.ifRev !== undefined) patch.ifRev = result.rev;
+          } catch (err) {
+            const known = err instanceof DomainError;
+            if (!known) console.error(err);
+            return send(res, known ? err.status : 500, { error: known ? err.message : 'internal', failedRef: ref, rev: getStore().rev, results });
           }
         }
+        return send(res, 200, { rev: getStore().rev, results });
+      }
+      if (segments.length === 2 && segments[1] === 'claim-next' && method === 'POST') {
+        const body = parseJsonBody(await readBody(req));
+        const cur = mutationBase(body);
+        if (!cur) return;
         const draft = cur.state ? structuredClone(cur.state) : createDefaultState();
         const by = resolveActor(draft.data, body.by);
         const agent = resolveRequestAgent(req, body);
@@ -703,67 +783,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
           return send(res, 200, { rev, task: formatTaskForApi(d, t), subIssues, comments, activity });
         }
         if (method === 'PATCH') {
-          const result = await mutate((data, body) => {
-            const { comment: rawComment, sessionId: reqSessionId, ...patchBody } = body;
-            if (
-              reqSessionId !== undefined &&
-              (patchBody.commit !== undefined || patchBody.pr !== undefined || patchBody.verified !== undefined || patchBody.receipt !== undefined)
-            ) {
-              patchBody.sessionId = reqSessionId;
-            }
-            const hasComment = rawComment !== undefined;
-            if (hasComment && (typeof rawComment !== 'string' || !rawComment.trim())) {
-              throw new DomainError('Comment text cannot be empty', 400);
-            }
-            const by = resolveActor(data, body.by);
-            const agent = resolveRequestAgent(req, body);
-            const notifsBeforePatch = (data.notifs || []).length;
-            const trimmedComment = hasComment ? rawComment.trim() : '';
-            const targetBefore = requireTask(data, ref);
-            const closing = isClosedStatus(patchBody.status) && !isClosedStatus(targetBefore.status);
-            const blockedBefore = closing
-              ? queryTasks(data, { status: 'open' }).filter(t => {
-                  const deps = openDepsOfTask(data, t);
-                  return deps.length === 1 && deps[0].id === targetBefore.id;
-                })
-              : [];
-            const effectiveAssignee =
-              hasComment && patchBody.assignee !== undefined ? resolveMember(data, patchBody.assignee) : (targetBefore.assignee ?? null);
-            const willCommentNotify =
-              hasComment && commentWillPushNotif(data, effectiveAssignee, { by, agent, needsOwner: !!body.needsOwner, text: trimmedComment });
-            const out = applyTaskPatch(data, ref, mapApiTaskInput(patchBody), {
-              by,
-              agent,
-              needsOwner: !!body.needsOwner,
-              sessionId: reqSessionId,
-              skipNeedsOwnerNotif: hasComment ? true : !!body.skipNeedsOwnerNotif,
-              skipStatusNotif: hasComment ? Boolean(body.skipStatusNotif || willCommentNotify) : !!body.skipStatusNotif,
-              ...(hasComment ? { comment: trimmedComment, snippet: trimmedComment } : {}),
-            });
-            const addedNotifs = (data.notifs || []).slice(0, (data.notifs || []).length - notifsBeforePatch);
-            const statusFoldedComment =
-              hasComment && addedNotifs.some(n => n.task === out.task.id && n.type === 'update' && n.snippet === trimmedComment.replace(/\s+/g, ' ').trim());
-            const comment = hasComment
-              ? enrichComment(
-                  data,
-                  addComment(data, out.task, rawComment, {
-                    by,
-                    agent,
-                    needsOwner: !!body.needsOwner,
-                    skipNotif: statusFoldedComment && !body.needsOwner && !mentionsWorkspaceOwner(data, rawComment),
-                  }),
-                )
-              : undefined;
-            const unblocked = blockedBefore
-              .filter(t => !t.archived && !isClosedStatus(t.status) && !openDepsOfTask(data, t).length)
-              .map(({ key, title }) => ({ key, title }));
-            return {
-              task: formatTaskForApi(data, out.task),
-              spawned: out.spawned ? formatTaskForApi(data, out.spawned) : null,
-              ...(comment ? { comment } : {}),
-              ...(unblocked.length ? { unblocked } : {}),
-            };
-          });
+          const result = await mutate((data, body) => patchTask(req, data, requireTask(data, ref), body));
           if (result) send(res, 200, result);
           return;
         }

@@ -213,8 +213,12 @@ async function executeAction(p, client, record) {
       ]);
     }
     case 'task_view': {
-      const views = [];
-      for (const ref of keys()) views.push(await get(taskPath(ref)));
+      const byId = new Map();
+      for (const ref of keys()) {
+        const view = await get(taskPath(ref));
+        byId.set(view.task.id, view);
+      }
+      const views = [...byId.values()];
       const fullText = views.map(formatTaskDetail).join('\n\n');
       return {
         ...list(views.at(-1).rev, 'Task details', lines(fullText)),
@@ -235,19 +239,19 @@ async function executeAction(p, client, record) {
     case 'task_update':
     case 'task_done':
     case 'task_cancel': {
-      const refs = keys();
       const status = action === 'task_done' ? 'done' : action === 'task_cancel' ? 'canceled' : p.status;
       const body = taskInput({ ...p, status }, client.sessionId);
       if (Object.values(body).every(value => value === undefined)) throw new Error('No task changes supplied; send a field to update.');
       const rows = [];
-      for (const ref of refs) {
-        const { rev, task, spawned, unblocked } = await write('PATCH', taskPath(ref), body);
+      let count = 0;
+      for await (const { rev, task, spawned, unblocked } of client.patchTasks(keys(), body)) {
         record(rev, task.key);
+        count++;
         rows.push(row(taskLine(task)));
         if (spawned) rows.push(row(`Spawned next occurrence ${taskLine(spawned)}`));
         for (const t of unblocked || []) rows.push(row(`Unblocked: ${t.key} (${short(t.title)})`));
       }
-      return { heading: `Updated ${refs.length} task${refs.length === 1 ? '' : 's'}.`, rows };
+      return { heading: `Updated ${count} task${count === 1 ? '' : 's'}.`, rows };
     }
     case 'task_claim':
     case 'task_release': {
@@ -306,13 +310,12 @@ async function executeAction(p, client, record) {
     }
     case 'doc_upsert': {
       if (!p.doc) requireText('project', p.project);
-      const ref = p.doc ?? p.slug ?? requireText('title', p.title);
       const body = { ...pick(p, ['title', 'slug', 'pinned']), bodyMarkdown: p.body };
       if (Object.values(body).every(value => value === undefined)) {
         throw new Error('No document changes supplied; send a field to update.');
       }
       if (!p.doc) body.title = requireText('title', p.title);
-      const { rev, doc, created } = await write('PUT', '/docs', { ...body, project: p.project, doc: p.doc ?? ref });
+      const { rev, doc, created } = await write('PUT', '/docs', { ...body, project: p.project, doc: p.doc });
       record(rev, doc.id);
       return { heading: `${created ? 'Created' : 'Updated'} doc ${doc.projectKey}/${doc.slug}: ${short(doc.title)} (rev ${rev}).` };
     }
@@ -398,7 +401,8 @@ export default function gr8rExtension(pi) {
               maxBytes: DEFAULT_MAX_BYTES - Buffer.byteLength(heading) - 2048,
             })
           : { content: '', truncated: false, outputLines: 0 };
-        const shown = candidate.slice(0, cut.outputLines);
+        // Pi counts physical lines, excluding an empty string or a final blank row.
+        const shown = cut.truncated ? candidate.slice(0, cut.outputLines) : candidate;
         const next = offset + shown.length;
         const truncated = cut.truncated;
         const page = !paged ? '' : shown.length ? ` [${offset + 1}-${next} of ${rows.length}]` : ` [End of ${rows.length}]`;

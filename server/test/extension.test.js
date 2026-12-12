@@ -192,6 +192,118 @@ test('native gr8r runs workspace actions against the server and attributes chang
   assert.match(searchPage2.text, /\[26-31 of 31\]/);
 });
 
+test('doc_upsert targets a normalized explicit slug, never a matching title', async t => {
+  const { client, call } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const upsert = fields => call({ action: 'doc_upsert', project: 'AA', ...fields });
+  const original = await upsert({ title: 'Release', slug: 'temporary', body: 'Original' });
+  const release = await upsert({ title: 'Final', slug: 'release', body: 'Published' });
+  assert.notDeepEqual(release.details.keys, original.details.keys);
+  const draft = await upsert({ title: 'Draft', slug: 'Deploy Notes' });
+  const edited = await upsert({ title: 'Revised', slug: 'Deploy Notes' });
+  assert.deepEqual(edited.details.keys, draft.details.keys);
+  const renamed = await upsert({ doc: 'temporary', slug: 'archive' });
+  assert.deepEqual(renamed.details.keys, original.details.keys);
+  assert.match((await call({ action: 'doc_view', doc: 'archive' })).text, /Original/);
+});
+
+test('document upserts enforce project scope for exact object IDs', async t => {
+  const { client } = await startWorkspace(t);
+  for (const key of ['AA', 'BB']) await client.request('POST', '/projects', { name: key, key });
+  const { doc, rev } = await client.request('POST', '/docs', { project: 'AA', title: 'Notes', body: 'Keep' });
+  const edit = { doc: { id: doc.id }, project: 'BB', body: 'Wrong project' };
+  await assert.rejects(client.request('PUT', '/docs', edit), { status: 404 });
+  await assert.rejects(client.request('PUT', '/docs', { ...edit, title: 'Rename' }), { status: 404 });
+  const saved = await client.request('GET', `/docs/${doc.id}`);
+  assert.equal(saved.rev, rev);
+  assert.equal(saved.doc.bodyMarkdown, 'Keep');
+  const updated = await client.request('PUT', '/docs', { ...edit, project: 'AA', body: 'Edited' });
+  assert.equal(updated.doc.id, doc.id);
+  assert.equal(updated.doc.bodyMarkdown, 'Edited');
+});
+
+test('invalid explicit slugs never select the generated doc fallback', async t => {
+  const { client, call, invoke } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const fields = { action: 'doc_upsert', project: 'AA', title: '!!!', body: 'Keep' };
+  const original = await call(fields);
+  for (const slug of ['!!!', '  ', '']) {
+    const result = await invoke({ ...fields, title: 'New', body: 'Overwrite', slug });
+    assert.equal(result.isError, true, `accepted slug ${JSON.stringify(slug)}`);
+    assert.match(result.content[0].text, /slug/);
+  }
+  await assert.rejects(client.request('PUT', '/docs', { doc: 'doc', slug: '---' }), { status: 400 });
+  const { docs, rev } = await client.request('GET', '/docs?project=AA');
+  assert.equal(rev, original.details.rev);
+  assert.deepEqual(
+    docs.map(d => [d.slug, d.bodyMarkdown]),
+    [['doc', 'Keep']],
+  );
+});
+
+test('task batches process a task once across ID, key and case aliases, including moves', async t => {
+  const { client, call } = await startWorkspace(t);
+  for (const key of ['AA', 'BB']) await client.request('POST', '/projects', { name: key, key });
+  const { task } = await client.request('POST', '/tasks', { project: 'AA', title: 'First' });
+  const keys = [task.id, task.key, task.key.toLowerCase()];
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  const result = await call({ action: 'task_update', keys, comment: 'Once', appendDescription: 'Once' });
+  assert.equal(requests.mock.callCount(), 1);
+  assert.deepEqual(requests.mock.calls[0].arguments.slice(0, 2), ['PATCH', '/tasks']);
+  assert.equal(result.details.count, 1);
+  assert.match(result.text, /Updated 1 task\./);
+  const updated = await client.request('GET', `/tasks/${task.id}`);
+  assert.equal(updated.comments.length, 1);
+  assert.equal(updated.task.descMarkdown, 'Once');
+  assert.equal((await call({ action: 'task_view', keys })).details.count, 1);
+  assert.deepEqual((await call({ action: 'task_update', keys, project: 'BB' })).details.keys, ['BB-201']);
+});
+
+test('an exact ID beats another task’s current or previous key, including before a batch failure', async t => {
+  const { client, call, invoke } = await startWorkspace(t);
+  for (const key of ['AA', 'BB']) await client.request('POST', '/projects', { name: key, key });
+  const { task: first } = await client.request('POST', '/tasks', { project: 'AA', title: 'First' });
+  const { task: second } = await client.request('POST', '/tasks', { project: 'AA', title: 'Second', id: first.key.toLowerCase() });
+  const keys = [first.id, second.id, first.key];
+  const expected = [first.key, second.key];
+  assert.deepEqual((await call({ action: 'task_view', keys })).details.keys, expected);
+  const partial = await invoke({ action: 'task_update', keys: [...keys, 'missing'], comment: 'Once' });
+  assert.equal(partial.isError, true);
+  assert.deepEqual(partial.details.keys, expected);
+  assert.equal(partial.details.count, 2);
+  for (const id of [first.id, second.id]) assert.equal((await client.request('GET', `/tasks/${id}`)).comments.length, 1);
+  const moved = await call({ action: 'task_update', keys, project: 'BB' });
+  assert.deepEqual(moved.details.keys, ['BB-201', 'BB-202']);
+});
+
+test('task and doc paging advances through blank lines and stops at the end', async t => {
+  const { client, call } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  await call({ action: 'task_create', project: 'AA', title: 'First', description: 'Description' });
+  const task = await call({ action: 'task_view', keys: ['AA-201'], limit: 1, offset: 3 });
+  assert.equal(task.structuredContent.nextOffset, 4);
+  const view = { action: 'doc_view', doc: 'notes', limit: 1 };
+  await call({ action: 'doc_upsert', project: 'AA', title: 'Notes', body: 'first\n\nnext\n' });
+  const blank = await call({ ...view, offset: 1 });
+  assert.equal(blank.structuredContent.nextOffset, 2);
+  assert.match((await call({ ...view, offset: blank.structuredContent.nextOffset })).text, /next/);
+  assert.equal((await call({ ...view, offset: 3 })).structuredContent.nextOffset, undefined);
+  await call({ action: 'doc_upsert', doc: 'notes', body: '' });
+  assert.equal((await call(view)).structuredContent.nextOffset, undefined);
+});
+
+test('a long committed prefix never hides the first batch error', async t => {
+  const { client, invoke } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const tasks = Array.from({ length: 65 }, (_, i) => ({ title: `Item ${i}` }));
+  const created = await client.request('POST', '/tasks', { project: 'AA', tasks });
+  const keys = created.tasks.map(task => task.key);
+  const partial = await invoke({ action: 'task_update', keys: [...keys, 'AA-999'], priority: 'high' });
+  assert.equal(partial.isError, true);
+  assert.deepEqual(partial.details.keys, keys);
+  assert.match(partial.content[0].text, /Stopped at AA-999: Task not found: AA-999\n65 change\(s\) applied: AA-201/);
+});
+
 test('native gr8r failures reject through codemode and report which batch changes applied', async t => {
   const { client, invoke, tool } = await startWorkspace(t);
   await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });

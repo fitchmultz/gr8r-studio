@@ -1703,6 +1703,11 @@ test('cross-project follow-ups, structured completion receipts, and comment edit
   assert.equal(followup.discoveredFrom, task.id);
   assert.equal(formatTaskForApi(data, followup).discoveredFromKey, task.key);
   assert.deepEqual(formatTaskForApi(data, task).spawnedTasks, [{ id: followup.id, key: followup.key, title: followup.title, status: 'todo' }]);
+  assert.throws(() => applyTaskPatch(data, followup, { discoveredFrom: 'OVR-999' }), /Task not found: OVR-999/);
+  assert.equal(followup.discoveredFrom, task.id);
+  const seq = target.seq;
+  assert.throws(() => createTask(data, { project: target.id, title: 'Bad ref', discoveredFrom: 'OVR-999' }), /Task not found: OVR-999/);
+  assert.equal(target.seq, seq);
   applyTaskPatch(data, followup, { discoveredFrom: null }, { now: FIXED_NOW + 1 });
   assert.deepEqual(formatTaskForApi(data, task).spawnedTasks, []);
   applyTaskPatch(data, followup, { discoveredFrom: task.id, receipt: { commit: 'abc123' } }, { now: FIXED_NOW + 2 });
@@ -1735,10 +1740,8 @@ test('cross-project follow-ups, structured completion receipts, and comment edit
     at: FIXED_NOW + 3.8,
   });
 
-  const started = performance.now();
-  const longUnmatched = markdownToHtml('int a = *p; int b = *q; '.repeat(4000));
+  const longUnmatched = renderWithinCpuBudget('int a = *p; int b = *q; '.repeat(4000), 150);
   assert.ok(longUnmatched.includes('int a = *p;'));
-  assert.ok(performance.now() - started < 150);
   const imported = createTask(
     data,
     { project: origin.id, title: 'Completed import', status: 'done', receipt: { summary: 'Preserve the supplied summary' }, comment: 'Other text' },
@@ -2040,10 +2043,18 @@ test('persisted attachment records and Markdown Project Docs round-trip, search,
   );
 });
 
+// Measure parser work, excluding time the test process spends waiting to be scheduled.
+function renderWithinCpuBudget(markdown, budgetMs) {
+  const start = process.cpuUsage();
+  const html = markdownToHtml(markdown);
+  const { user, system } = process.cpuUsage(start);
+  const elapsedMs = (user + system) / 1000;
+  assert.ok(elapsedMs < budgetMs, `Markdown used ${elapsedMs} ms CPU (budget: ${budgetMs} ms)`);
+  return html;
+}
+
 test('markdown stays linear on unmatched link parens and bounded on deep block nesting; legacy claims and agent PR sync preserve contracts', () => {
-  const t0 = performance.now();
-  const unclosedLinks = markdownToHtml('[x]('.repeat(40000));
-  assert.ok(performance.now() - t0 < 200);
+  const unclosedLinks = renderWithinCpuBudget('[x]('.repeat(40000), 200);
   assert.ok(unclosedLinks.includes('[x]('));
 
   assert.ok(markdownToHtml('> '.repeat(10000) + 'deep-quote').includes('deep-quote'));

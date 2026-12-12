@@ -7,6 +7,8 @@ import path from 'node:path';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { setImmediate } from 'node:timers';
+import { handleDomainApi } from '../api.js';
 import { startServer } from '../server.js';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -827,6 +829,56 @@ test('a failed disk write on a domain API mutation leaves in-memory state unchan
   } finally {
     fs.chmodSync(tmp, 0o700);
   }
+});
+
+async function interruptBatch(afterFirstCommit) {
+  const state = createDefaultState();
+  createProject(state.data, { key: 'AA', name: 'Alpha' });
+  const refs = ['First', 'Second'].map(title => createTask(state.data, { project: 'AA', title }).key);
+  let store = { state, rev: 0 };
+  const res = { destroyed: false };
+  const responses = [];
+  await handleDomainApi({
+    req: { method: 'PATCH', headers: {}, socket: { destroyed: false } },
+    res,
+    url: new URL('http://localhost/api/tasks'),
+    readBody: () => JSON.stringify({ refs, patch: { ifRev: 0, status: 'done' } }),
+    getStore: () => store,
+    commitState: draft => {
+      store = { state: draft, rev: store.rev + 1 };
+      if (store.rev === 1) setImmediate(() => afterFirstCommit(store, res));
+      return store;
+    },
+    send: (_, status, body) => responses.push({ status, body }),
+  });
+  assert.deepEqual(
+    store.state.data.tasks.filter(task => refs.includes(task.key)).map(task => task.status),
+    ['done', 'todo'],
+  );
+  return responses;
+}
+
+test('a competing write stops a guarded batch and reports its committed prefix', async () => {
+  const responses = await interruptBatch(store => {
+    store.rev++;
+  });
+  assert.equal(responses.length, 1);
+  const [{ status, body }] = responses;
+  assert.equal(status, 409);
+  assert.equal(body.error, 'conflict');
+  assert.equal(body.rev, 2);
+  assert.equal(body.failedRef, 'AA-202');
+  assert.deepEqual(
+    body.results.map(result => [result.task.key, result.rev]),
+    [['AA-201', 1]],
+  );
+});
+
+test('a disconnected batch stops before writing the remaining tasks', async () => {
+  const responses = await interruptBatch((_, res) => {
+    res.destroyed = true;
+  });
+  assert.deepEqual(responses, []);
 });
 
 test('streams revision events over GET /api/events for both domain mutations and /api/sync', async t => {
