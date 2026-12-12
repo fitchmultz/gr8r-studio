@@ -207,6 +207,25 @@ test('doc_upsert targets a normalized explicit slug, never a matching title', as
   assert.match((await call({ action: 'doc_view', doc: 'archive' })).text, /Original/);
 });
 
+test('invalid explicit slugs never select the generated doc fallback', async t => {
+  const { client, call, invoke } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const fields = { action: 'doc_upsert', project: 'AA', title: '!!!', body: 'Keep' };
+  const original = await call(fields);
+  for (const slug of ['!!!', '  ', '']) {
+    const result = await invoke({ ...fields, title: 'New', body: 'Overwrite', slug });
+    assert.equal(result.isError, true, `accepted slug ${JSON.stringify(slug)}`);
+    assert.match(result.content[0].text, /slug/);
+  }
+  await assert.rejects(client.request('PUT', '/docs', { doc: 'doc', slug: '---' }), { status: 400 });
+  const { docs, rev } = await client.request('GET', '/docs?project=AA');
+  assert.equal(rev, original.details.rev);
+  assert.deepEqual(
+    docs.map(d => [d.slug, d.bodyMarkdown]),
+    [['doc', 'Keep']],
+  );
+});
+
 test('task batches process a task once across ID, key and case aliases, including moves', async t => {
   const { client, call } = await startWorkspace(t);
   for (const key of ['AA', 'BB']) await client.request('POST', '/projects', { name: key, key });
@@ -220,6 +239,23 @@ test('task batches process a task once across ID, key and case aliases, includin
   assert.equal(updated.task.descMarkdown, 'Once');
   assert.equal((await call({ action: 'task_view', keys })).details.count, 1);
   assert.deepEqual((await call({ action: 'task_update', keys, project: 'BB' })).details.keys, ['BB-201']);
+});
+
+test('an exact ID beats another task’s current or previous key, including before a batch failure', async t => {
+  const { client, call, invoke } = await startWorkspace(t);
+  for (const key of ['AA', 'BB']) await client.request('POST', '/projects', { name: key, key });
+  const { task: first } = await client.request('POST', '/tasks', { project: 'AA', title: 'First' });
+  const { task: second } = await client.request('POST', '/tasks', { project: 'AA', title: 'Second', id: first.key.toLowerCase() });
+  const keys = [first.id, second.id, first.key];
+  const expected = [first.key, second.key];
+  assert.deepEqual((await call({ action: 'task_view', keys })).details.keys, expected);
+  const partial = await invoke({ action: 'task_update', keys: [...keys, 'missing'], comment: 'Once' });
+  assert.equal(partial.isError, true);
+  assert.deepEqual(partial.details.keys, expected);
+  assert.equal(partial.details.count, 2);
+  for (const id of [first.id, second.id]) assert.equal((await client.request('GET', `/tasks/${id}`)).comments.length, 1);
+  const moved = await call({ action: 'task_update', keys, project: 'BB' });
+  assert.deepEqual(moved.details.keys, ['BB-201', 'BB-202']);
 });
 
 test('task and doc paging advances through blank lines and stops at the end', async t => {

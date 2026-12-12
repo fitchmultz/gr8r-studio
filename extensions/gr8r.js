@@ -144,20 +144,6 @@ const row = (text, key) => ({ text, key });
 // Break up long lines so every page can advance, even for a single-line document.
 const lines = text => text.split(/\r?\n/).flatMap(line => (line.match(/.{1,8000}/gsu) || ['']).map(text => row(text)));
 
-// Learn aliases from each response without prefetching later tasks or changing partial-failure order.
-async function* taskBatch(refs, request) {
-  const ids = new Set();
-  const keys = new Set();
-  for (const ref of refs) {
-    if (ids.has(ref) || keys.has(ref.toUpperCase())) continue;
-    const result = await request(taskPath(ref));
-    ids.add(result.task.id);
-    keys.add(result.task.key.toUpperCase());
-    if (result.previousKey) keys.add(result.previousKey.toUpperCase());
-    yield result;
-  }
-}
-
 async function executeAction(p, client, record) {
   const { action } = p;
   const get = url => client.request('GET', url);
@@ -227,7 +213,12 @@ async function executeAction(p, client, record) {
       ]);
     }
     case 'task_view': {
-      const views = await Array.fromAsync(taskBatch(keys(), get));
+      const byId = new Map();
+      for (const ref of keys()) {
+        const view = await get(taskPath(ref));
+        byId.set(view.task.id, view);
+      }
+      const views = [...byId.values()];
       const fullText = views.map(formatTaskDetail).join('\n\n');
       return {
         ...list(views.at(-1).rev, 'Task details', lines(fullText)),
@@ -252,15 +243,18 @@ async function executeAction(p, client, record) {
       const body = taskInput({ ...p, status }, client.sessionId);
       if (Object.values(body).every(value => value === undefined)) throw new Error('No task changes supplied; send a field to update.');
       const rows = [];
-      let count = 0;
-      for await (const { rev, task, spawned, unblocked } of taskBatch(keys(), path => write('PATCH', path, body))) {
+      const processedTasks = [];
+      for (const ref of keys()) {
+        const patch = processedTasks.length ? { ...body, processedTasks } : body;
+        const { rev, task, previousKey, skipped, spawned, unblocked } = await write('PATCH', taskPath(ref), patch);
+        if (skipped) continue;
+        processedTasks.push({ id: task.id, previousKey });
         record(rev, task.key);
-        count++;
         rows.push(row(taskLine(task)));
         if (spawned) rows.push(row(`Spawned next occurrence ${taskLine(spawned)}`));
         for (const t of unblocked || []) rows.push(row(`Unblocked: ${t.key} (${short(t.title)})`));
       }
-      return { heading: `Updated ${count} task${count === 1 ? '' : 's'}.`, rows };
+      return { heading: `Updated ${processedTasks.length} task${processedTasks.length === 1 ? '' : 's'}.`, rows };
     }
     case 'task_claim':
     case 'task_release': {

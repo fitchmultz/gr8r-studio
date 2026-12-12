@@ -689,7 +689,15 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         }
         if (method === 'PATCH') {
           const result = await mutate((data, body) => {
-            const { comment: rawComment, sessionId: reqSessionId, ...patchBody } = body;
+            const { comment: rawComment, sessionId: reqSessionId, processedTasks = [], ...patchBody } = body;
+            // Resolve against this write's snapshot: an exact ID wins even over a key moved earlier in the batch.
+            if (!Array.isArray(processedTasks)) throw new DomainError('processedTasks must be an array');
+            const target = resolveTask(data, ref);
+            const skipped = target
+              ? processedTasks.some(t => t?.id === target.id)
+              : processedTasks.some(t => typeof t?.previousKey === 'string' && t.previousKey.toUpperCase() === ref.toUpperCase());
+            if (skipped) return { __unchanged: true, skipped };
+            const targetBefore = target ?? requireTask(data, ref);
             if (
               reqSessionId !== undefined &&
               (patchBody.commit !== undefined || patchBody.pr !== undefined || patchBody.verified !== undefined || patchBody.receipt !== undefined)
@@ -704,7 +712,6 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
             const agent = resolveRequestAgent(req, body);
             const notifsBeforePatch = (data.notifs || []).length;
             const trimmedComment = hasComment ? rawComment.trim() : '';
-            const targetBefore = requireTask(data, ref);
             const previousKey = targetBefore.key;
             const closing = isClosedStatus(patchBody.status) && !isClosedStatus(targetBefore.status);
             const blockedBefore = closing
@@ -717,7 +724,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
               hasComment && patchBody.assignee !== undefined ? resolveMember(data, patchBody.assignee) : (targetBefore.assignee ?? null);
             const willCommentNotify =
               hasComment && commentWillPushNotif(data, effectiveAssignee, { by, agent, needsOwner: !!body.needsOwner, text: trimmedComment });
-            const out = applyTaskPatch(data, ref, mapApiTaskInput(patchBody), {
+            const out = applyTaskPatch(data, targetBefore, mapApiTaskInput(patchBody), {
               by,
               agent,
               needsOwner: !!body.needsOwner,

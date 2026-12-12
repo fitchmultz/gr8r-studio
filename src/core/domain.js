@@ -1299,18 +1299,27 @@ export function deleteWorkspaceFile(data, fileId, opts = {}) {
   return removed;
 }
 
-export function slugifyDocSlug(raw) {
-  const base =
-    String(raw ?? '')
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'doc';
+function normalizedDocSlug(raw) {
+  const base = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
   return UNSAFE_OBJECT_IDS.has(base) ? `doc-${base}` : base;
 }
 
-function uniqueDocSlug(data, projectId, desired, excludeId = null) {
-  const safeBase = slugifyDocSlug(desired);
+export function slugifyDocSlug(raw) {
+  return normalizedDocSlug(raw) || 'doc';
+}
+
+function normalizeDocFields(fields) {
+  if (fields.slug === undefined) return fields;
+  const slug = typeof fields.slug === 'string' && normalizedDocSlug(fields.slug);
+  if (!slug) throw new DomainError('Document slug must contain a letter (a-z) or digit');
+  return { ...fields, slug };
+}
+
+function uniqueDocSlug(data, projectId, safeBase, excludeId = null) {
   const docs = (data.docs || []).filter(d => d.project === projectId && d.id !== excludeId);
   if (!docs.some(d => d.slug === safeBase)) return safeBase;
   let i = 2;
@@ -1341,7 +1350,7 @@ export function resolveDoc(data, ref, projectRef = null, { slugOnly = false } = 
   const scoped = projFilter ? docs.filter(d => d.project === projFilter) : docs;
   const byId = !slugOnly && scoped.find(d => d.id === s);
   if (byId) return byId;
-  const lower = slugOnly ? slugifyDocSlug(s) : s.toLowerCase();
+  const lower = s.toLowerCase();
   const slugMatches = scoped.filter(d => d.slug === lower);
   if (slugMatches.length === 1) return slugMatches[0];
   if (slugMatches.length > 1) {
@@ -1364,6 +1373,10 @@ export function requireDoc(data, ref, projectRef = null) {
 }
 
 export function createDoc(data, fields = {}, opts = {}) {
+  return insertDoc(data, normalizeDocFields(fields), opts);
+}
+
+function insertDoc(data, fields, opts) {
   const now = opts.now ?? Date.now();
   const by = opts.by !== undefined ? resolveMember(data, opts.by) || data.me : data.me;
   const agent = normalizeAgentName(opts.agent);
@@ -1374,7 +1387,7 @@ export function createDoc(data, fields = {}, opts = {}) {
   data.docs = Array.isArray(data.docs) ? data.docs : [];
   const rawId = fields.id ? String(fields.id).trim() : uid('doc');
   if (UNSAFE_OBJECT_IDS.has(rawId)) throw new DomainError(`Invalid doc id "${rawId}"`);
-  const slug = uniqueDocSlug(data, p.id, fields.slug ?? title);
+  const slug = uniqueDocSlug(data, p.id, fields.slug ?? slugifyDocSlug(title));
   const body = resolveDocBodyInput(fields) ?? '';
   const doc = {
     id: rawId,
@@ -1395,10 +1408,14 @@ export function createDoc(data, fields = {}, opts = {}) {
 }
 
 export function updateDoc(data, ref, patch = {}, opts = {}) {
+  const doc = requireDoc(data, ref, opts.project ?? patch.project);
+  return editDoc(data, doc, normalizeDocFields(patch), opts);
+}
+
+function editDoc(data, doc, patch, opts) {
   const now = opts.now ?? Date.now();
   const by = opts.by !== undefined ? resolveMember(data, opts.by) || data.me : data.me;
   const agent = normalizeAgentName(opts.agent);
-  const doc = requireDoc(data, ref, opts.project ?? patch.project);
   let changed = false;
   if (patch.title !== undefined) {
     const title = String(patch.title).trim();
@@ -1441,16 +1458,18 @@ export function updateDoc(data, ref, patch = {}, opts = {}) {
   return doc;
 }
 
-export function upsertDoc(data, { doc, ...fields }, opts = {}) {
+export function upsertDoc(data, input, opts = {}) {
+  const { doc, ...fields } = normalizeDocFields(input);
   const ref = doc ?? fields.slug ?? fields.title;
   const existing = resolveDoc(data, ref, fields.project, { slugOnly: doc == null && fields.slug != null });
   if (existing) {
     const updatable = ['title', 'slug', 'pinned', 'body', 'bodyMarkdown', 'appendBody'];
     if (updatable.every(k => fields[k] === undefined)) throw new DomainError('No document changes supplied; send a field to update.', 400);
-    return { created: false, doc: updateDoc(data, existing.id, fields, opts) };
+    return { created: false, doc: editDoc(data, existing, fields, opts) };
   }
   if (!fields.project || !String(fields.title ?? '').trim()) throw new DomainError(`Doc not found: ${ref}`, 404);
-  return { created: true, doc: createDoc(data, { ...fields, slug: fields.slug ?? doc }, opts) };
+  if (fields.slug === undefined && doc != null) fields.slug = slugifyDocSlug(doc);
+  return { created: true, doc: insertDoc(data, fields, opts) };
 }
 
 export function deleteDoc(data, ref, opts = {}) {
