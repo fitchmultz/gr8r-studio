@@ -1703,6 +1703,11 @@ test('cross-project follow-ups, structured completion receipts, and comment edit
   assert.equal(followup.discoveredFrom, task.id);
   assert.equal(formatTaskForApi(data, followup).discoveredFromKey, task.key);
   assert.deepEqual(formatTaskForApi(data, task).spawnedTasks, [{ id: followup.id, key: followup.key, title: followup.title, status: 'todo' }]);
+  assert.throws(() => applyTaskPatch(data, followup, { discoveredFrom: 'OVR-999' }), /Task not found: OVR-999/);
+  assert.equal(followup.discoveredFrom, task.id);
+  const seq = target.seq;
+  assert.throws(() => createTask(data, { project: target.id, title: 'Bad ref', discoveredFrom: 'OVR-999' }), /Task not found: OVR-999/);
+  assert.equal(target.seq, seq);
   applyTaskPatch(data, followup, { discoveredFrom: null }, { now: FIXED_NOW + 1 });
   assert.deepEqual(formatTaskForApi(data, task).spawnedTasks, []);
   applyTaskPatch(data, followup, { discoveredFrom: task.id, receipt: { commit: 'abc123' } }, { now: FIXED_NOW + 2 });

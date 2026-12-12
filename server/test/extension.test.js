@@ -192,6 +192,52 @@ test('native gr8r runs workspace actions against the server and attributes chang
   assert.match(searchPage2.text, /\[26-31 of 31\]/);
 });
 
+test('doc_upsert targets a normalized explicit slug, never a matching title', async t => {
+  const { client, call } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const upsert = fields => call({ action: 'doc_upsert', project: 'AA', ...fields });
+  const original = await upsert({ title: 'Release', slug: 'temporary', body: 'Original' });
+  const release = await upsert({ title: 'Final', slug: 'release', body: 'Published' });
+  assert.notDeepEqual(release.details.keys, original.details.keys);
+  const draft = await upsert({ title: 'Draft', slug: 'Deploy Notes' });
+  const edited = await upsert({ title: 'Revised', slug: 'Deploy Notes' });
+  assert.deepEqual(edited.details.keys, draft.details.keys);
+  const renamed = await upsert({ doc: 'temporary', slug: 'archive' });
+  assert.deepEqual(renamed.details.keys, original.details.keys);
+  assert.match((await call({ action: 'doc_view', doc: 'archive' })).text, /Original/);
+});
+
+test('task batches process a task once across ID, key and case aliases, including moves', async t => {
+  const { client, call } = await startWorkspace(t);
+  for (const key of ['AA', 'BB']) await client.request('POST', '/projects', { name: key, key });
+  const { task } = await client.request('POST', '/tasks', { project: 'AA', title: 'First' });
+  const keys = [task.id, task.key, task.key.toLowerCase()];
+  const result = await call({ action: 'task_update', keys, comment: 'Once', appendDescription: 'Once' });
+  assert.equal(result.details.count, 1);
+  assert.match(result.text, /Updated 1 task\./);
+  const updated = await client.request('GET', `/tasks/${task.id}`);
+  assert.equal(updated.comments.length, 1);
+  assert.equal(updated.task.descMarkdown, 'Once');
+  assert.equal((await call({ action: 'task_view', keys })).details.count, 1);
+  assert.deepEqual((await call({ action: 'task_update', keys, project: 'BB' })).details.keys, ['BB-201']);
+});
+
+test('task and doc paging advances through blank lines and stops at the end', async t => {
+  const { client, call } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  await call({ action: 'task_create', project: 'AA', title: 'First', description: 'Description' });
+  const task = await call({ action: 'task_view', keys: ['AA-201'], limit: 1, offset: 3 });
+  assert.equal(task.structuredContent.nextOffset, 4);
+  const view = { action: 'doc_view', doc: 'notes', limit: 1 };
+  await call({ action: 'doc_upsert', project: 'AA', title: 'Notes', body: 'first\n\nnext\n' });
+  const blank = await call({ ...view, offset: 1 });
+  assert.equal(blank.structuredContent.nextOffset, 2);
+  assert.match((await call({ ...view, offset: blank.structuredContent.nextOffset })).text, /next/);
+  assert.equal((await call({ ...view, offset: 3 })).structuredContent.nextOffset, undefined);
+  await call({ action: 'doc_upsert', doc: 'notes', body: '' });
+  assert.equal((await call(view)).structuredContent.nextOffset, undefined);
+});
+
 test('native gr8r failures reject through codemode and report which batch changes applied', async t => {
   const { client, invoke, tool } = await startWorkspace(t);
   await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });

@@ -52,7 +52,6 @@ import {
   requireDoc,
   requireProject,
   requireTask,
-  resolveDoc,
   resolveMember,
   resolveProject,
   resolveTask,
@@ -64,6 +63,7 @@ import {
   updateLabel,
   updateProject,
   updateSubtask,
+  upsertDoc,
 } from '../src/core/domain.js';
 
 function enrichComment(data, c) {
@@ -542,23 +542,8 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         const result = await mutate((data, body) => {
           const by = resolveActor(data, body.by);
           const agent = resolveRequestAgent(req, body);
-          const ref = body.doc ?? body.slug ?? body.title;
-          const existing = ref ? resolveDoc(data, ref, body.project ?? null) : null;
-          const fields = { ...body };
-          delete fields.doc;
-          if (existing) {
-            const updatable = ['title', 'slug', 'pinned', 'body', 'bodyMarkdown', 'appendBody'];
-            if (updatable.every(k => fields[k] === undefined)) {
-              throw new DomainError('No document changes supplied; send a field to update.', 400);
-            }
-            const updated = updateDoc(data, existing.id, fields, { project: body.project, by, agent });
-            return { created: false, doc: formatDocForApi(data, updated) };
-          }
-          if (!body.project || !body.title || !String(body.title).trim()) {
-            throw new DomainError(`Doc not found: ${ref}`, 404);
-          }
-          const created = createDoc(data, { ...fields, slug: fields.slug ?? body.doc }, { by, agent });
-          return { created: true, doc: formatDocForApi(data, created) };
+          const { created, doc } = upsertDoc(data, body, { by, agent });
+          return { created, doc: formatDocForApi(data, doc) };
         });
         if (result) send(res, result.created ? 201 : 200, result);
         return;
@@ -720,6 +705,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
             const notifsBeforePatch = (data.notifs || []).length;
             const trimmedComment = hasComment ? rawComment.trim() : '';
             const targetBefore = requireTask(data, ref);
+            const previousKey = targetBefore.key;
             const closing = isClosedStatus(patchBody.status) && !isClosedStatus(targetBefore.status);
             const blockedBefore = closing
               ? queryTasks(data, { status: 'open' }).filter(t => {
@@ -759,6 +745,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
               .map(({ key, title }) => ({ key, title }));
             return {
               task: formatTaskForApi(data, out.task),
+              ...(previousKey !== out.task.key ? { previousKey } : {}),
               spawned: out.spawned ? formatTaskForApi(data, out.spawned) : null,
               ...(comment ? { comment } : {}),
               ...(unblocked.length ? { unblocked } : {}),
