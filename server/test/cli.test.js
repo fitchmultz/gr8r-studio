@@ -162,6 +162,25 @@ async function startCliWorkspace(t) {
   return { dir, env, run, json: async (argv, options) => JSON.parse((await run([...argv, '--json'], options)).stdout) };
 }
 
+test('batch updates commit once per resolved task and preserve the guarded revision', async t => {
+  const { json, run } = await startCliWorkspace(t);
+  await json(['project', 'create', 'Alpha', '--key', 'AA']);
+  const { task } = await json(['task', 'create', 'First', '-p', 'AA']);
+  const { rev } = await json(['task', 'create', 'Second', '-p', 'AA']);
+  const args = ['task', 'update', task.id, task.key, 'AA-202', '--comment', 'Once', '--if-rev', String(rev)];
+  const updated = await json(args);
+  assert.equal(updated.rev, rev + 2);
+  assert.deepEqual(
+    updated.results.map(item => [item.rev, item.task.key]),
+    [
+      [rev + 1, 'AA-201'],
+      [rev + 2, 'AA-202'],
+    ],
+  );
+  await assert.rejects(run(args), /conflict/);
+  assert.equal((await json(['task', 'view', task.id])).comments.length, 1);
+});
+
 test('gr8r batches task views and changes, reports newly unblocked tasks, and records receipts', async t => {
   const { json, run, env } = await startCliWorkspace(t);
   const withSession = { env: { ...env, PI_SESSION_ID: '77f2d5c7-45a1-4bc6-b0af-89640bd02644', PI_SESSION_NAME: 'batch worker' } };

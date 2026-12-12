@@ -243,18 +243,15 @@ async function executeAction(p, client, record) {
       const body = taskInput({ ...p, status }, client.sessionId);
       if (Object.values(body).every(value => value === undefined)) throw new Error('No task changes supplied; send a field to update.');
       const rows = [];
-      const processedTasks = [];
-      for (const ref of keys()) {
-        const patch = processedTasks.length ? { ...body, processedTasks } : body;
-        const { rev, task, previousKey, skipped, spawned, unblocked } = await write('PATCH', taskPath(ref), patch);
-        if (skipped) continue;
-        processedTasks.push({ id: task.id, previousKey });
+      let count = 0;
+      for await (const { rev, task, spawned, unblocked } of client.patchTasks(keys(), body)) {
         record(rev, task.key);
+        count++;
         rows.push(row(taskLine(task)));
         if (spawned) rows.push(row(`Spawned next occurrence ${taskLine(spawned)}`));
         for (const t of unblocked || []) rows.push(row(`Unblocked: ${t.key} (${short(t.title)})`));
       }
-      return { heading: `Updated ${processedTasks.length} task${processedTasks.length === 1 ? '' : 's'}.`, rows };
+      return { heading: `Updated ${count} task${count === 1 ? '' : 's'}.`, rows };
     }
     case 'task_claim':
     case 'task_release': {

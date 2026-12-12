@@ -144,6 +144,65 @@ function commentWillPushNotif(data, taskAssignee, { by, agent, needsOwner, text 
   return data.notifPrefs?.push_comment !== false && taskAssignee === data.me;
 }
 
+function patchTask(req, data, targetBefore, body) {
+  const { comment: rawComment, sessionId: reqSessionId, ...patchBody } = body;
+  if (
+    reqSessionId !== undefined &&
+    (patchBody.commit !== undefined || patchBody.pr !== undefined || patchBody.verified !== undefined || patchBody.receipt !== undefined)
+  ) {
+    patchBody.sessionId = reqSessionId;
+  }
+  const hasComment = rawComment !== undefined;
+  if (hasComment && (typeof rawComment !== 'string' || !rawComment.trim())) {
+    throw new DomainError('Comment text cannot be empty', 400);
+  }
+  const by = resolveActor(data, body.by);
+  const agent = resolveRequestAgent(req, body);
+  const notifsBeforePatch = (data.notifs || []).length;
+  const trimmedComment = hasComment ? rawComment.trim() : '';
+  const closing = isClosedStatus(patchBody.status) && !isClosedStatus(targetBefore.status);
+  const blockedBefore = closing
+    ? queryTasks(data, { status: 'open' }).filter(t => {
+        const deps = openDepsOfTask(data, t);
+        return deps.length === 1 && deps[0].id === targetBefore.id;
+      })
+    : [];
+  const effectiveAssignee = hasComment && patchBody.assignee !== undefined ? resolveMember(data, patchBody.assignee) : (targetBefore.assignee ?? null);
+  const willCommentNotify = hasComment && commentWillPushNotif(data, effectiveAssignee, { by, agent, needsOwner: !!body.needsOwner, text: trimmedComment });
+  const out = applyTaskPatch(data, targetBefore, mapApiTaskInput(patchBody), {
+    by,
+    agent,
+    needsOwner: !!body.needsOwner,
+    sessionId: reqSessionId,
+    skipNeedsOwnerNotif: hasComment ? true : !!body.skipNeedsOwnerNotif,
+    skipStatusNotif: hasComment ? Boolean(body.skipStatusNotif || willCommentNotify) : !!body.skipStatusNotif,
+    ...(hasComment ? { comment: trimmedComment, snippet: trimmedComment } : {}),
+  });
+  const addedNotifs = (data.notifs || []).slice(0, (data.notifs || []).length - notifsBeforePatch);
+  const statusFoldedComment =
+    hasComment && addedNotifs.some(n => n.task === out.task.id && n.type === 'update' && n.snippet === trimmedComment.replace(/\s+/g, ' ').trim());
+  const comment = hasComment
+    ? enrichComment(
+        data,
+        addComment(data, out.task, rawComment, {
+          by,
+          agent,
+          needsOwner: !!body.needsOwner,
+          skipNotif: statusFoldedComment && !body.needsOwner && !mentionsWorkspaceOwner(data, rawComment),
+        }),
+      )
+    : undefined;
+  const unblocked = blockedBefore
+    .filter(t => !t.archived && !isClosedStatus(t.status) && !openDepsOfTask(data, t).length)
+    .map(({ key, title }) => ({ key, title }));
+  return {
+    task: formatTaskForApi(data, out.task),
+    spawned: out.spawned ? formatTaskForApi(data, out.spawned) : null,
+    ...(comment ? { comment } : {}),
+    ...(unblocked.length ? { unblocked } : {}),
+  };
+}
+
 function parseJsonBody(raw) {
   if (!raw || !raw.trim()) return {};
   try {
@@ -178,8 +237,8 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
     return { rev: cur.rev, initialized: !!cur.state, state: cur.state ? { ...cur.state, data: { ...cur.state.data } } : createDefaultState() };
   };
 
-  const mutate = async fn => {
-    const body = parseJsonBody(await readBody(req));
+  const mutate = async fn => commitMutation(parseJsonBody(await readBody(req)), fn);
+  const commitMutation = (body, fn) => {
     const cur = getStore();
     if (body.ifRev !== undefined) {
       if (!Number.isInteger(body.ifRev)) throw new DomainError('ifRev must be an integer', 400);
@@ -643,6 +702,39 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         if (result) send(res, 201, result);
         return;
       }
+      if (segments.length === 1 && method === 'PATCH') {
+        const { refs, patch } = parseJsonBody(await readBody(req));
+        if (!Array.isArray(refs) || !refs.length) throw new DomainError('refs must be a non-empty array');
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new DomainError('patch object is required');
+        const seen = new Set();
+        const moved = new Set();
+        const results = [];
+        for (const ref of refs) {
+          try {
+            const result = commitMutation(patch, data => {
+              if (typeof ref !== 'string' || !ref.trim()) throw new DomainError('Task reference must be a non-empty string');
+              const task = resolveTask(data, ref);
+              // Current IDs and keys take precedence over aliases moved earlier in this batch.
+              if (task ? seen.has(task.id) : moved.has(ref.trim().toUpperCase())) return { __unchanged: true };
+              const target = task ?? requireTask(data, ref);
+              const previousKey = target.key;
+              const updated = patchTask(req, data, target, patch);
+              if (target.key !== previousKey) moved.add(previousKey.toUpperCase());
+              return updated;
+            });
+            if (!result) return;
+            if (!result.task) continue;
+            seen.add(result.task.id);
+            results.push(result);
+            if (patch.ifRev !== undefined) patch.ifRev = result.rev;
+          } catch (err) {
+            const known = err instanceof DomainError;
+            if (!known) console.error(err);
+            return send(res, known ? err.status : 500, { error: known ? err.message : 'internal', failedRef: ref, rev: getStore().rev, results });
+          }
+        }
+        return send(res, 200, { rev: getStore().rev, results });
+      }
       if (segments.length === 2 && segments[1] === 'claim-next' && method === 'POST') {
         const body = parseJsonBody(await readBody(req));
         const cur = getStore();
@@ -688,76 +780,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
           return send(res, 200, { rev, task: formatTaskForApi(d, t), subIssues, comments, activity });
         }
         if (method === 'PATCH') {
-          const result = await mutate((data, body) => {
-            const { comment: rawComment, sessionId: reqSessionId, processedTasks = [], ...patchBody } = body;
-            // Resolve against this write's snapshot: an exact ID wins even over a key moved earlier in the batch.
-            if (!Array.isArray(processedTasks)) throw new DomainError('processedTasks must be an array');
-            const target = resolveTask(data, ref);
-            const skipped = target
-              ? processedTasks.some(t => t?.id === target.id)
-              : processedTasks.some(t => typeof t?.previousKey === 'string' && t.previousKey.toUpperCase() === ref.toUpperCase());
-            if (skipped) return { __unchanged: true, skipped };
-            const targetBefore = target ?? requireTask(data, ref);
-            if (
-              reqSessionId !== undefined &&
-              (patchBody.commit !== undefined || patchBody.pr !== undefined || patchBody.verified !== undefined || patchBody.receipt !== undefined)
-            ) {
-              patchBody.sessionId = reqSessionId;
-            }
-            const hasComment = rawComment !== undefined;
-            if (hasComment && (typeof rawComment !== 'string' || !rawComment.trim())) {
-              throw new DomainError('Comment text cannot be empty', 400);
-            }
-            const by = resolveActor(data, body.by);
-            const agent = resolveRequestAgent(req, body);
-            const notifsBeforePatch = (data.notifs || []).length;
-            const trimmedComment = hasComment ? rawComment.trim() : '';
-            const previousKey = targetBefore.key;
-            const closing = isClosedStatus(patchBody.status) && !isClosedStatus(targetBefore.status);
-            const blockedBefore = closing
-              ? queryTasks(data, { status: 'open' }).filter(t => {
-                  const deps = openDepsOfTask(data, t);
-                  return deps.length === 1 && deps[0].id === targetBefore.id;
-                })
-              : [];
-            const effectiveAssignee =
-              hasComment && patchBody.assignee !== undefined ? resolveMember(data, patchBody.assignee) : (targetBefore.assignee ?? null);
-            const willCommentNotify =
-              hasComment && commentWillPushNotif(data, effectiveAssignee, { by, agent, needsOwner: !!body.needsOwner, text: trimmedComment });
-            const out = applyTaskPatch(data, targetBefore, mapApiTaskInput(patchBody), {
-              by,
-              agent,
-              needsOwner: !!body.needsOwner,
-              sessionId: reqSessionId,
-              skipNeedsOwnerNotif: hasComment ? true : !!body.skipNeedsOwnerNotif,
-              skipStatusNotif: hasComment ? Boolean(body.skipStatusNotif || willCommentNotify) : !!body.skipStatusNotif,
-              ...(hasComment ? { comment: trimmedComment, snippet: trimmedComment } : {}),
-            });
-            const addedNotifs = (data.notifs || []).slice(0, (data.notifs || []).length - notifsBeforePatch);
-            const statusFoldedComment =
-              hasComment && addedNotifs.some(n => n.task === out.task.id && n.type === 'update' && n.snippet === trimmedComment.replace(/\s+/g, ' ').trim());
-            const comment = hasComment
-              ? enrichComment(
-                  data,
-                  addComment(data, out.task, rawComment, {
-                    by,
-                    agent,
-                    needsOwner: !!body.needsOwner,
-                    skipNotif: statusFoldedComment && !body.needsOwner && !mentionsWorkspaceOwner(data, rawComment),
-                  }),
-                )
-              : undefined;
-            const unblocked = blockedBefore
-              .filter(t => !t.archived && !isClosedStatus(t.status) && !openDepsOfTask(data, t).length)
-              .map(({ key, title }) => ({ key, title }));
-            return {
-              task: formatTaskForApi(data, out.task),
-              ...(previousKey !== out.task.key ? { previousKey } : {}),
-              spawned: out.spawned ? formatTaskForApi(data, out.spawned) : null,
-              ...(comment ? { comment } : {}),
-              ...(unblocked.length ? { unblocked } : {}),
-            };
-          });
+          const result = await mutate((data, body) => patchTask(req, data, requireTask(data, ref), body));
           if (result) send(res, 200, result);
           return;
         }

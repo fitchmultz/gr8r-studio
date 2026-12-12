@@ -231,7 +231,10 @@ test('task batches process a task once across ID, key and case aliases, includin
   for (const key of ['AA', 'BB']) await client.request('POST', '/projects', { name: key, key });
   const { task } = await client.request('POST', '/tasks', { project: 'AA', title: 'First' });
   const keys = [task.id, task.key, task.key.toLowerCase()];
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
   const result = await call({ action: 'task_update', keys, comment: 'Once', appendDescription: 'Once' });
+  assert.equal(requests.mock.callCount(), 1);
+  assert.deepEqual(requests.mock.calls[0].arguments.slice(0, 2), ['PATCH', '/tasks']);
   assert.equal(result.details.count, 1);
   assert.match(result.text, /Updated 1 task\./);
   const updated = await client.request('GET', `/tasks/${task.id}`);
