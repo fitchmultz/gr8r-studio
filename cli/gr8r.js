@@ -310,10 +310,10 @@ export class Gr8rClient {
       yield* results;
     } catch (err) {
       const { results, failedRef } = err.payload ?? {};
-      if (results?.length) {
+      if (failedRef !== undefined) {
         yield* results;
-        err.message = `Stopped at ${failedRef} after updating ${results.map(result => result.task.key).join(', ')}: ${err.message}`;
-      } else if (err.status === 404 && failedRef === undefined) {
+        err.message = `Stopped at ${failedRef}: ${err.message}`;
+      } else if (err.status === 404) {
         err.message = 'Update the Gr8r server before changing multiple tasks.';
       }
       throw err;
@@ -1622,15 +1622,18 @@ export async function runCli(argv, io = {}) {
         body.ifRev = rev;
       }
       const results = [];
-      for await (const res of client.patchTasks(refs, body)) {
-        results.push(res);
-        if (!opts.json) {
-          stdout(`Updated ${res.task.key} -> ${res.task.status}: ${res.task.title} [rev ${res.rev}]`);
-          if (res.spawned) stdout(`Spawned next occurrence ${res.spawned.key} (due ${res.spawned.due})`);
-          for (const t of res.unblocked || []) stdout(`Unblocked: ${t.key} (${t.title})`);
+      try {
+        for await (const res of client.patchTasks(refs, body)) {
+          results.push(res);
+          if (!opts.json) {
+            stdout(`Updated ${res.task.key} -> ${res.task.status}: ${res.task.title} [rev ${res.rev}]`);
+            if (res.spawned) stdout(`Spawned next occurrence ${res.spawned.key} (due ${res.spawned.due})`);
+            for (const t of res.unblocked || []) stdout(`Unblocked: ${t.key} (${t.title})`);
+          }
         }
+      } finally {
+        if (opts.json && results.length) outJson(refs.length === 1 ? results[0] : { rev: results.at(-1).rev, results });
       }
-      if (opts.json) return outJson(refs.length === 1 ? results[0] : { rev: results.at(-1).rev, results });
       return 0;
     }
     if (sub === 'delete') {

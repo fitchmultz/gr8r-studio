@@ -283,7 +283,15 @@ test('gr8r batches task views and changes, reports newly unblocked tasks, and re
   );
   assert.match(view.stdout, /Discovered from: AA-201/);
 
-  await assert.rejects(json(['task', 'update', 'AA-203', 'AA-999', 'AA-202', '--status', 'started']), /Stopped at AA-999 after updating AA-203/);
+  const output = [];
+  const args = ['task', 'update', 'AA-203', 'AA-999', 'AA-202', '--status', 'started', '--json'];
+  await assert.rejects(runCli(args, { env, stdout: line => output.push(line) }), {
+    message: 'Stopped at AA-999: Task not found: AA-999',
+  });
+  assert.deepEqual(
+    JSON.parse(output.join('\n')).results.map(result => result.task.key),
+    ['AA-203'],
+  );
   assert.deepEqual(
     (await json(['task', 'view', 'AA-203', 'AA-202'])).tasks.map(task => task.status),
     ['progress', 'canceled'],

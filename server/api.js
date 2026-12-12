@@ -1,5 +1,6 @@
 /* Domain REST API for Gr8r Studio: atomic project, task, subtask, comment,
    activity, and search operations backed by src/core/domain.js. */
+import { setImmediate } from 'node:timers/promises';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
 import { blobRefCounts, normalizeBlobRef, sanitizeStateBlobs } from './blobs.js';
 import { FEED_PAGE_SIZE, MAX_FEED_PAGE_SIZE, compareFeedRows, liteState } from './store-sqlite.js';
@@ -237,16 +238,18 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
     return { rev: cur.rev, initialized: !!cur.state, state: cur.state ? { ...cur.state, data: { ...cur.state.data } } : createDefaultState() };
   };
 
-  const mutate = async fn => commitMutation(parseJsonBody(await readBody(req)), fn);
-  const commitMutation = (body, fn) => {
+  const mutationBase = (body, progress) => {
     const cur = getStore();
     if (body.ifRev !== undefined) {
       if (!Number.isInteger(body.ifRev)) throw new DomainError('ifRev must be an integer', 400);
       if (body.ifRev !== cur.rev) {
-        send(res, 409, { error: 'conflict', rev: cur.rev });
+        send(res, 409, { error: 'conflict', rev: cur.rev, ...progress });
         return null;
       }
     }
+    return cur;
+  };
+  const commitMutation = (cur, body, fn) => {
     const draft = cur.state ? structuredClone(cur.state) : createDefaultState();
     const out = fn(draft.data, body, draft);
     if (out?.__unchanged && cur.state) {
@@ -256,6 +259,11 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
     }
     const committed = commitState(draft);
     return { rev: committed.rev, ...out };
+  };
+  const mutate = async fn => {
+    const body = parseJsonBody(await readBody(req));
+    const cur = mutationBase(body);
+    return cur && commitMutation(cur, body, fn);
   };
 
   try {
@@ -709,21 +717,21 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         const seen = new Set();
         const moved = new Set();
         const results = [];
-        for (const ref of refs) {
+        for (const [index, ref] of refs.entries()) {
+          // Allow other requests and socket closures between items, never between resolution and commit.
+          if (index) await setImmediate();
+          if (res.destroyed || req.socket.destroyed) return;
           try {
-            const result = commitMutation(patch, data => {
-              if (typeof ref !== 'string' || !ref.trim()) throw new DomainError('Task reference must be a non-empty string');
-              const task = resolveTask(data, ref);
-              // Current IDs and keys take precedence over aliases moved earlier in this batch.
-              if (task ? seen.has(task.id) : moved.has(ref.trim().toUpperCase())) return { __unchanged: true };
-              const target = task ?? requireTask(data, ref);
-              const previousKey = target.key;
-              const updated = patchTask(req, data, target, patch);
-              if (target.key !== previousKey) moved.add(previousKey.toUpperCase());
-              return updated;
-            });
-            if (!result) return;
-            if (!result.task) continue;
+            const cur = mutationBase(patch, { failedRef: ref, results });
+            if (!cur) return;
+            if (typeof ref !== 'string' || !ref.trim()) throw new DomainError('Task reference must be a non-empty string');
+            const current = cur.state?.data ?? createDefaultState().data;
+            // Current IDs and keys take precedence over aliases moved earlier in this batch.
+            if (moved.has(ref.trim().toUpperCase()) && !resolveTask(current, ref)) continue;
+            const task = requireTask(current, ref);
+            if (seen.has(task.id)) continue;
+            const result = commitMutation(cur, patch, data => patchTask(req, data, findTask(data, task.id), patch));
+            if (result.task.key !== task.key) moved.add(task.key.toUpperCase());
             seen.add(result.task.id);
             results.push(result);
             if (patch.ifRev !== undefined) patch.ifRev = result.rev;
@@ -737,13 +745,8 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
       }
       if (segments.length === 2 && segments[1] === 'claim-next' && method === 'POST') {
         const body = parseJsonBody(await readBody(req));
-        const cur = getStore();
-        if (body.ifRev !== undefined) {
-          if (!Number.isInteger(body.ifRev)) throw new DomainError('ifRev must be an integer', 400);
-          if (body.ifRev !== cur.rev) {
-            return send(res, 409, { error: 'conflict', rev: cur.rev });
-          }
-        }
+        const cur = mutationBase(body);
+        if (!cur) return;
         const draft = cur.state ? structuredClone(cur.state) : createDefaultState();
         const by = resolveActor(draft.data, body.by);
         const agent = resolveRequestAgent(req, body);

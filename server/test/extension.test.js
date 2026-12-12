@@ -277,6 +277,18 @@ test('task and doc paging advances through blank lines and stops at the end', as
   assert.equal((await call(view)).structuredContent.nextOffset, undefined);
 });
 
+test('a long committed prefix never hides the first batch error', async t => {
+  const { client, invoke } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const tasks = Array.from({ length: 65 }, (_, i) => ({ title: `Item ${i}` }));
+  const created = await client.request('POST', '/tasks', { project: 'AA', tasks });
+  const keys = created.tasks.map(task => task.key);
+  const partial = await invoke({ action: 'task_update', keys: [...keys, 'AA-999'], priority: 'high' });
+  assert.equal(partial.isError, true);
+  assert.deepEqual(partial.details.keys, keys);
+  assert.match(partial.content[0].text, /Stopped at AA-999: Task not found: AA-999\n65 change\(s\) applied: AA-201/);
+});
+
 test('native gr8r failures reject through codemode and report which batch changes applied', async t => {
   const { client, invoke, tool } = await startWorkspace(t);
   await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });

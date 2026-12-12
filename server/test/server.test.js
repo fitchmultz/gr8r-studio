@@ -829,10 +829,7 @@ test('a failed disk write on a domain API mutation leaves in-memory state unchan
   }
 });
 
-test('streams revision events over GET /api/events for both domain mutations and /api/sync', async t => {
-  const { base } = await withServer(t);
-  assert.equal((await fetch(base + '/api/events')).status, 401);
-
+async function revisionReader(t, base) {
   const ctrl = new AbortController();
   t.after(() => ctrl.abort());
   const streamRes = await fetch(base + '/api/events', { headers: auth, signal: ctrl.signal });
@@ -842,7 +839,7 @@ test('streams revision events over GET /api/events for both domain mutations and
   const reader = streamRes.body.getReader();
   const dec = new TextDecoder();
   let buf = '';
-  const nextRev = async () => {
+  return async () => {
     for (;;) {
       const idx = buf.indexOf('\n\n');
       if (idx !== -1) {
@@ -856,7 +853,58 @@ test('streams revision events over GET /api/events for both domain mutations and
       buf += dec.decode(value, { stream: true }).replace(/\r/g, '');
     }
   };
+}
 
+async function startGuardedBatch(t) {
+  const { base } = await withServer(t, { dataFile: path.join(sqliteDir(t), 'state.sqlite') });
+  const post = (route, body) => fetch(`${base}/api/${route}`, { method: 'POST', headers: auth, body: JSON.stringify(body) });
+  await post('projects', { key: 'AA', name: 'Alpha' });
+  const tasks = Array.from({ length: 32 }, (_, i) => ({ title: `Item ${i}` }));
+  const created = await (await post('tasks', { project: 'AA', tasks })).json();
+  const refs = created.tasks.map(task => task.key);
+  const nextRev = await revisionReader(t, base);
+  const rev = await nextRev();
+  const controller = new AbortController();
+  const pending = fetch(`${base}/api/tasks`, {
+    method: 'PATCH',
+    headers: auth,
+    body: JSON.stringify({ refs, patch: { ifRev: rev, status: 'done' } }),
+    signal: controller.signal,
+  });
+  assert.equal(await nextRev(), rev + 1);
+  return { controller, pending, post, refs, base, rev };
+}
+
+test('a competing write stops a guarded batch and reports its committed prefix', async t => {
+  const { pending, post, refs, rev, base } = await startGuardedBatch(t);
+  const competing = await (await post('tasks', { project: 'AA', title: 'Other writer' })).json();
+  const response = await pending;
+  assert.equal(response.status, 409);
+  const { results, failedRef, error } = await response.json();
+  assert.equal(error, 'conflict');
+  assert.equal(results.length, competing.rev - rev - 1);
+  assert.deepEqual(
+    results.map(result => result.task.key),
+    refs.slice(0, results.length),
+  );
+  assert.equal(failedRef, refs[results.length]);
+  const { tasks } = await (await fetch(`${base}/api/tasks?project=AA&status=done`, { headers: auth })).json();
+  assert.deepEqual(new Set(tasks.map(task => task.key)), new Set(refs.slice(0, results.length)));
+});
+
+test('a disconnected batch stops before writing the remaining tasks', async t => {
+  const { controller, pending, refs, base } = await startGuardedBatch(t);
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  const { tasks, rev } = await (await fetch(`${base}/api/tasks?project=AA&status=done`, { headers: auth })).json();
+  assert.ok(tasks.length > 0 && tasks.length < refs.length);
+  assert.equal((await (await fetch(`${base}/api/workspace`, { headers: auth })).json()).rev, rev);
+});
+
+test('streams revision events over GET /api/events for both domain mutations and /api/sync', async t => {
+  const { base } = await withServer(t);
+  assert.equal((await fetch(base + '/api/events')).status, 401);
+  const nextRev = await revisionReader(t, base);
   assert.equal(await nextRev(), 0);
 
   await fetch(base + '/api/projects', {
