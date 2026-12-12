@@ -207,6 +207,21 @@ test('doc_upsert targets a normalized explicit slug, never a matching title', as
   assert.match((await call({ action: 'doc_view', doc: 'archive' })).text, /Original/);
 });
 
+test('document upserts enforce project scope for exact object IDs', async t => {
+  const { client } = await startWorkspace(t);
+  for (const key of ['AA', 'BB']) await client.request('POST', '/projects', { name: key, key });
+  const { doc, rev } = await client.request('POST', '/docs', { project: 'AA', title: 'Notes', body: 'Keep' });
+  const edit = { doc: { id: doc.id }, project: 'BB', body: 'Wrong project' };
+  await assert.rejects(client.request('PUT', '/docs', edit), { status: 404 });
+  await assert.rejects(client.request('PUT', '/docs', { ...edit, title: 'Rename' }), { status: 404 });
+  const saved = await client.request('GET', `/docs/${doc.id}`);
+  assert.equal(saved.rev, rev);
+  assert.equal(saved.doc.bodyMarkdown, 'Keep');
+  const updated = await client.request('PUT', '/docs', { ...edit, project: 'AA', body: 'Edited' });
+  assert.equal(updated.doc.id, doc.id);
+  assert.equal(updated.doc.bodyMarkdown, 'Edited');
+});
+
 test('invalid explicit slugs never select the generated doc fallback', async t => {
   const { client, call, invoke } = await startWorkspace(t);
   await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });

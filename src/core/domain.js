@@ -1344,10 +1344,10 @@ function resolveDocBodyInput(fields) {
 export function resolveDoc(data, ref, projectRef = null, { slugOnly = false } = {}) {
   if (!ref) return null;
   const docs = data.docs || [];
-  if (typeof ref === 'object' && ref.id) return docs.find(d => d.id === ref.id) || null;
-  const s = String(ref).trim();
   const projFilter = projectRef ? requireProject(data, projectRef).id : null;
   const scoped = projFilter ? docs.filter(d => d.project === projFilter) : docs;
+  if (typeof ref === 'object') return scoped.find(d => d.id === ref.id) || null;
+  const s = String(ref).trim();
   const byId = !slugOnly && scoped.find(d => d.id === s);
   if (byId) return byId;
   const lower = s.toLowerCase();
@@ -1467,7 +1467,7 @@ export function upsertDoc(data, input, opts = {}) {
     if (updatable.every(k => fields[k] === undefined)) throw new DomainError('No document changes supplied; send a field to update.', 400);
     return { created: false, doc: editDoc(data, existing, fields, opts) };
   }
-  if (!fields.project || !String(fields.title ?? '').trim()) throw new DomainError(`Doc not found: ${ref}`, 404);
+  if (typeof ref === 'object' || !fields.project || !String(fields.title ?? '').trim()) throw new DomainError(`Doc not found: ${ref?.id ?? ref}`, 404);
   if (fields.slug === undefined && doc != null) fields.slug = slugifyDocSlug(doc);
   return { created: true, doc: insertDoc(data, fields, opts) };
 }
