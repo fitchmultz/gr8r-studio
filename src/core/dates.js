@@ -18,22 +18,31 @@ export const TIME_ZONES = [
   ['Europe/Berlin', 'Berlin'],
   ['Asia/Singapore', 'Singapore'],
 ];
-export function timeZoneId(value) {
-  // Older workspaces saved the display label, including a fixed GMT offset.
-  const name = typeof value === 'string' ? value.replace(/^\(GMT[+-]\d\d:\d\d\) /, '') : '';
-  return TIME_ZONES.find(([id, label]) => id === name || label === name)?.[0] ?? DEFAULT_TIME_ZONE;
+const defaultZone = { id: DEFAULT_TIME_ZONE, formatter: new Intl.DateTimeFormat('en-US', { timeZone: DEFAULT_TIME_ZONE }) };
+let cachedZone;
+function resolveZone(value) {
+  if (typeof value !== 'string' || value === DEFAULT_TIME_ZONE) return defaultZone;
+  if (value === cachedZone?.value) return cachedZone;
+  // Older workspaces saved the display label, sometimes with a fixed GMT offset.
+  const name = value.replace(/^\(GMT[+-]\d\d:\d\d\) /, '');
+  const id = TIME_ZONES.find(([, label]) => label === name)?.[0] ?? value;
+  if (!id) return defaultZone;
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', { timeZone: id });
+    cachedZone = { value, id, formatter };
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    cachedZone = { value, ...defaultZone };
+  }
+  return cachedZone;
 }
+export const timeZoneId = value => resolveZone(value).id;
 
-const dateFormatters = new Map();
 export function todayDate(now = Date.now(), tz) {
   const instant = new Date(now);
   if (Number.isNaN(instant.getTime())) return instant;
-  const timeZone = timeZoneId(tz);
-  if (!dateFormatters.has(timeZone)) {
-    dateFormatters.set(timeZone, new Intl.DateTimeFormat('en-US', { timeZone }));
-  }
   // Project instants onto the calendar. Date-only fields already represent a day and must never shift.
-  const parts = dateFormatters.get(timeZone).formatToParts(instant);
+  const parts = resolveZone(tz).formatter.formatToParts(instant);
   const { year, month, day } = Object.fromEntries(parts.map(({ type, value }) => [type, Number(value)]));
   return new Date(year, month - 1, day);
 }

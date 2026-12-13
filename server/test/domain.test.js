@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { timeZoneId } from '../../src/core/dates.js';
+import { DEFAULT_TIME_ZONE, iso, timeZoneId, todayDate } from '../../src/core/dates.js';
 import { htmlToMarkdown, markdownToHtml, normalizeDescriptionMarkdown, stripHtml } from '../../src/core/markdown.js';
 import {
   DEFAULT_CLAIM_TTL_MS,
@@ -79,7 +79,18 @@ test('Boise changes calendar day at midnight Mountain time in winter and summer'
   }
 });
 
+test('saved regions outside the presets keep their calendar day and identifier', () => {
+  const now = Date.parse('2026-01-02T07:30Z');
+  assert.equal(timeZoneId('America/Denver'), 'America/Denver');
+  assert.equal(iso(todayDate(now, 'America/Denver')), '2026-01-02');
+  assert.equal(timeZoneId('Invalid/Region'), DEFAULT_TIME_ZONE);
+  assert.equal(iso(todayDate(now, 'Invalid/Region')), '2026-01-01');
+  assert.equal(timeZoneId('US/Mountain'), 'US/Mountain');
+});
+
 test('legacy time zone labels still select their region', () => {
+  assert.equal(timeZoneId('Eastern Time'), 'America/New_York');
+  assert.equal(iso(todayDate(Date.parse('2026-01-02T05:30Z'), 'Eastern Time')), '2026-01-02');
   assert.equal(timeZoneId('(GMT-07:00) Pacific Time'), 'America/Los_Angeles');
   assert.equal(timeZoneId('(GMT-08:00) Pacific Time'), 'America/Los_Angeles');
   assert.equal(timeZoneId('(GMT+01:00) Berlin'), 'Europe/Berlin');
