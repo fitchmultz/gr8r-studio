@@ -1,6 +1,6 @@
 /* ---------- store ---------- */
-import { todayDate, diffD, iso, parse } from './dates.js';
-import { PCOLORS, isClosedStatus } from './constants.js';
+import { parse, todayDate } from './dates.js';
+import { PCOLORS } from './constants.js';
 import { seed } from '../data/seed.js';
 import { readCache, writeCache } from './idb.js';
 import {
@@ -10,11 +10,17 @@ import {
   diffWorkspacePatch,
   ensureLabels,
   ensureTeams,
+  isTaskOverdue,
   isWorkspacePatchEmpty,
   logActivity,
 } from './domain.js';
 
-const TODAY = todayDate();
+export let TODAY = todayDate();
+export function refreshToday() {
+  TODAY = todayDate(Date.now(), S.prefs.tz);
+}
+// Previous and Next move from the period on screen, even if midnight passed since render.
+export const calendarDate = () => parse(S.ui.calDate) ?? TODAY;
 export const STORE_KEY = 'gr8r.v3';
 const UI_KEY = 'gr8r.ui';
 let localUI;
@@ -73,7 +79,7 @@ export const S = {
     editCell: null,
     openTasks: {},
     collapsedGroups: {},
-    calDate: iso(TODAY),
+    calDate: null,
     calMode: 'month',
     tlZoom: 'week',
     tlGroup: 'status',
@@ -436,7 +442,7 @@ export const visibleProjects = () =>
 export const canSee = p => !p.private || p.members.includes(D().me);
 export const tasksOf = pid => D().tasks.filter(t => t.project === pid && !t.archived);
 export const allTasks = () => D().tasks.filter(t => !t.archived && canSee(proj(t.project)));
-export const isOver = t => t.due && !isClosedStatus(t.status) && diffD(parse(t.due), TODAY) < 0;
+export const isOver = t => isTaskOverdue(t, TODAY);
 export const commentsOf = tid => D().comments.filter(c => c.task === tid);
 export const childrenOf = tid => childrenOfTask(D(), tid);
 export function progressOf(pid) {

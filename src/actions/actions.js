@@ -1,7 +1,7 @@
 /* =====================================================================
    ACTIONS · INPUT HANDLERS · DRAG & DROP · KEYBOARD · INIT
    ===================================================================== */
-import { $, $$, TODAY, addD, dOff, esc, fmtDate, iso, parse, uid } from '../core/utils.js';
+import { $, $$, addD, dOff, esc, fmtDate, iso, parse, uid } from '../core/utils.js';
 import { PR, PSTAT, isClosedStatus } from '../core/constants.js';
 import { seed } from '../data/seed.js';
 import {
@@ -9,6 +9,7 @@ import {
   S,
   adjustUnreadCount,
   allTasks,
+  calendarDate,
   canSee,
   captureUndo,
   captureTaskRemoval,
@@ -442,7 +443,7 @@ IN.popQ = el => {
 };
 export const ctxTo = type => () => {
   S.ui.pop = { ...S.ui.pop, type, q: '' };
-  if (type === 'date') S.ui.pop.m = iso(TODAY);
+  if (type === 'date') S.ui.pop.m = dOff(0);
   render();
 };
 A.ctxStatus = ctxTo('status');
@@ -1399,8 +1400,8 @@ A.colSortPrio = el => {
 /* calendar & timeline */
 A.calNav = el => {
   const d = +el.dataset.d;
-  const cur = parse(S.ui.calDate);
-  S.ui.calDate = d === 0 ? iso(TODAY) : S.ui.calMode === 'month' ? iso(new Date(cur.getFullYear(), cur.getMonth() + d, 1)) : iso(addD(cur, d * 7));
+  const cur = calendarDate();
+  S.ui.calDate = d === 0 ? null : S.ui.calMode === 'month' ? iso(new Date(cur.getFullYear(), cur.getMonth() + d, 1)) : iso(addD(cur, d * 7));
   render();
 };
 A.tlToday = () => {
@@ -1470,7 +1471,7 @@ A.pformSet = el => {
 };
 export function createProject(f, tmplId) {
   const tm = TEMPLATES.find(t => t.id === tmplId);
-  return domainCreateProject(D(), f, { by: D().me, starterTasks: tm?.tasks || [] });
+  return domainCreateProject(D(), f, { by: D().me, tz: S.prefs.tz, starterTasks: tm?.tasks || [] });
 }
 A.submitProject = () => {
   const m = S.ui.modals[S.ui.modals.length - 1];

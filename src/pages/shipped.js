@@ -1,4 +1,4 @@
-import { dayBucket, esc } from '../core/utils.js';
+import { dayBucket, esc, workspaceDate } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { visibleProjectsOf } from '../core/domain.js';
 import { D, S } from '../core/store.js';
@@ -34,7 +34,7 @@ export function pageShipped() {
       bucket = dayBucket(time);
     const day =
       bucket === 'Earlier'
-        ? new Date(time).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })
+        ? workspaceDate(time).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })
         : bucket === 'This week'
           ? 'Earlier this week'
           : bucket;

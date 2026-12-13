@@ -1,5 +1,5 @@
 /* ---------- TABLE ---------- */
-import { esc, fmtDate, iso } from '../core/utils.js';
+import { esc, fmtDate, workspaceDate } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { sortableColumnField } from '../core/constants.js';
 import { S, isOver, mem, pColor, proj, task } from '../core/store.js';
@@ -51,10 +51,10 @@ export function tcell(t, c) {
     case 'completed':
     case 'updated': {
       const time = c === 'updated' ? t.updated : t.status === 'done' && completedTime(t);
-      return `<td class="num muted">${time ? fmtDate(iso(new Date(time))) : '—'}</td>`;
+      return `<td class="num muted">${time ? fmtDate(workspaceDate(time)) : '—'}</td>`;
     }
     case 'created':
-      return `<td class="num muted">${fmtDate(iso(new Date(t.created)))}</td>`;
+      return `<td class="num muted">${fmtDate(workspaceDate(t.created))}</td>`;
     case 'project':
       return `<td class="cellbtn" data-a="pop" data-pop="project" data-id="${t.id}"><span class="row" style="gap:6px"><span class="pdot" style="--c:${pColor(proj(t.project))}"></span><span class="trunc">${esc(proj(t.project).name)}</span></span></td>`;
   }
