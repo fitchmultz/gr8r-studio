@@ -23,9 +23,9 @@ let cachedZone;
 function resolveZone(value) {
   if (typeof value !== 'string' || value === DEFAULT_TIME_ZONE) return defaultZone;
   if (value === cachedZone?.value) return cachedZone;
-  // Older workspaces saved the display label, including a fixed GMT offset.
-  const legacy = value.match(/^\(GMT[+-]\d\d:\d\d\) (.+)$/);
-  const id = legacy ? TIME_ZONES.find(([, label]) => label === legacy[1])?.[0] : value;
+  // Older workspaces saved the display label, sometimes with a fixed GMT offset.
+  const name = value.replace(/^\(GMT[+-]\d\d:\d\d\) /, '');
+  const id = TIME_ZONES.find(([, label]) => label === name)?.[0] ?? value;
   if (!id) return defaultZone;
   try {
     const formatter = new Intl.DateTimeFormat('en-US', { timeZone: id });

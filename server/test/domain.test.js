@@ -89,6 +89,8 @@ test('saved regions outside the presets keep their calendar day and identifier',
 });
 
 test('legacy time zone labels still select their region', () => {
+  assert.equal(timeZoneId('Eastern Time'), 'America/New_York');
+  assert.equal(iso(todayDate(Date.parse('2026-01-02T05:30Z'), 'Eastern Time')), '2026-01-02');
   assert.equal(timeZoneId('(GMT-07:00) Pacific Time'), 'America/Los_Angeles');
   assert.equal(timeZoneId('(GMT-08:00) Pacific Time'), 'America/Los_Angeles');
   assert.equal(timeZoneId('(GMT+01:00) Berlin'), 'Europe/Berlin');
