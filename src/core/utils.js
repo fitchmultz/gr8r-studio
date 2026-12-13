@@ -16,8 +16,8 @@ export const MOD = isMac ? '⌘' : 'Ctrl';
 /* ---------- dates ---------- */
 export { DAY, MON, MONL, WD, WDL, addD, clamp, diffD, esc, formatDateWith, isIsoDate, iso, minsAgo, parse, sod, todayDate, uid } from './dates.js';
 export { TODAY };
-export const dOff = n => offsetDate(n, TODAY);
 export const workspaceDate = ts => todayDate(ts, S.prefs.tz);
+export const dOff = n => offsetDate(n, workspaceDate());
 export function fmtDate(s, long) {
   return formatDateWith(s, S.prefs.dateFmt, long, TODAY);
 }

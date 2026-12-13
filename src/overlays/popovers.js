@@ -32,7 +32,7 @@ export function openPop(el, activation) {
   if (d.pop === 'date') {
     const tk = task(d.id);
     const cur = S.ui.pop.id === '__form' ? S.ui.form[d.field] : d.field === 'subdue' ? tk?.subtasks[+d.i]?.due : tk?.[d.field];
-    S.ui.pop.m = iso(cur ? parse(cur) : TODAY);
+    S.ui.pop.m = cur || dOff(0);
   }
   render();
   focusPopover($('.pop.floating'), activation);
