@@ -9,7 +9,34 @@ export const sod = d => {
   x.setHours(0, 0, 0, 0);
   return x;
 };
-export const todayDate = (now = Date.now()) => sod(new Date(now));
+export const DEFAULT_TIME_ZONE = 'America/Los_Angeles';
+export const TIME_ZONES = [
+  [DEFAULT_TIME_ZONE, 'Pacific Time'],
+  ['America/Boise', 'Mountain Time (Boise, ID)'],
+  ['America/New_York', 'Eastern Time'],
+  ['Europe/London', 'London'],
+  ['Europe/Berlin', 'Berlin'],
+  ['Asia/Singapore', 'Singapore'],
+];
+export function timeZoneId(value) {
+  // Older workspaces saved the display label, including a fixed GMT offset.
+  const name = typeof value === 'string' ? value.replace(/^\(GMT[+-]\d\d:\d\d\) /, '') : '';
+  return TIME_ZONES.find(([id, label]) => id === name || label === name)?.[0] ?? DEFAULT_TIME_ZONE;
+}
+
+const dateFormatters = new Map();
+export function todayDate(now = Date.now(), tz) {
+  const instant = new Date(now);
+  if (Number.isNaN(instant.getTime())) return instant;
+  const timeZone = timeZoneId(tz);
+  if (!dateFormatters.has(timeZone)) {
+    dateFormatters.set(timeZone, new Intl.DateTimeFormat('en-US', { timeZone }));
+  }
+  // Project instants onto the calendar. Date-only fields already represent a day and must never shift.
+  const parts = dateFormatters.get(timeZone).formatToParts(instant);
+  const { year, month, day } = Object.fromEntries(parts.map(({ type, value }) => [type, Number(value)]));
+  return new Date(year, month - 1, day);
+}
 export const iso = d => {
   const x = new Date(d);
   return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;

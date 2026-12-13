@@ -14,7 +14,7 @@ import {
   VIEW_SORT_LABELS,
   isClosedStatus,
 } from './constants.js';
-import { addD, dOff, diffD, formatDateWith, isIsoDate, iso, minsAgo, parse, todayDate, uid } from './dates.js';
+import { DEFAULT_TIME_ZONE, addD, dOff, diffD, formatDateWith, isIsoDate, iso, minsAgo, parse, todayDate, uid } from './dates.js';
 import { htmlToMarkdown, markdownToHtml, normalizeDescriptionMarkdown, stripHtml, stripMarkdownCodeAndComments } from './markdown.js';
 import { seed } from '../data/seed.js';
 
@@ -34,7 +34,7 @@ export const DEFAULT_PREFS = {
   weekStart: 1,
   dateFmt: 'MMM d',
   lang: 'English (US)',
-  tz: '(GMT-07:00) Pacific Time',
+  tz: DEFAULT_TIME_ZONE,
   motion: 'system',
   home: 'home',
   openTasks: 'drawer',
@@ -314,7 +314,7 @@ export const tasksOfProject = (data, pid) => data.tasks.filter(t => t.project ==
 export const allTasksOf = (data, actor = data.me) => data.tasks.filter(t => !t.archived && canSeeProject(data, findProject(data, t.project), actor));
 export const commentsOfTask = (data, tid) => data.comments.filter(c => c.task === tid);
 export const childrenOfTask = (data, tid) => data.tasks.filter(t => !t.archived && t.parent === tid);
-export const isTaskOverdue = (t, now = Date.now()) => !!(t.due && !isClosedStatus(t.status) && diffD(parse(t.due), todayDate(now)) < 0);
+export const isTaskOverdue = (t, today = todayDate()) => !!(t.due && !isClosedStatus(t.status) && diffD(parse(t.due), today) < 0);
 export const openDepsOfTask = (data, t) => (t.deps || []).map(id => findTask(data, id)).filter(d => d && !d.archived && !isClosedStatus(d.status));
 export const isTaskBlocked = (data, t) => openDepsOfTask(data, t).length > 0;
 export const isClaimActive = (task, now = Date.now()) => {
@@ -1013,7 +1013,7 @@ export function makeProjectKey(data, name, preferredKey) {
 export function createProject(data, fields = {}, opts = {}) {
   const now = opts.now ?? Date.now();
   const by = opts.by ?? data.me;
-  const today = todayDate(now);
+  const today = todayDate(now, opts.tz);
   const name = String(fields.name ?? '').trim();
   if (!name) throw new DomainError('Project name is required');
   const status = fields.status ?? 'planning';
@@ -1869,7 +1869,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
   const now = opts.now ?? Date.now();
   const by = opts.by ?? data.me;
   const agent = normalizeAgentName(opts.agent);
-  const fmt = opts.fmtDate || (s => formatDateWith(s, 'MMM d', false, todayDate(now)));
+  const fmt = opts.fmtDate || (s => formatDateWith(s, 'MMM d', false, todayDate(now, opts.tz)));
   const t = requireTask(data, taskOrRef);
   const previousDescription = taskDescription(t);
   const comment = rawPatch.comment ?? opts.comment;
@@ -2241,7 +2241,7 @@ export function updateSubtask(data, taskOrRef, subRef, patch = {}, opts = {}) {
   const now = opts.now ?? Date.now();
   const by = opts.by ?? data.me;
   const agent = normalizeAgentName(opts.agent);
-  const fmt = opts.fmtDate || (s => formatDateWith(s, 'MMM d', false, todayDate(now)));
+  const fmt = opts.fmtDate || (s => formatDateWith(s, 'MMM d', false, todayDate(now, opts.tz)));
   const t = requireTask(data, taskOrRef);
   const s = requireSubtask(t, subRef);
   if (patch.title !== undefined) {
@@ -2445,7 +2445,8 @@ export function formatTaskForApi(data, t, now = Date.now()) {
   };
 }
 
-export function formatProjectForApi(data, p, now = Date.now()) {
+export function formatProjectForApi({ data, prefs }, p, now = Date.now()) {
+  const today = todayDate(now, prefs?.tz);
   const ts = tasksOfProject(data, p.id);
   const doneCount = ts.filter(t => t.status === 'done').length;
   const canceledCount = ts.filter(t => t.status === 'canceled').length;
@@ -2458,7 +2459,7 @@ export function formatProjectForApi(data, p, now = Date.now()) {
     doneCount,
     canceledCount,
     docCount: (data.docs || []).filter(d => d.project === p.id).length,
-    overdueCount: ts.filter(t => isTaskOverdue(t, now)).length,
+    overdueCount: ts.filter(t => isTaskOverdue(t, today)).length,
     progress: projectProgress(data, p.id),
   };
 }
@@ -2466,7 +2467,7 @@ export function formatProjectForApi(data, p, now = Date.now()) {
 export function queryTasks(data, filters = {}, opts = {}) {
   const now = opts.now ?? Date.now();
   const actor = opts.actor ?? data.me;
-  const today = todayDate(now);
+  const today = todayDate(now, opts.tz);
   const archivedRaw = typeof filters.archived === 'string' ? filters.archived.trim().toLowerCase() : filters.archived;
   const includeArchived = archivedRaw === true || archivedRaw === 'true' || archivedRaw === '1' || archivedRaw === 'all';
   const targetProject = filters.project ? requireProject(data, filters.project) : null;
@@ -2547,7 +2548,7 @@ export function queryTasks(data, filters = {}, opts = {}) {
       if (v === 'nodate' || v === 'none') return !t.due;
       if (!t.due) return false;
       const n = diffD(parse(t.due), today);
-      if (v === 'overdue') return isTaskOverdue(t, now);
+      if (v === 'overdue') return isTaskOverdue(t, today);
       if (v === 'today') return !isClosedStatus(t.status) && n === 0;
       if (v === 'week') return !isClosedStatus(t.status) && n >= 0 && n <= 7;
       if (isIsoDate(v)) return t.due === v;

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { timeZoneId } from '../../src/core/dates.js';
 import { htmlToMarkdown, markdownToHtml, normalizeDescriptionMarkdown, stripHtml } from '../../src/core/markdown.js';
 import {
   DEFAULT_CLAIM_TTL_MS,
@@ -57,6 +58,32 @@ import {
 } from '../../src/core/domain.js';
 
 const FIXED_NOW = Date.UTC(2026, 10, 14, 18, 0, 0);
+
+test('Boise changes calendar day at midnight Mountain time in winter and summer', () => {
+  for (const [midnight, due] of [
+    ['2026-01-02T07:00Z', '2026-01-01'],
+    ['2026-07-02T06:00Z', '2026-07-01'],
+  ]) {
+    const state = createDefaultState(FIXED_NOW);
+    const tz = 'America/Boise';
+    state.prefs.tz = tz;
+    const now = Date.parse(midnight);
+    const p = createProject(state.data, { name: 'Boise' }, { now: now - 1, tz });
+    assert.equal(p.start, due);
+    const t = createTask(state.data, { title: 'Due today', project: p.id, due }, { now: now - 1 });
+    assert.deepEqual(queryTasks(state.data, { project: p.id, due: 'today' }, { now: now - 1, tz }), [t]);
+    assert.equal(formatProjectForApi(state, p, now - 1).overdueCount, 0);
+    assert.deepEqual(queryTasks(state.data, { project: p.id, due: 'overdue' }, { now, tz }), [t]);
+    assert.equal(formatProjectForApi(state, p, now).overdueCount, 1);
+    assert.equal(t.due, due);
+  }
+});
+
+test('legacy time zone labels still select their region', () => {
+  assert.equal(timeZoneId('(GMT-07:00) Pacific Time'), 'America/Los_Angeles');
+  assert.equal(timeZoneId('(GMT-08:00) Pacific Time'), 'America/Los_Angeles');
+  assert.equal(timeZoneId('(GMT+01:00) Berlin'), 'Europe/Berlin');
+});
 
 test('shared domain and markdown modules run in Node without browser globals', () => {
   assert.equal(typeof globalThis.document, 'undefined');
@@ -1196,7 +1223,7 @@ test('canceled status excludes tasks from open/overdue counts and progress denom
   assert.equal(isTaskOverdue(tTodo, FIXED_NOW + 100), false);
 
   // Canceled tasks are not open, not overdue, and excluded from progress denominator.
-  const apiProj = formatProjectForApi(state.data, p, FIXED_NOW + 100);
+  const apiProj = formatProjectForApi(state, p, FIXED_NOW + 100);
   assert.equal(apiProj.taskCount, 2);
   assert.equal(apiProj.doneCount, 1);
   assert.equal(apiProj.canceledCount, 1);
@@ -1873,7 +1900,8 @@ test('pasted PR links deduplicate, enrich without a task key in GitHub, and back
 });
 
 test('project last activity uses epoch milliseconds for tasks, subtasks, comments, and docs', () => {
-  const { data } = createDefaultState(FIXED_NOW);
+  const state = createDefaultState(FIXED_NOW);
+  const { data } = state;
   const p = createProject(data, { name: 'Activity', key: 'ACT' }, { now: FIXED_NOW });
   const task = createTask(data, { project: p.id, title: 'Task' }, { now: FIXED_NOW + 1 });
   assert.equal(p.last, FIXED_NOW + 1);
@@ -1890,8 +1918,8 @@ test('project last activity uses epoch milliseconds for tasks, subtasks, comment
   const doc = createDoc(data, { project: p.id, title: 'Runbook' }, { now: FIXED_NOW + 7 });
   assert.equal(p.last, FIXED_NOW + 7);
   updateDoc(data, doc.id, { body: 'Updated runbook' }, { now: FIXED_NOW + 8 });
-  assert.equal(formatProjectForApi(data, p, FIXED_NOW + 9).last, FIXED_NOW + 8);
-  assert.equal(formatProjectForApi(data, { ...p, last: 0 }, FIXED_NOW + 9).last, FIXED_NOW + 8);
+  assert.equal(formatProjectForApi(state, p, FIXED_NOW + 9).last, FIXED_NOW + 8);
+  assert.equal(formatProjectForApi(state, { ...p, last: 0 }, FIXED_NOW + 9).last, FIXED_NOW + 8);
 });
 
 test('syncing a browser PR mention does not overwrite GitHub metadata received in the meantime', () => {

@@ -145,7 +145,7 @@ function commentWillPushNotif(data, taskAssignee, { by, agent, needsOwner, text 
   return data.notifPrefs?.push_comment !== false && taskAssignee === data.me;
 }
 
-function patchTask(req, data, targetBefore, body) {
+function patchTask(req, { data, prefs }, targetBefore, body) {
   const { comment: rawComment, sessionId: reqSessionId, ...patchBody } = body;
   if (
     reqSessionId !== undefined &&
@@ -171,6 +171,7 @@ function patchTask(req, data, targetBefore, body) {
   const effectiveAssignee = hasComment && patchBody.assignee !== undefined ? resolveMember(data, patchBody.assignee) : (targetBefore.assignee ?? null);
   const willCommentNotify = hasComment && commentWillPushNotif(data, effectiveAssignee, { by, agent, needsOwner: !!body.needsOwner, text: trimmedComment });
   const out = applyTaskPatch(data, targetBefore, mapApiTaskInput(patchBody), {
+    tz: prefs?.tz,
     by,
     agent,
     needsOwner: !!body.needsOwner,
@@ -281,7 +282,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         unreadInboxCount: (d.notifs || []).filter(n => !n.read).length,
         members: d.members,
         teams: ensureTeams(d),
-        projects: orderedProjects.filter(p => !p.archived).map(p => formatProjectForApi(d, p)),
+        projects: orderedProjects.filter(p => !p.archived).map(p => formatProjectForApi(state, p)),
         vocab: {
           statuses: STATUSES,
           priorities: PRIOS,
@@ -395,7 +396,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         rev,
         query: q,
         tasks: r.tasks.map(t => formatTaskForApi(state.data, t)),
-        projects: r.projects.map(p => formatProjectForApi(state.data, p)),
+        projects: r.projects.map(p => formatProjectForApi(state, p)),
         people: r.people,
         files: (r.files || []).map(f => formatFileForApi(state.data, f)),
         docs: (r.docs || []).map(doc => formatDocForApi(state.data, doc)),
@@ -500,13 +501,13 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         const incArch = ['1', 'true', 'all'].includes((url.searchParams.get('archived') || '').toLowerCase());
         const orderedIds = new Set(d.projOrder || []);
         const all = [...(d.projOrder || []).map(id => findProject(d, id)).filter(Boolean), ...d.projects.filter(p => !orderedIds.has(p.id))];
-        const list = (incArch ? all : all.filter(p => !p.archived)).map(p => formatProjectForApi(d, p));
+        const list = (incArch ? all : all.filter(p => !p.archived)).map(p => formatProjectForApi(state, p));
         return send(res, 200, { rev, projects: list });
       }
       if (segments.length === 1 && method === 'POST') {
-        const result = await mutate((data, body) => {
-          const p = createProject(data, body, { by: resolveActor(data, body.by) });
-          return { project: formatProjectForApi(data, p) };
+        const result = await mutate((data, body, state) => {
+          const p = createProject(data, body, { by: resolveActor(data, body.by), tz: state.prefs?.tz });
+          return { project: formatProjectForApi(state, p) };
         });
         if (result) send(res, 201, result);
         return;
@@ -519,12 +520,12 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
           const p = requireProject(d, ref);
           const tasks = queryTasks(d, { project: p.id, archived: url.searchParams.get('archived') }).map(t => formatTaskForApi(d, t));
           const docs = docsOfProject(d, p.id).map(doc => formatDocForApi(d, doc));
-          return send(res, 200, { rev, project: formatProjectForApi(d, p), tasks, docs });
+          return send(res, 200, { rev, project: formatProjectForApi(state, p), tasks, docs });
         }
         if (method === 'PATCH') {
-          const result = await mutate((data, body) => {
+          const result = await mutate((data, body, state) => {
             const p = updateProject(data, ref, body, { by: resolveActor(data, body.by) });
-            return { project: formatProjectForApi(data, p) };
+            return { project: formatProjectForApi(state, p) };
           });
           if (result) send(res, 200, result);
           return;
@@ -662,16 +663,17 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
             ?.split(',')
             .map(ref => ref.trim())
             .filter(Boolean) || [];
+        const opts = { tz: state.prefs?.tz };
         let matches;
         if (projects.length > 1) {
           const ids = new Set(projects.map(ref => requireProject(d, ref).id));
           const includeArchived = ['true', '1', 'all'].includes(filters.archived?.trim().toLowerCase());
-          matches = queryTasks(d, { ...filters, project: undefined, limit: undefined, archived: true }).filter(
+          matches = queryTasks(d, { ...filters, project: undefined, limit: undefined, archived: true }, opts).filter(
             t => ids.has(t.project) && (includeArchived || !t.archived),
           );
           if (filters.limit) matches = matches.slice(0, Math.max(1, Number(filters.limit) || 50));
         } else {
-          matches = queryTasks(d, { ...filters, project: projects[0] || filters.project });
+          matches = queryTasks(d, { ...filters, project: projects[0] || filters.project }, opts);
         }
         const tasks = matches.map(t => {
           if (filters.view !== 'summary') return formatTaskForApi(d, t);
@@ -730,7 +732,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
             if (moved.has(ref.trim().toUpperCase()) && !resolveTask(current, ref)) continue;
             const task = requireTask(current, ref);
             if (seen.has(task.id)) continue;
-            const result = commitMutation(cur, patch, data => patchTask(req, data, findTask(data, task.id), patch));
+            const result = commitMutation(cur, patch, (data, body, state) => patchTask(req, state, findTask(data, task.id), body));
             if (result.task.key !== task.key) moved.add(task.key.toUpperCase());
             seen.add(result.task.id);
             results.push(result);
@@ -783,7 +785,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
           return send(res, 200, { rev, task: formatTaskForApi(d, t), subIssues, comments, activity });
         }
         if (method === 'PATCH') {
-          const result = await mutate((data, body) => patchTask(req, data, requireTask(data, ref), body));
+          const result = await mutate((data, body, state) => patchTask(req, state, requireTask(data, ref), body));
           if (result) send(res, 200, result);
           return;
         }
@@ -844,8 +846,9 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         if (segments.length === 4) {
           const subRef = segments[3];
           if (method === 'PATCH') {
-            const result = await mutate((data, body) => {
+            const result = await mutate((data, body, state) => {
               const sub = updateSubtask(data, taskRef, subRef, body, {
+                tz: state.prefs?.tz,
                 by: resolveActor(data, body.by),
                 agent: resolveRequestAgent(req, body),
               });
@@ -942,7 +945,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
       const t = resolveTask(d, ref);
       if (t) return send(res, 200, { rev, kind: 'task', task: formatTaskForApi(d, t) });
       const p = resolveProject(d, ref);
-      if (p) return send(res, 200, { rev, kind: 'project', project: formatProjectForApi(d, p) });
+      if (p) return send(res, 200, { rev, kind: 'project', project: formatProjectForApi(state, p) });
       return send(res, 404, { error: `Not found: ${ref}` });
     }
 

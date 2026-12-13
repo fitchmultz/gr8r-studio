@@ -14,7 +14,7 @@ export function startOfWeek(d) {
   return addD(x, -diff);
 }
 export function calendarHtml(ts, opt = {}) {
-  const cur = parse(S.ui.calDate);
+  const cur = parse(S.ui.calDate) ?? TODAY;
   const mode = S.ui.calMode;
   const evs = opt.events ? D().events.filter(e => !opt.project || e.project === opt.project) : [];
   const itemsOn = ds => [...evs.filter(e => e.date === ds).map(e => ({ ev: e })), ...ts.filter(t => t.due === ds).map(t => ({ t }))];

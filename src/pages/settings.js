@@ -2,6 +2,7 @@
    SETTINGS · DESIGN SYSTEM · SYSTEM STATES
    ===================================================================== */
 import { dOff, esc, fmtDate } from '../core/utils.js';
+import { TIME_ZONES, timeZoneId } from '../core/dates.js';
 import { ic, wsLogo } from '../core/icons.js';
 import { PCOLORS } from '../core/constants.js';
 import { D, S, labelsList, me } from '../core/store.js';
@@ -142,11 +143,7 @@ export function settingsBody(sec, title) {
     case 'datetime':
       return (
         H('How dates and times appear across the workspace.') +
-        srow(
-          'Time zone',
-          'Used for due dates and reminders.',
-          sel('tz', ['(GMT-08:00) Pacific Time', '(GMT-05:00) Eastern Time', '(GMT+00:00) London', '(GMT+01:00) Berlin', '(GMT+08:00) Singapore'], P.tz),
-        ) +
+        srow('Time zone', 'Used for due dates and activity.', sel('tz', TIME_ZONES, timeZoneId(P.tz))) +
         srow(
           'Date format',
           `Preview: <b>${fmtDate(dOff(8))}</b>`,
