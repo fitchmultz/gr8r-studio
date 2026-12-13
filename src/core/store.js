@@ -1,5 +1,5 @@
 /* ---------- store ---------- */
-import { todayDate } from './dates.js';
+import { parse, todayDate } from './dates.js';
 import { PCOLORS } from './constants.js';
 import { seed } from '../data/seed.js';
 import { readCache, writeCache } from './idb.js';
@@ -19,6 +19,8 @@ export let TODAY = todayDate();
 export function refreshToday() {
   TODAY = todayDate(Date.now(), S.prefs.tz);
 }
+// Previous and Next move from the period on screen, even if midnight passed since render.
+export const calendarDate = () => parse(S.ui.calDate) ?? TODAY;
 export const STORE_KEY = 'gr8r.v3';
 const UI_KEY = 'gr8r.ui';
 let localUI;

@@ -1,8 +1,8 @@
 /* ---------- CALENDAR ---------- */
-import { MONL, TODAY, WD, addD, diffD, esc, fmtDate, iso, parse, sod } from '../core/utils.js';
+import { MONL, TODAY, WD, addD, diffD, esc, fmtDate, iso, sod } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { isClosedStatus } from '../core/constants.js';
-import { D, S, allTasks, pColor, proj } from '../core/store.js';
+import { D, S, allTasks, calendarDate, pColor, proj } from '../core/store.js';
 import { av, prIcon, stIcon } from '../ui/helpers.js';
 import { fxc } from '../shell/render.js';
 import { applyView, viewOf, viewToolbar } from '../shell/view-engine.js';
@@ -14,7 +14,7 @@ export function startOfWeek(d) {
   return addD(x, -diff);
 }
 export function calendarHtml(ts, opt = {}) {
-  const cur = parse(S.ui.calDate) ?? TODAY;
+  const cur = calendarDate();
   const mode = S.ui.calMode;
   const evs = opt.events ? D().events.filter(e => !opt.project || e.project === opt.project) : [];
   const itemsOn = ds => [...evs.filter(e => e.date === ds).map(e => ({ ev: e })), ...ts.filter(t => t.due === ds).map(t => ({ t }))];
