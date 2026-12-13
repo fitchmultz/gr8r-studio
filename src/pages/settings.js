@@ -140,10 +140,12 @@ export function settingsBody(sec, title) {
         ) +
         srow('Spellcheck', 'Check spelling in descriptions and comments.', tog('spell', P.spell !== false))
       );
-    case 'datetime':
+    case 'datetime': {
+      const tz = timeZoneId(P.tz);
+      const zones = TIME_ZONES.some(([id]) => id === tz) ? TIME_ZONES : [...TIME_ZONES, [esc(tz), esc(tz)]];
       return (
         H('How dates and times appear across the workspace.') +
-        srow('Time zone', 'Used for due dates and activity.', sel('tz', TIME_ZONES, timeZoneId(P.tz))) +
+        srow('Time zone', 'Used for due dates and activity.', sel('tz', zones, tz)) +
         srow(
           'Date format',
           `Preview: <b>${fmtDate(dOff(8))}</b>`,
@@ -184,6 +186,7 @@ export function settingsBody(sec, title) {
           ),
         )
       );
+    }
     case 'labels': {
       const list = labelsList();
       const newColor = S.ui.newLabelColor || Object.values(PCOLORS)[list.length % Object.values(PCOLORS).length];
