@@ -43,8 +43,16 @@ test('Pi registers one deferred gr8r tool and leaves an explicitly removed tool_
   await events.get('session_tree')({}, removed);
   assert.deepEqual(active(), ['read']);
   assert.match(warnings[0], /Enable tool_search or codemode/);
-  await events.get('session_start')({}, ctx);
+  await events.get('session_start')({ type: 'session_start', reason: 'startup' }, ctx);
   assert.deepEqual(active(), ['read', 'tool_search']);
+});
+
+test('Pi preserves a working session’s disabled tool_search even without a removal on the branch', async () => {
+  const { events, active, notify, warnings } = register();
+  const ctx = { sessionManager: { getBranch: () => [] }, ui: { notify } };
+  await events.get('session_start')({ type: 'session_start', reason: 'startup', restoredFromWorkingSession: true }, ctx);
+  assert.deepEqual(active(), ['read']);
+  assert.match(warnings[0], /Enable tool_search or codemode/);
 });
 
 test('Pi schema compiles the closed tool declaration and coerces a single key to a list', async () => {
