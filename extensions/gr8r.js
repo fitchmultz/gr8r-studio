@@ -112,20 +112,40 @@ const singleLine = value =>
   String(value ?? '')
     .replace(/\s+/g, ' ')
     .trim();
-const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
+// In Unicode mode this removes only unpaired halves at a cut, not intact pairs.
+const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text).replace(/\p{Surrogate}/gu, '');
 const short = (value, length = PREVIEW_LENGTH) => clip(singleLine(value), length);
 
+// Lowercasing can expand a character (İ → i plus combining dot). Recover both original boundaries.
+function originalRange(text, index, length) {
+  let from = 0;
+  let to = 0;
+  let folded = 0;
+  for (const char of text) {
+    folded += char.toLowerCase().length;
+    to += char.length;
+    if (folded <= index) from = to;
+    if (folded >= index + length) break;
+  }
+  return [from, to];
+}
+
 function searchExcerpt(value, needle) {
+  if (!value) return '';
+  // Match the same field as searchWorkspace before folding whitespace for the one-line preview.
+  const lower = value.toLowerCase();
+  const index = lower.indexOf(needle);
+  if (index < 0) return '';
   const text = singleLine(value);
-  const match = text.toLowerCase().indexOf(needle);
-  if (match < 0) return '';
   if (text.length <= PREVIEW_LENGTH) return text;
+  const [from, to] = lower.length === value.length ? [index, index + needle.length] : originalRange(value, index, needle.length);
+  const match = text.length - singleLine(value.slice(from)).length;
+  const width = singleLine(value.slice(from, to)).length;
   // Leave early matches in place and center late ones between the two ellipses.
-  const context = Math.max(0, Math.floor((PREVIEW_LENGTH - 2 - needle.length) / 2));
-  const start = match + needle.length < PREVIEW_LENGTH ? 0 : Math.min(match - context, text.length - PREVIEW_LENGTH + 1);
+  const context = Math.max(0, Math.floor((PREVIEW_LENGTH - 2 - width) / 2));
+  const start = match + width < PREVIEW_LENGTH ? 0 : Math.min(match - context, text.length - PREVIEW_LENGTH + 1);
   const prefix = start ? '…' : '';
-  // In Unicode mode this removes only unpaired halves at a cut, not intact pairs.
-  return prefix + clip(text.slice(start), PREVIEW_LENGTH - prefix.length).replace(/\p{Surrogate}/gu, '');
+  return prefix + clip(text.slice(start), PREVIEW_LENGTH - prefix.length);
 }
 
 function requireText(field, value) {
@@ -243,14 +263,14 @@ async function executeAction(p, client, record) {
     }
     case 'search': {
       const query = requireText('query', p.query);
-      const needle = singleLine(query).toLowerCase();
+      const needle = query.toLowerCase();
       const { rev, tasks, projects, docs, people, comments, files } = await get(queryPath('/search', { q: query }));
       return list(rev, 'Search results', [
         ...tasks.map(t => row(`Task ${taskSearchLine(t, needle)}`, t.key)),
         ...projects.map(proj => row(`Project ${proj.key}: ${short(proj.name)}`, proj.key)),
         ...docs.map(doc => row(`Doc ${doc.projectKey}/${doc.slug}: ${short(doc.title)}`, doc.id)),
         ...people.map(person => row(`Person ${person.id}: ${short(person.name)}`, person.id)),
-        ...comments.map(c => row(`Comment ${c.id} on ${c.taskKey}: ${searchExcerpt(c.text, needle)}`, c.taskKey)),
+        ...comments.map(c => row(`Comment ${c.id} on ${c.taskKey}: ${searchExcerpt(c.text, needle) || short(c.text)}`, c.taskKey)),
         ...files.map(f => row(`File ${f.id}: ${short(f.name)}`, f.taskKey)),
       ]);
     }

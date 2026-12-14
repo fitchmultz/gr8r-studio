@@ -212,6 +212,32 @@ test('search shows the matching comment passage on its own page', async t => {
   assert.ok(line.split(': ')[1].length <= 160);
 });
 
+test('search locates the literal passage before folding whitespace for display', async t => {
+  const { client, call } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const { details } = await call({ action: 'task_create', project: 'AA', title: 'Error  code follow-up' });
+  await client.request('POST', '/github/pull-requests', { repo: 'owner/repo', number: 12, title: 'Restore error code (AA-201)' });
+  const text = `Not the error\ncode. ${'x'.repeat(300)}\n\nActual error code.`;
+  await call({ action: 'comment_add', keys: details.keys, text });
+  const result = await call({ action: 'search', query: 'error code' });
+  assert.match(result.text, /owner\/repo#12: Restore error code/);
+  assert.match(result.text, /Comment \S+ on AA-201: ….*Actual error code\./);
+  assert.doesNotMatch(result.text, /Not the error/);
+  const early = await call({ action: 'search', query: 'error\ncode' });
+  assert.match(early.text, /Comment \S+ on AA-201: Not the error code\./);
+  assert.doesNotMatch(early.text, /Actual error code/);
+});
+
+test('search uses original text offsets when lowercasing expands a character', async t => {
+  const { client, call } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const { details } = await call({ action: 'task_create', project: 'AA', title: 'Follow-up' });
+  const text = `${'İ'.repeat(200)}needle${'🧪'.repeat(200)}`;
+  await call({ action: 'comment_add', keys: details.keys, text });
+  const result = await call({ action: 'search', query: 'NEEDLE' });
+  assert.match(result.structuredContent.text, /…İ+needle🧪+…$/u);
+});
+
 test('search adds the matching description without replacing the task title, status or blockers', async t => {
   const { client, call } = await startWorkspace(t);
   await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
