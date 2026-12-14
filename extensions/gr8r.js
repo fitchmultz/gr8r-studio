@@ -361,15 +361,16 @@ async function executeAction(p, client, record) {
 
 function discovery(pi) {
   let warned = false;
-  const ensureDiscovery = (event, ctx) => {
+  const ensureDiscovery = (_event, ctx) => {
     const tools = pi.getAllTools();
     if (tools.find(tool => tool.name === 'gr8r')?.exposure !== 'deferred') return;
     const active = pi.getActiveTools();
-    const canReach = name => tools.some(tool => tool.name === name && tool.exposure !== 'hidden' && tool.reachesTools);
-    if (['tool_search', 'codemode'].some(name => active.includes(name) && canReach(name))) return;
-    // A working session can save a tool change before it reaches the branch.
+    const gateway = name => tools.find(tool => tool.name === name && tool.exposure !== 'hidden' && tool.reachesTools);
+    const search = gateway('tool_search');
+    if ((search && active.includes('tool_search')) || (active.includes('codemode') && gateway('codemode'))) return;
+    // Fitch Pi tracks deselection before the next prompt. Official Pi records it on the branch.
     const keepInactive =
-      event.restoredFromWorkingSession ||
+      search?.deactivated ||
       ctx.sessionManager
         .getBranch()
         .findLast(
@@ -379,7 +380,7 @@ function discovery(pi) {
             [entry.message.toolsRemoved, entry.message.toolsAdded].some(entries => entries?.some(tool => tool.name === 'tool_search')),
         )
         ?.message.toolsRemoved?.some(tool => tool.name === 'tool_search');
-    if (!keepInactive && canReach('tool_search')) {
+    if (search && !keepInactive) {
       pi.setActiveTools([...active, 'tool_search']);
     } else if (!warned) {
       warned = true;
