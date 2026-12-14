@@ -566,7 +566,7 @@ test('ensureDiscovery requests deferred images when inspecting the session branc
   ]);
 });
 
-test('gr8r extension defers loading cli/gr8r.js and src/core/domain.js until first execute()', async () => {
+test('gr8r extension defers loading gr8r-actions.js, cli/gr8r.js, and src/core/domain.js until first execute()', async () => {
   const extensionUrl = new URL('../../extensions/gr8r.js', import.meta.url).href;
   const script = `
     import { registerHooks } from 'node:module';
@@ -574,7 +574,11 @@ test('gr8r extension defers loading cli/gr8r.js and src/core/domain.js until fir
     registerHooks({
       resolve(specifier, context, next) {
         const res = next(specifier, context);
-        if (res.url.endsWith('/cli/gr8r.js') || res.url.endsWith('/src/core/domain.js')) {
+        if (
+          res.url.endsWith('/extensions/gr8r-actions.js') ||
+          res.url.endsWith('/cli/gr8r.js') ||
+          res.url.endsWith('/src/core/domain.js')
+        ) {
           loaded.push(res.url);
         }
         return res;
@@ -610,6 +614,7 @@ test('gr8r extension defers loading cli/gr8r.js and src/core/domain.js until fir
   const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', script]);
   const { beforeExecute, afterExecute } = JSON.parse(stdout);
   assert.deepEqual(beforeExecute, []);
+  assert.ok(afterExecute.some(url => url.endsWith('/extensions/gr8r-actions.js')));
   assert.ok(afterExecute.some(url => url.endsWith('/cli/gr8r.js')));
   assert.ok(afterExecute.some(url => url.endsWith('/src/core/domain.js')));
 });
