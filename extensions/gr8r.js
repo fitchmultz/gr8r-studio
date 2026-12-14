@@ -3,16 +3,26 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringEnum } from '@earendil-works/pi-ai';
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from '@earendil-works/pi-coding-agent';
-import {
-  formatTaskDetail,
-  Gr8rClient,
-  normalizeTaskStatus,
-  projectArchiveNote,
-  resolveSessionAgent,
-  taskArchiveNote,
-  taskReceiptOptions,
-} from '../cli/gr8r.js';
-import { searchMatcher } from '../src/core/domain.js';
+
+let runtimePromise;
+function loadRuntime() {
+  runtimePromise ??= Promise.all([import('../cli/gr8r.js'), import('../src/core/domain.js')])
+    .then(([cli, domain]) => ({
+      formatTaskDetail: cli.formatTaskDetail,
+      Gr8rClient: cli.Gr8rClient,
+      normalizeTaskStatus: cli.normalizeTaskStatus,
+      projectArchiveNote: cli.projectArchiveNote,
+      resolveSessionAgent: cli.resolveSessionAgent,
+      taskArchiveNote: cli.taskArchiveNote,
+      taskReceiptOptions: cli.taskReceiptOptions,
+      searchMatcher: domain.searchMatcher,
+    }))
+    .catch(err => {
+      runtimePromise = undefined;
+      throw err;
+    });
+  return runtimePromise;
+}
 
 const PAGE_SIZE = 25;
 const taskFields = ['title', 'project', 'description', 'status', 'priority', 'assignee', 'parent', 'due', 'labels', 'deps', 'discoveredFrom', 'needsOwner'];
@@ -138,12 +148,12 @@ function queryPath(path, params) {
   return query.size ? `${path}?${query}` : path;
 }
 
-function taskInput(p, sessionId) {
+function taskInput(p, sessionId, runtime) {
   const body = pick(
     p,
     taskFields.filter(field => field !== 'description'),
   );
-  if (body.status !== undefined) body.status = normalizeTaskStatus(body.status);
+  if (body.status !== undefined) body.status = runtime.normalizeTaskStatus(body.status);
   for (const field of ['assignee', 'parent', 'due', 'discoveredFrom']) {
     if (body[field]?.trim().toLowerCase() === 'none') body[field] = null;
   }
@@ -155,26 +165,26 @@ function taskInput(p, sessionId) {
     descMarkdown: p.description,
     appendDesc: p.appendDescription,
     comment: p.comment === undefined ? undefined : requireText('comment', p.comment),
-    ...taskReceiptOptions(p, sessionId, body.status),
+    ...runtime.taskReceiptOptions(p, sessionId, body.status),
   };
 }
 
-function taskLine(t, title = short(t.title)) {
-  return `${t.key} [${t.status}] ${title}${taskArchiveNote(t)}${t.blocked ? ` (blocked by ${short(t.openDepKeys.join(', '))})` : ''}`;
+function taskLine(t, runtime, title = short(t.title)) {
+  return `${t.key} [${t.status}] ${title}${runtime.taskArchiveNote(t)}${t.blocked ? ` (blocked by ${short(t.openDepKeys.join(', '))})` : ''}`;
 }
 
-function taskSearchLine(t, hit) {
-  if (!hit || hit.field === 'key') return taskLine(t);
+function taskSearchLine(t, hit, runtime) {
+  if (!hit || hit.field === 'key') return taskLine(t, runtime);
   const excerpt = searchExcerpt(hit);
-  if (hit.field === 'title') return taskLine(t, excerpt);
-  return `${taskLine(t)} — ${hit.ref ? `${short(hit.ref)}: ` : ''}${excerpt}`;
+  if (hit.field === 'title') return taskLine(t, runtime, excerpt);
+  return `${taskLine(t, runtime)} — ${hit.ref ? `${short(hit.ref)}: ` : ''}${excerpt}`;
 }
 
 const row = (text, key) => ({ text, key });
 // Break up long lines so every page can advance, even for a single-line document.
 const lines = text => text.split(/\r?\n/).flatMap(line => (line.match(/.{1,8000}/gsu) || ['']).map(text => row(text)));
 
-async function executeAction(p, client, record) {
+async function executeAction(p, client, record, runtime) {
   const { action } = p;
   const get = url => client.request('GET', url);
   const write = (method, url, body) => client.request(method, url, body);
@@ -199,14 +209,14 @@ async function executeAction(p, client, record) {
       return list(
         rev,
         'Projects',
-        projects.map(proj => row(`${proj.key} [${proj.status}] ${short(proj.name)}${projectArchiveNote(proj)} — ${proj.openCount} open`, proj.key)),
+        projects.map(proj => row(`${proj.key} [${proj.status}] ${short(proj.name)}${runtime.projectArchiveNote(proj)} — ${proj.openCount} open`, proj.key)),
       );
     }
     case 'tasks': {
       const { rev, tasks } = await get(
         queryPath('/tasks', {
           ...pick(p, ['project', 'priority', 'assignee', 'parent', 'ready', 'archived']),
-          status: normalizeTaskStatus(p.status),
+          status: runtime.normalizeTaskStatus(p.status),
           label: p.labels?.join(','),
           q: p.query,
           view: 'summary',
@@ -215,7 +225,7 @@ async function executeAction(p, client, record) {
       return list(
         rev,
         'Tasks',
-        tasks.map(t => row(taskLine(t), t.key)),
+        tasks.map(t => row(taskLine(t, runtime), t.key)),
       );
     }
     case 'inbox': {
@@ -233,10 +243,10 @@ async function executeAction(p, client, record) {
     }
     case 'search': {
       const query = requireText('query', p.query);
-      const search = searchMatcher(query);
+      const search = runtime.searchMatcher(query);
       const { rev, tasks, projects, docs, people, comments, files } = await get(queryPath('/search', { q: query }));
       return list(rev, 'Search results', [
-        ...tasks.map(t => row(`Task ${taskSearchLine(t, search.task(t))}`, t.key)),
+        ...tasks.map(t => row(`Task ${taskSearchLine(t, search.task(t), runtime)}`, t.key)),
         ...projects.map(proj => row(`Project ${proj.key}: ${short(proj.name)}`, proj.key)),
         ...docs.map(doc => row(`Doc ${doc.projectKey}/${doc.slug}: ${short(doc.title)}`, doc.id)),
         ...people.map(person => row(`Person ${person.id}: ${short(person.name)}`, person.id)),
@@ -254,7 +264,7 @@ async function executeAction(p, client, record) {
         byId.set(view.task.id, view);
       }
       const views = [...byId.values()];
-      const fullText = views.map(formatTaskDetail).join('\n\n');
+      const fullText = views.map(runtime.formatTaskDetail).join('\n\n');
       return {
         ...list(views.at(-1).rev, 'Task details', lines(fullText)),
         fullText,
@@ -264,26 +274,26 @@ async function executeAction(p, client, record) {
       };
     }
     case 'task_create': {
-      const body = taskInput(p, client.sessionId);
+      const body = taskInput(p, client.sessionId, runtime);
       const title = requireText('title', p.title);
       const project = requireText('project', p.project);
       const { rev, task } = await write('POST', '/tasks', { ...body, title, project, subtasks: p.subtasks });
       record(rev, task.key);
-      return { heading: `Created ${taskLine(task)} (rev ${rev}).` };
+      return { heading: `Created ${taskLine(task, runtime)} (rev ${rev}).` };
     }
     case 'task_update':
     case 'task_done':
     case 'task_cancel': {
       const status = action === 'task_done' ? 'done' : action === 'task_cancel' ? 'canceled' : p.status;
-      const body = taskInput({ ...p, status }, client.sessionId);
+      const body = taskInput({ ...p, status }, client.sessionId, runtime);
       if (Object.values(body).every(value => value === undefined)) throw new Error('No task changes supplied; send a field to update.');
       const rows = [];
       let count = 0;
       for await (const { rev, task, spawned, unblocked } of client.patchTasks(keys(), body)) {
         record(rev, task.key);
         count++;
-        rows.push(row(taskLine(task)));
-        if (spawned) rows.push(row(`Spawned next occurrence ${taskLine(spawned)}`));
+        rows.push(row(taskLine(task, runtime)));
+        if (spawned) rows.push(row(`Spawned next occurrence ${taskLine(spawned, runtime)}`));
         for (const t of unblocked || []) rows.push(row(`Unblocked: ${t.key} (${short(t.title)})`));
       }
       return { heading: `Updated ${count} task${count === 1 ? '' : 's'}.`, rows };
@@ -292,7 +302,7 @@ async function executeAction(p, client, record) {
     case 'task_release': {
       const ref = key();
       const claim = action === 'task_claim';
-      const status = normalizeTaskStatus(p.status);
+      const status = runtime.normalizeTaskStatus(p.status);
       if (claim && !client.agent) throw new Error('Agent name was unavailable; send agent or name the Pi session.');
       const body = claim
         ? {
@@ -305,7 +315,7 @@ async function executeAction(p, client, record) {
         : { status };
       const { rev, task } = await write('POST', `${taskPath(ref)}/${claim ? 'claim' : 'release'}`, body);
       record(rev, task.key);
-      return { heading: `${claim ? 'Claimed' : 'Released'} ${taskLine(task)}${claim ? ` for ${short(task.claimedBy)}` : ''} (rev ${rev}).` };
+      return { heading: `${claim ? 'Claimed' : 'Released'} ${taskLine(task, runtime)}${claim ? ` for ${short(task.claimedBy)}` : ''} (rev ${rev}).` };
     }
     case 'comment_add':
     case 'comment_update': {
@@ -372,7 +382,7 @@ function discovery(pi) {
     const keepInactive =
       search?.deactivated ||
       ctx.sessionManager
-        .getBranch()
+        .getBranch(undefined, { images: 'defer' })
         .findLast(
           entry =>
             entry.type === 'message' &&
@@ -425,11 +435,12 @@ export default function gr8rExtension(pi) {
           const unexpected = Object.keys(args).find(field => !['action', 'agent', ...actionFields[action]].includes(field));
           if (unexpected) throw new Error(`${unexpected} does not apply to ${action}; omit it or choose another action.`);
         }
+        const runtime = await loadRuntime();
         const manager = ctx.sessionManager;
         const sessionId = manager.getSessionId().trim() || undefined;
-        const agent = args.agent ?? resolveSessionAgent({ name: manager.getSessionName(), file: manager.getSessionFile(), id: sessionId });
-        const client = new Gr8rClient({ agent, sessionId, signal });
-        const result = await executeAction(args, client, record);
+        const agent = args.agent ?? runtime.resolveSessionAgent({ name: manager.getSessionName(), file: manager.getSessionFile(), id: sessionId });
+        const client = new runtime.Gr8rClient({ agent, sessionId, signal });
+        const result = await executeAction(args, client, record, runtime);
         const { heading, rows = [], paged, linePage } = result;
         const offset = paged ? Math.min(args.offset ?? 0, rows.length) : 0;
         const end = paged ? Math.min(offset + (args.limit ?? (linePage ? DEFAULT_MAX_LINES - 2 : PAGE_SIZE)), rows.length) : rows.length;
