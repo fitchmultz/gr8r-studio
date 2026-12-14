@@ -8,20 +8,11 @@ import {
   taskReceiptOptions,
 } from '../cli/gr8r.js';
 import { searchMatcher } from '../src/core/domain.js';
-
-const PREVIEW_LENGTH = 160;
-const TASK_BODY_FIELDS = ['title', 'project', 'status', 'priority', 'assignee', 'parent', 'due', 'labels', 'deps', 'discoveredFrom', 'needsOwner'];
+import { clip, PREVIEW_LENGTH, short, singleLine, TASK_BODY_FIELDS } from './gr8r-shared.js';
 
 const pick = (args, fields) => Object.fromEntries(fields.filter(field => args[field] !== undefined).map(field => [field, args[field]]));
 const isBlank = value => typeof value !== 'string' || !value.trim();
 const taskPath = key => `/tasks/${encodeURIComponent(key)}`;
-const singleLine = value =>
-  String(value ?? '')
-    .replace(/\s+/g, ' ')
-    .trim();
-// In Unicode mode this removes only unpaired halves at a cut, not intact pairs.
-const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text).replace(/\p{Surrogate}/gu, '');
-const short = (value, length = PREVIEW_LENGTH) => clip(singleLine(value), length);
 
 function searchExcerpt({ value, from, to }) {
   const text = singleLine(value);

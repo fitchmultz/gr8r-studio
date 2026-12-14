@@ -3,9 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringEnum } from '@earendil-works/pi-ai';
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from '@earendil-works/pi-coding-agent';
+import { short, TASK_BODY_FIELDS } from './gr8r-shared.js';
 
 const PAGE_SIZE = 25;
-const taskFields = ['title', 'project', 'description', 'status', 'priority', 'assignee', 'parent', 'due', 'labels', 'deps', 'discoveredFrom', 'needsOwner'];
+const taskFields = [...TASK_BODY_FIELDS, 'description'];
 const receiptFields = ['commit', 'pr', 'verified'];
 const paging = ['offset', 'limit'];
 const actionFields = {
@@ -93,14 +94,6 @@ const outputSchema = {
     nextOffset: integer(0, 'Offset for the next page when more results are available.'),
   },
 };
-
-const singleLine = value =>
-  String(value ?? '')
-    .replace(/\s+/g, ' ')
-    .trim();
-// In Unicode mode this removes only unpaired halves at a cut, not intact pairs.
-const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text).replace(/\p{Surrogate}/gu, '');
-const short = (value, length = 160) => clip(singleLine(value), length);
 
 function discovery(pi) {
   let warned = false;
