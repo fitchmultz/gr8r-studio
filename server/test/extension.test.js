@@ -304,6 +304,45 @@ test('a long committed prefix never hides the first batch error', async t => {
   assert.match(partial.content[0].text, /Stopped at AA-999: Task not found: AA-999\n65 change\(s\) applied: AA-201/);
 });
 
+test('native gr8r distinguishes an archived project from a newly created task', async t => {
+  const { client, call, invoke } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  await client.request('PATCH', '/projects/AA', { archived: true });
+  const created = await call({ action: 'task_create', project: 'AA', title: 'New work' });
+  const { keys, rev } = created.details;
+  const claim = await invoke({ action: 'task_claim', keys, force: true });
+  assert.equal(claim.isError, true);
+  assert.match(claim.content[0].text, /AA-201.*project AA is archived/i);
+  assert.doesNotMatch(claim.content[0].text, /archived task|gr8r search|connectivity/i);
+  const view = await call({ action: 'task_view', keys });
+  assert.equal(view.details.rev, rev);
+  for (const result of [created, view, await call({ action: 'tasks', project: 'AA' })]) {
+    assert.match(result.text, /project archived/);
+    assert.doesNotMatch(result.text, /task archived/);
+  }
+  assert.match((await call({ action: 'projects', archived: true })).text, /AA .*archived/);
+  const { task } = await client.request('GET', '/tasks/AA-201');
+  assert.equal(task.projectArchived, true);
+  assert.ok(!task.archived);
+  assert.equal(task.claimedBy, null);
+  await client.request('PATCH', '/projects/AA', { archived: false });
+  assert.doesNotMatch((await call({ action: 'task_claim', keys })).text, /archived/);
+});
+
+test('native gr8r identifies an archived task without blaming its active project', async t => {
+  const { client, call, invoke } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const { details } = await call({ action: 'task_create', project: 'AA', title: 'First' });
+  await client.request('PATCH', '/tasks/AA-201', { archived: true });
+  const claim = await invoke({ action: 'task_claim', keys: details.keys });
+  assert.equal(claim.isError, true);
+  assert.match(claim.content[0].text, /archived task AA-201/);
+  assert.doesNotMatch(claim.content[0].text, /project AA|gr8r search|connectivity/i);
+  const view = await call({ action: 'task_view', keys: details.keys });
+  assert.match(view.text, /task archived/);
+  assert.doesNotMatch(view.text, /project archived/);
+});
+
 test('native gr8r failures reject through codemode and report which batch changes applied', async t => {
   const { client, invoke, tool } = await startWorkspace(t);
   await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });

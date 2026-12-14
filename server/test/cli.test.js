@@ -162,6 +162,18 @@ async function startCliWorkspace(t) {
   return { dir, env, run, json: async (argv, options) => JSON.parse((await run([...argv, '--json'], options)).stdout) };
 }
 
+test('the CLI shows an archived project on task creation and inspection', async t => {
+  const { json, run } = await startCliWorkspace(t);
+  await json(['project', 'create', 'Alpha', '--key', 'AA']);
+  await json(['project', 'update', 'AA', '--archive']);
+  assert.match((await run(['task', 'create', 'First', '-p', 'AA'])).stdout, /project archived/);
+  assert.match((await run(['task', 'view', 'AA-201'])).stdout, /project archived/);
+  assert.match((await run(['tasks', '-p', 'AA'])).stdout, /project archived/);
+  await json(['project', 'update', 'AA', '--restore']);
+  assert.equal((await json(['task', 'view', 'AA-201'])).task.projectArchived, false);
+  assert.doesNotMatch((await run(['task', 'view', 'AA-201'])).stdout, /archived/);
+});
+
 test('batch updates commit once per resolved task and preserve the guarded revision', async t => {
   const { json, run } = await startCliWorkspace(t);
   await json(['project', 'create', 'Alpha', '--key', 'AA']);

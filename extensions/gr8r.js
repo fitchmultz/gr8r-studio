@@ -3,7 +3,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringEnum } from '@earendil-works/pi-ai';
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from '@earendil-works/pi-coding-agent';
-import { formatTaskDetail, Gr8rClient, normalizeTaskStatus, resolveSessionAgent, taskReceiptOptions } from '../cli/gr8r.js';
+import {
+  formatTaskDetail,
+  Gr8rClient,
+  normalizeTaskStatus,
+  projectArchiveNote,
+  resolveSessionAgent,
+  taskArchiveNote,
+  taskReceiptOptions,
+} from '../cli/gr8r.js';
 
 const PAGE_SIZE = 25;
 const taskFields = ['title', 'project', 'description', 'status', 'priority', 'assignee', 'parent', 'due', 'labels', 'deps', 'discoveredFrom', 'needsOwner'];
@@ -137,7 +145,7 @@ function taskInput(p, sessionId) {
 }
 
 function taskLine(t) {
-  return `${t.key} [${t.status}] ${short(t.title)}${t.blocked ? ` (blocked by ${short(t.openDepKeys.join(', '))})` : ''}`;
+  return `${t.key} [${t.status}] ${short(t.title)}${taskArchiveNote(t)}${t.blocked ? ` (blocked by ${short(t.openDepKeys.join(', '))})` : ''}`;
 }
 
 const row = (text, key) => ({ text, key });
@@ -169,7 +177,7 @@ async function executeAction(p, client, record) {
       return list(
         rev,
         'Projects',
-        projects.map(proj => row(`${proj.key} [${proj.status}] ${short(proj.name)} — ${proj.openCount} open`, proj.key)),
+        projects.map(proj => row(`${proj.key} [${proj.status}] ${short(proj.name)}${projectArchiveNote(proj)} — ${proj.openCount} open`, proj.key)),
       );
     }
     case 'tasks': {
@@ -441,7 +449,7 @@ export default function gr8rExtension(pi) {
             : 'No changes made.';
         const uncertain = err?.outcomeUnknown ? ' The last write has an unknown outcome; inspect state before retrying.' : '';
         const hint =
-          err?.outcomeUnknown || details.count
+          err?.outcomeUnknown || details.count || (action === 'task_claim' && err?.status === 409)
             ? action.startsWith('doc_')
               ? 'Use gr8r with action "doc_view" to check the document.'
               : 'Use gr8r with action "task_view" to check the affected tasks.'
