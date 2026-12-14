@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
 import { Gr8rClient } from '../../cli/gr8r.js';
 import gr8rExtension from '../../extensions/gr8r.js';
 import { startServer } from '../server.js';
+
+const execFileAsync = promisify(execFile);
 
 function register(search = {}) {
   const tools = [];
@@ -540,4 +544,77 @@ test('native gr8r caps large tool replies and provides the full text and a conti
   const offset = Number(/"offset":(\d+)/.exec(result.text)[1]);
   assert.ok(offset > 0);
   assert.match((await call({ ...args, offset })).text, /\[2-3 of 3\]/);
+});
+
+test('ensureDiscovery requests deferred images when inspecting the session branch', async () => {
+  const { events, notify } = register();
+  const calls = [];
+  const ctx = {
+    sessionManager: {
+      getBranch: (...args) => {
+        calls.push(args);
+        return [{ type: 'message', message: { role: 'system', toolsRemoved: [{ name: 'tool_search' }] } }];
+      },
+    },
+    ui: { notify },
+  };
+  await events.get('session_start')({ type: 'session_start', reason: 'startup' }, ctx);
+  await events.get('session_tree')({}, ctx);
+  assert.deepEqual(calls, [
+    [undefined, { images: 'defer' }],
+    [undefined, { images: 'defer' }],
+  ]);
+});
+
+test('gr8r extension defers loading gr8r-actions.js, cli/gr8r.js, and src/core/domain.js until first execute()', async () => {
+  const extensionUrl = new URL('../../extensions/gr8r.js', import.meta.url).href;
+  const script = `
+    import { registerHooks } from 'node:module';
+    const loaded = [];
+    registerHooks({
+      resolve(specifier, context, next) {
+        const res = next(specifier, context);
+        if (
+          res.url.endsWith('/extensions/gr8r-actions.js') ||
+          res.url.endsWith('/cli/gr8r.js') ||
+          res.url.endsWith('/src/core/domain.js')
+        ) {
+          loaded.push(res.url);
+        }
+        return res;
+      },
+    });
+    const { default: gr8rExtension } = await import(${JSON.stringify(extensionUrl)});
+    const tools = [];
+    const events = new Map();
+    let active = ['read'];
+    gr8rExtension({
+      registerTool: tool => tools.push(tool),
+      on: (name, handler) => events.set(name, handler),
+      getAllTools: () => [...tools, { name: 'tool_search', reachesTools: () => 'all' }],
+      getActiveTools: () => active,
+      setActiveTools: next => { active = next; },
+    });
+    const ctx = {
+      sessionManager: {
+        getBranch: () => [],
+        getSessionId: () => 'session-1',
+        getSessionName: () => 'tester',
+        getSessionFile: () => undefined,
+      },
+      ui: { notify: () => {} },
+    };
+    await events.get('session_start')({ type: 'session_start', reason: 'startup' }, ctx);
+    await events.get('session_tree')({}, ctx);
+    const beforeExecute = [...loaded];
+    await tools[0].execute('call-1', { action: 'unknown_action' }, undefined, undefined, ctx);
+    const afterExecute = [...loaded];
+    process.stdout.write(JSON.stringify({ beforeExecute, afterExecute }));
+  `;
+  const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', script]);
+  const { beforeExecute, afterExecute } = JSON.parse(stdout);
+  assert.deepEqual(beforeExecute, []);
+  assert.ok(afterExecute.some(url => url.endsWith('/extensions/gr8r-actions.js')));
+  assert.ok(afterExecute.some(url => url.endsWith('/cli/gr8r.js')));
+  assert.ok(afterExecute.some(url => url.endsWith('/src/core/domain.js')));
 });
