@@ -9,7 +9,7 @@ import { Gr8rClient } from '../../cli/gr8r.js';
 import gr8rExtension from '../../extensions/gr8r.js';
 import { startServer } from '../server.js';
 
-function register() {
+function register(search = {}) {
   const tools = [];
   const events = new Map();
   let active = ['read'];
@@ -17,7 +17,7 @@ function register() {
   gr8rExtension({
     registerTool: tool => tools.push(tool),
     on: (name, handler) => events.set(name, handler),
-    getAllTools: () => [...tools, { name: 'tool_search', reachesTools: () => 'all' }],
+    getAllTools: () => [...tools, { name: 'tool_search', reachesTools: () => 'all', ...search }],
     getActiveTools: () => active,
     setActiveTools: tools => {
       active = tools;
@@ -43,9 +43,24 @@ test('Pi registers one deferred gr8r tool and leaves an explicitly removed tool_
   await events.get('session_tree')({}, removed);
   assert.deepEqual(active(), ['read']);
   assert.match(warnings[0], /Enable tool_search or codemode/);
-  await events.get('session_start')({}, ctx);
+  await events.get('session_start')({ type: 'session_start', reason: 'startup' }, ctx);
   assert.deepEqual(active(), ['read', 'tool_search']);
 });
+
+for (const reason of ['startup', 'reload']) {
+  test(`Pi respects a pre-prompt tool_search deactivation on ${reason} but enables untouched search`, async () => {
+    const disabled = register({ deactivated: true });
+    const untouched = register();
+    const sessionManager = { getBranch: () => [] };
+    for (const { events, notify } of [disabled, untouched]) {
+      await events.get('session_start')({ type: 'session_start', reason }, { sessionManager, ui: { notify } });
+    }
+    assert.deepEqual(disabled.active(), ['read']);
+    assert.match(disabled.warnings[0], /Enable tool_search or codemode/);
+    assert.deepEqual(untouched.active(), ['read', 'tool_search']);
+    assert.deepEqual(untouched.warnings, []);
+  });
+}
 
 test('Pi schema compiles the closed tool declaration and coerces a single key to a list', async () => {
   const { tool } = register();
