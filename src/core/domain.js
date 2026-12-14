@@ -2564,21 +2564,8 @@ export function queryTasks(data, filters = {}, opts = {}) {
       return true;
     });
   }
-  if (filters.q) {
-    const q = String(filters.q).trim().toLowerCase();
-    if (q) {
-      out = out.filter(
-        t =>
-          t.key.toLowerCase().includes(q) ||
-          t.title.toLowerCase().includes(q) ||
-          stripHtml(t.desc).toLowerCase().includes(q) ||
-          (t.prs || []).some(
-            pr =>
-              `${pr.repo}#${pr.number}`.toLowerCase().includes(q) || (pr.title || '').toLowerCase().includes(q) || (pr.headRef || '').toLowerCase().includes(q),
-          ),
-      );
-    }
-  }
+  const search = searchMatcher(filters.q);
+  if (search) out = out.filter(search.task);
 
   const sortField = filters.sort || (readyFlag ? 'ready' : 'manual');
   const dir = filters.dir === 'desc' || filters.dir === -1 || filters.dir === '-1' ? -1 : 1;
@@ -2619,21 +2606,58 @@ export function queryTasks(data, filters = {}, opts = {}) {
   return out;
 }
 
+// Search the original fields before any one-line display formatting. Ranges are in the original text.
+export function searchMatcher(query) {
+  const needle = String(query || '')
+    .trim()
+    .toLowerCase();
+  if (!needle) return null;
+
+  function text(value, field, ref) {
+    if (!value) return null;
+    const lower = value.toLowerCase();
+    const index = lower.indexOf(needle);
+    if (index < 0) return null;
+    const [from, to] = lower.length === value.length ? [index, index + needle.length] : originalRange(value, index, needle.length);
+    return { value, from, to, field, ref };
+  }
+
+  function task(t) {
+    const hit = text(t.key, 'key') || text(t.title, 'title') || text(stripHtml(t.desc), 'description');
+    if (hit) return hit;
+    for (const pr of t.prs || []) {
+      const ref = `${pr.repo}#${pr.number}`;
+      const match = text(ref, 'reference') || text(pr.title, 'prTitle', ref) || text(pr.headRef, 'headRef', ref);
+      if (match) return match;
+    }
+    return null;
+  }
+
+  return { text, task };
+}
+
+// Lowercasing can expand a character (İ → i plus combining dot). Recover both original boundaries.
+function originalRange(text, index, length) {
+  let from = 0;
+  let to = 0;
+  let folded = 0;
+  for (const char of text) {
+    folded += char.toLowerCase().length;
+    to += char.length;
+    if (folded <= index) from = to;
+    if (folded >= index + length) break;
+  }
+  return [from, to];
+}
+
 export function searchWorkspace(data, query, opts = {}) {
   const actor = opts.actor ?? data.me;
   const taskLimit = opts.limit === null ? Infinity : (opts.limit ?? 30);
-  const q = String(query || '')
-    .trim()
-    .toLowerCase();
-  if (!q) return { tasks: [], projects: [], people: [], files: [], docs: [], comments: [] };
-  const has = s => (s || '').toLowerCase().includes(q);
+  const search = searchMatcher(query);
+  if (!search) return { tasks: [], projects: [], people: [], files: [], docs: [], comments: [] };
+  const has = search.text;
   return {
-    tasks: allTasksOf(data, actor)
-      .filter(
-        t =>
-          has(t.title) || has(t.key) || has(stripHtml(t.desc)) || (t.prs || []).some(pr => has(`${pr.repo}#${pr.number}`) || has(pr.title) || has(pr.headRef)),
-      )
-      .slice(0, taskLimit),
+    tasks: allTasksOf(data, actor).filter(search.task).slice(0, taskLimit),
     projects: visibleProjectsOf(data, actor).filter(p => has(p.name) || has(p.key) || has(p.desc)),
     people: (data.members || []).filter(m => has(m.name) || has(m.email) || has(m.title)),
     files: (data.files || []).filter(f => has(f.name) && canSeeProject(data, findProject(data, f.project), actor)),
