@@ -192,6 +192,48 @@ test('native gr8r runs workspace actions against the server and attributes chang
   assert.match(searchPage2.text, /\[26-31 of 31\]/);
 });
 
+test('search shows the matching comment passage on its own page', async t => {
+  const { client, call } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const { details } = await call({ action: 'task_create', project: 'AA', title: 'Needle in title', description: 'Needle in description' });
+  const text = `${'🧪'.repeat(200)}\nBefore NEEDLE after ${'z'.repeat(300)}`;
+  await call({ action: 'comment_add', keys: details.keys, text });
+  const args = { action: 'search', query: 'needle', limit: 1 };
+  const first = await call(args);
+  assert.match(first.text, /^Task AA-201 \[todo\] Needle in title$/m);
+  assert.equal(first.structuredContent.nextOffset, 1);
+  const second = await call({ ...args, offset: first.structuredContent.nextOffset });
+  assert.equal(second.structuredContent.nextOffset, undefined);
+  assert.equal(second.details.count, 2);
+  assert.deepEqual(second.details.keys, details.keys);
+  const [, line] = second.text.split('\n');
+  assert.match(line, /^Comment \S+ on AA-201: ….*Before NEEDLE after .*…$/);
+  assert.ok(line.isWellFormed());
+  assert.ok(line.split(': ')[1].length <= 160);
+});
+
+test('search adds the matching description without replacing the task title, status or blockers', async t => {
+  const { client, call } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  await call({ action: 'task_create', project: 'AA', title: 'Prerequisite' });
+  const description = `${'x'.repeat(300)}\n\nResolved **error** code C++`;
+  await call({ action: 'task_create', project: 'AA', title: 'Follow-up', deps: ['AA-201'], description });
+  const result = await call({ action: 'search', query: 'ERROR CODE C++' });
+  assert.match(result.text, /^Task AA-202 \[todo\] Follow-up \(blocked by AA-201\) — ….*Resolved error code C\+\+$/m);
+  assert.deepEqual(result.details.keys, ['AA-202']);
+});
+
+test('search identifies the matching linked pull request when the task itself does not mention the query', async t => {
+  const { client, call } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  await call({ action: 'task_create', project: 'AA', title: 'Follow-up' });
+  await client.request('POST', '/github/pull-requests', { repo: 'owner/repo', number: 12, title: 'Restore previews (AA-201)', headRef: 'fix/snippets' });
+  const search = async query => (await call({ action: 'search', query })).text;
+  assert.match(await search('previews'), /^Task AA-201 \[review\] Follow-up — owner\/repo#12: Restore previews \(AA-201\)$/m);
+  assert.match(await search('snippets'), /owner\/repo#12: fix\/snippets/);
+  assert.match(await search('repo#12'), /Follow-up — owner\/repo#12$/m);
+});
+
 test('doc_upsert targets a normalized explicit slug, never a matching title', async t => {
   const { client, call } = await startWorkspace(t);
   await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });

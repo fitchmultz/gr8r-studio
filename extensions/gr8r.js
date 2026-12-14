@@ -12,6 +12,7 @@ import {
   taskArchiveNote,
   taskReceiptOptions,
 } from '../cli/gr8r.js';
+import { stripHtml } from '../src/core/markdown.js';
 
 const PAGE_SIZE = 25;
 const taskFields = ['title', 'project', 'description', 'status', 'priority', 'assignee', 'parent', 'due', 'labels', 'deps', 'discoveredFrom', 'needsOwner'];
@@ -106,12 +107,26 @@ const outputSchema = {
 const pick = (args, fields) => Object.fromEntries(fields.filter(field => args[field] !== undefined).map(field => [field, args[field]]));
 const isBlank = value => typeof value !== 'string' || !value.trim();
 const taskPath = key => `/tasks/${encodeURIComponent(key)}`;
-const short = (value, length = 160) => {
-  const text = String(value ?? '')
+const PREVIEW_LENGTH = 160;
+const singleLine = value =>
+  String(value ?? '')
     .replace(/\s+/g, ' ')
     .trim();
-  return text.length > length ? `${text.slice(0, length - 1)}…` : text;
-};
+const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
+const short = (value, length = PREVIEW_LENGTH) => clip(singleLine(value), length);
+
+function searchExcerpt(value, needle) {
+  const text = singleLine(value);
+  const match = text.toLowerCase().indexOf(needle);
+  if (match < 0) return '';
+  if (text.length <= PREVIEW_LENGTH) return text;
+  // Leave early matches in place and center late ones between the two ellipses.
+  const context = Math.max(0, Math.floor((PREVIEW_LENGTH - 2 - needle.length) / 2));
+  const start = match + needle.length < PREVIEW_LENGTH ? 0 : Math.min(match - context, text.length - PREVIEW_LENGTH + 1);
+  const prefix = start ? '…' : '';
+  // In Unicode mode this removes only unpaired halves at a cut, not intact pairs.
+  return prefix + clip(text.slice(start), PREVIEW_LENGTH - prefix.length).replace(/\p{Surrogate}/gu, '');
+}
 
 function requireText(field, value) {
   if (isBlank(value)) throw new Error(`${field} was ${JSON.stringify(value) ?? 'omitted'}; send a non-empty ${field}.`);
@@ -144,8 +159,25 @@ function taskInput(p, sessionId) {
   };
 }
 
-function taskLine(t) {
-  return `${t.key} [${t.status}] ${short(t.title)}${taskArchiveNote(t)}${t.blocked ? ` (blocked by ${short(t.openDepKeys.join(', '))})` : ''}`;
+function taskLine(t, title = short(t.title)) {
+  return `${t.key} [${t.status}] ${title}${taskArchiveNote(t)}${t.blocked ? ` (blocked by ${short(t.openDepKeys.join(', '))})` : ''}`;
+}
+
+function taskSearchLine(t, needle) {
+  if (t.key.toLowerCase().includes(needle)) return taskLine(t);
+  const title = searchExcerpt(t.title, needle);
+  if (title) return taskLine(t, title);
+  const line = taskLine(t);
+  const description = searchExcerpt(stripHtml(t.desc), needle);
+  if (description) return `${line} — ${description}`;
+  for (const pr of t.prs || []) {
+    const ref = `${pr.repo}#${pr.number}`;
+    const reference = searchExcerpt(ref, needle);
+    if (reference) return `${line} — ${reference}`;
+    const excerpt = searchExcerpt(pr.title, needle) || searchExcerpt(pr.headRef, needle);
+    if (excerpt) return `${line} — ${short(ref)}: ${excerpt}`;
+  }
+  return line;
 }
 
 const row = (text, key) => ({ text, key });
@@ -210,13 +242,15 @@ async function executeAction(p, client, record) {
       );
     }
     case 'search': {
-      const { rev, tasks, projects, docs, people, comments, files } = await get(queryPath('/search', { q: requireText('query', p.query) }));
+      const query = requireText('query', p.query);
+      const needle = singleLine(query).toLowerCase();
+      const { rev, tasks, projects, docs, people, comments, files } = await get(queryPath('/search', { q: query }));
       return list(rev, 'Search results', [
-        ...tasks.map(t => row(`Task ${taskLine(t)}`, t.key)),
+        ...tasks.map(t => row(`Task ${taskSearchLine(t, needle)}`, t.key)),
         ...projects.map(proj => row(`Project ${proj.key}: ${short(proj.name)}`, proj.key)),
         ...docs.map(doc => row(`Doc ${doc.projectKey}/${doc.slug}: ${short(doc.title)}`, doc.id)),
         ...people.map(person => row(`Person ${person.id}: ${short(person.name)}`, person.id)),
-        ...comments.map(c => row(`Comment ${c.id} on ${c.taskKey}: ${short(c.text)}`, c.taskKey)),
+        ...comments.map(c => row(`Comment ${c.id} on ${c.taskKey}: ${searchExcerpt(c.text, needle)}`, c.taskKey)),
         ...files.map(f => row(`File ${f.id}: ${short(f.name)}`, f.taskKey)),
       ]);
     }
