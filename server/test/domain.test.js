@@ -350,6 +350,19 @@ test('duplicating projects/tasks and moving+completing recurring tasks preserve 
   assert.equal(moveDone.spawned.desc, '<p>Hello &amp; world</p>');
 });
 
+test('a claim in a task patch checks the destination project and the requested archive state', () => {
+  const { data } = createDefaultState(FIXED_NOW);
+  const source = createProject(data, { key: 'AA', name: 'Alpha' });
+  const target = createProject(data, { key: 'BB', name: 'Beta' });
+  const task = createTask(data, { project: source.id, title: 'First' });
+  updateProject(data, target, { archived: true });
+  const claim = { project: target.id, claimedBy: 'pi:worker' };
+  assert.throws(() => applyTaskPatch(data, task, claim), { status: 409, message: /project BB is archived/ });
+  assert.throws(() => applyTaskPatch(data, task, { ...claim, archived: true }), { status: 409, message: /archived task .*project BB is also archived/ });
+  assert.equal(task.project, source.id);
+  assert.ok(!task.claimedBy);
+});
+
 test('stale dependencies, removed members, and archived project queries preserve invariants cleanly', () => {
   const { data } = createDefaultState(FIXED_NOW);
   data.members.push({ id: 'm2', name: 'Sam Rivera', email: 'sam@example.com', role: 'Member' });

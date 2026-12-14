@@ -483,11 +483,15 @@ function formatTable(rows, columns) {
   return [head, ...lines].join('\n');
 }
 
+export const projectArchiveNote = p => (p.archived ? ' (archived)' : '');
+export const taskArchiveNote = t => `${t.archived ? ' (task archived)' : ''}${t.projectArchived ? ' (project archived)' : ''}`;
+const formatTaskStatus = t => t.status + taskArchiveNote(t);
+
 export function formatTaskDetail(payload) {
   const { rev, task: t, subIssues = [], comments = [] } = payload;
   const lines = [
     `${t.key}  ${t.title}`,
-    `Status: ${t.status} | Priority: ${t.priority} | Project: ${t.projectKey || t.project} (${t.projectName || ''}) | Rev: ${rev}`,
+    `Status: ${formatTaskStatus(t)} | Priority: ${t.priority} | Project: ${t.projectKey || t.project} (${t.projectName || ''}) | Rev: ${rev}`,
     `Assignee: ${t.assigneeName || 'Unassigned'}${t.due ? ` | Due: ${t.due}` : ''}${t.start ? ` | Start: ${t.start}` : ''}${t.estimate ? ` | Est: ${t.estimate}` : ''}`,
   ];
   if (t.claimedBy) lines.push(`Claimed by: ${t.claimedBy}${t.claimedAt ? ` (${new Date(t.claimedAt).toISOString()})` : ''}`);
@@ -1278,7 +1282,7 @@ export async function runCli(argv, io = {}) {
         ['KEY', p => p.key],
         ['ID', p => p.id],
         ['NAME', p => p.name],
-        ['STATUS', p => (p.archived ? `${p.status} (archived)` : p.status)],
+        ['STATUS', p => p.status + projectArchiveNote(p)],
         ['TASKS', p => `${p.doneCount}/${p.taskCount - (p.canceledCount || 0)}`],
         ['DUE', p => p.due || '-'],
       ]),
@@ -1295,7 +1299,7 @@ export async function runCli(argv, io = {}) {
       const p = res.project;
       const activeTotal = p.taskCount - (p.canceledCount || 0);
       const cancelSuffix = p.canceledCount ? `, ${p.canceledCount} canceled` : '';
-      stdout(`${p.key}  ${p.name} (${p.status}) — ${p.progress}% (${p.doneCount}/${activeTotal} done${cancelSuffix}) | rev ${res.rev}`);
+      stdout(`${p.key}  ${p.name} (${p.status})${projectArchiveNote(p)} — ${p.progress}% (${p.doneCount}/${activeTotal} done${cancelSuffix}) | rev ${res.rev}`);
       if (p.desc) stdout(p.desc);
       if (p.milestones?.length) {
         stdout('\nMilestones:');
@@ -1305,7 +1309,7 @@ export async function runCli(argv, io = {}) {
       stdout(
         formatTable(res.tasks, [
           ['KEY', t => t.key],
-          ['STATUS', t => t.status],
+          ['STATUS', formatTaskStatus],
           ['PRIO', t => t.priority],
           ['SUBS', t => (t.subtaskCount ? `${t.subtaskDoneCount}/${t.subtaskCount}` : '-')],
           ['DUE', t => t.due || '-'],
@@ -1383,7 +1387,7 @@ export async function runCli(argv, io = {}) {
       }
       const res = await client.request('PATCH', `/projects/${encodeURIComponent(ref)}`, body);
       if (opts.json) return outJson(res);
-      stdout(`Updated project ${res.project.key}: ${res.project.name} (${res.project.status}) [rev ${res.rev}]`);
+      stdout(`Updated project ${res.project.key}: ${res.project.name} (${res.project.status})${projectArchiveNote(res.project)} [rev ${res.rev}]`);
       return 0;
     }
     if (sub === 'delete') {
@@ -1469,7 +1473,7 @@ export async function runCli(argv, io = {}) {
     stdout(
       formatTable(res.tasks, [
         ['KEY', t => t.key],
-        ['STATUS', t => t.status],
+        ['STATUS', formatTaskStatus],
         ['PRIO', t => t.priority],
         ['ASSIGNEE', t => (t.claimedBy ? `${t.assigneeName || '-'} [${t.claimedBy}]` : t.assigneeName || '-')],
         ['SUBS', t => (t.subtaskCount ? `${t.subtaskDoneCount}/${t.subtaskCount}` : '-')],
@@ -1524,7 +1528,7 @@ export async function runCli(argv, io = {}) {
       Object.assign(body, taskReceiptOptions(opts, client.sessionId, body.status));
       const res = await client.request('POST', '/tasks', body);
       if (opts.json) return outJson(res);
-      stdout(`Created ${res.task.key}: ${res.task.title} [rev ${res.rev}]`);
+      stdout(`Created ${res.task.key}: ${res.task.title}${taskArchiveNote(res.task)} [rev ${res.rev}]`);
       return 0;
     }
     if (sub === 'claim') {
@@ -1626,7 +1630,7 @@ export async function runCli(argv, io = {}) {
         for await (const res of client.patchTasks(refs, body)) {
           results.push(res);
           if (!opts.json) {
-            stdout(`Updated ${res.task.key} -> ${res.task.status}: ${res.task.title} [rev ${res.rev}]`);
+            stdout(`Updated ${res.task.key} -> ${formatTaskStatus(res.task)}: ${res.task.title} [rev ${res.rev}]`);
             if (res.spawned) stdout(`Spawned next occurrence ${res.spawned.key} (due ${res.spawned.due})`);
             for (const t of res.unblocked || []) stdout(`Unblocked: ${t.key} (${t.title})`);
           }
@@ -2114,7 +2118,7 @@ export async function runCli(argv, io = {}) {
     stdout(`Projects (${res.projects.length}):`);
     for (const p of res.projects) stdout(`  ${p.key}  ${p.name} (${p.status})`);
     stdout(`Tasks (${res.tasks.length}):`);
-    for (const t of res.tasks) stdout(`  ${t.key}  [${t.status}] ${t.title}`);
+    for (const t of res.tasks) stdout(`  ${t.key}  [${t.status}] ${t.title}${taskArchiveNote(t)}`);
     if (res.people?.length) {
       stdout(`People (${res.people.length}):`);
       for (const m of res.people) stdout(`  ${m.id}  ${m.name}${m.role ? ` (${m.role})` : ''}`);

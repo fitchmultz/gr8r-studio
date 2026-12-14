@@ -764,6 +764,14 @@ export function normalizeAgentName(raw) {
 
 const releasesClaim = status => status === 'review' || isClosedStatus(status);
 
+function assertClaimNotArchived(key, archived, project) {
+  if (archived) {
+    const also = project?.archived ? `; project ${project.key} is also archived` : '';
+    throw new DomainError(`Cannot claim archived task ${key}${also}`, 409);
+  }
+  if (project?.archived) throw new DomainError(`Cannot claim task ${key} while project ${project.key} is archived`, 409);
+}
+
 function clearClaim(task, agent = null, previousClaim = task.claimedBy) {
   const hadClaim = Boolean(task.claimedBy || task.claimedAt != null || task.claimedSessionId != null || task.claimExpiresAt != null);
   const lastAgent = previousClaim || agent || task.lastAgent;
@@ -1960,9 +1968,9 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
   if (rawPatch.claimedBy !== undefined) {
     const nextClaim = normalizeAgentName(rawPatch.claimedBy);
     const nextStatus = patch.status ?? t.status;
-    const nextArchived = patch.archived ?? !!t.archived;
-    if (nextClaim && (nextArchived || releasesClaim(nextStatus) || findProject(data, targetProject)?.archived)) {
-      throw new DomainError(`Cannot claim task ${t.key} in ${nextArchived || findProject(data, targetProject)?.archived ? 'archived' : nextStatus} state`, 409);
+    if (nextClaim) {
+      assertClaimNotArchived(t.key, patch.archived ?? t.archived, findProject(data, targetProject));
+      if (releasesClaim(nextStatus)) throw new DomainError(`Cannot claim task ${t.key} in ${nextStatus} state`, 409);
     }
     patch.claimedBy = nextClaim;
   }
@@ -2140,7 +2148,7 @@ export function claimTask(data, taskOrRef, opts = {}) {
   const ttlMs = opts.ttlMs ?? DEFAULT_CLAIM_TTL_MS;
   if (!Number.isFinite(ttlMs) || ttlMs <= 0 || !Number.isFinite(now + ttlMs)) throw new DomainError('ttlMs must be a positive number of milliseconds');
   const t = requireTask(data, taskOrRef);
-  if (t.archived || findProject(data, t.project)?.archived) throw new DomainError(`Cannot claim archived task ${t.key}`, 409);
+  assertClaimNotArchived(t.key, t.archived, findProject(data, t.project));
   if (opts.status !== undefined && releasesClaim(validateStatus(opts.status))) {
     throw new DomainError('Cannot claim a task into review or a closed status');
   }
@@ -2428,6 +2436,7 @@ export function formatTaskForApi(data, t, now = Date.now()) {
     openDepKeys: openDeps.map(d => d.key),
     projectKey: p?.key || null,
     projectName: p?.name || null,
+    projectArchived: Boolean(p?.archived),
     assigneeName: findMember(data, t.assignee)?.name || null,
     depKeys: (t.deps || []).map(id => findTask(data, id)?.key).filter(Boolean),
     blocksKeys: (data.tasks || []).filter(other => !other.archived && (other.deps || []).includes(t.id)).map(other => other.key),
