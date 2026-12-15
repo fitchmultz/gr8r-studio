@@ -1,34 +1,38 @@
 # Gr8r Studio — Agent Guide
 
-## Remotes & PRs
+## Overview
 
-- `origin` is `fitchmultz/gr8r-studio`; `upstream` is `gr8rstudio/gr8r-studio`.
-- Always target `origin` explicitly (`gh-personal pr ... -R fitchmultz/gr8r-studio`, `gh stack --remote origin`).
+This fork extends `gr8rstudio/gr8r-studio` with a self-hosted workspace, task claims, GitHub PR syncing, the `gr8r` CLI and a Pi tool. The browser can run standalone; CLI and Pi operations require a server.
 
-## Domain & Tool Alignment
+## Architecture and code map
 
-- Keep domain rules and mutations in `src/core/domain.js` so the browser UI, REST API (`server/api.js`), and CLI (`cli/gr8r.js`) enforce identical invariants.
-- Keep `extensions/gr8r.js` aligned with `cli/gr8r.js` when task, claim, comment, subtask, inbox, or doc capabilities change.
+- Browser: `src/main.js` boots the app. Follow `src/actions/events.js` → handlers in `src/actions/` → `src/core/store.js`. See `src/pages/home.js`, `inbox.js` and `shipped.js` for work queues and outcomes.
+- Persistence: `src/core/idb.js` stores local data. `src/core/sync.js` exchanges changes with `server/server.js`; `server/store-sqlite.js` stores workspace data and `server/blobs.js` stores attachments.
+- Agent requests: `extensions/gr8r.js` → `runAction` in `extensions/gr8r-actions.js` → `cli/gr8r.js` → `server/api.js`. Shared domain rules live in `src/core/domain.js`.
 
-## Production Deployment (`m1-mbp`)
+## Documentation map
 
-Gr8r Studio runs natively on **`m1-mbp`** (`~/Projects/gr8r-studio`) on `127.0.0.1:4180`, served privately via Tailscale Serve at `https://m1-mbp.tail854973.ts.net:8443`. LaunchAgents in `user/$uid` (`com.fitchmultz.gr8r`, `com.fitchmultz.gr8r-backup`, `com.fitchmultz.gr8r-github-sync`) are managed by `fitchmultz/dotfiles` (`~/Library/Logs/gr8r*/`).
+- [README](README.md): standalone and shared setup. [Gr8r skill](skills/gr8r-studio/SKILL.md): tool actions, CLI-only operations and task workflows.
+- [Architecture](docs/architecture.md): rendering, sync and PR updates.
+- [Deployment](docs/deployment.md): authentication, backups, Docker, Tailscale and Mitch’s production runbook.
 
-- **Authoritative state:** `~/Projects/gr8r-studio/server/data/state.sqlite` (WAL) and `server/data/blobs/`. Use `GET /api/backup/sqlite` for hot snapshots; never copy `state.sqlite` mid-write or overwrite/delete `server/data/` or `.env`.
-- **Always build with `npm run build:server`** (`VITE_SYNC_URL=/api vite build`) on `m1-mbp`. Never deploy a bare `npm run build` (compiles standalone IndexedDB mode without `/api` sync).
+## Invariants and gotchas
+
+- Keep mutations in `src/core/domain.js` so browser, API and CLI enforce identical rules. Keep Pi actions, CLI commands and the skill aligned when task, claim, comment, subtask, inbox or doc behavior changes.
+- Set `GR8R_URL` before starting Pi or the CLI. Check `gr8r config show` and `gr8r status` before writing. The fallback URL is personal. Use targeted operations, never whole-workspace sync for task edits.
+- `npm run build` produces standalone assets. A shared deployment requires `npm run build:server`. Preserve `server/data/` and `.env`; use `GET /api/backup/sqlite` for live database snapshots.
+- Target `origin` (`fitchmultz/gr8r-studio`) explicitly: `gh-personal pr ... -R fitchmultz/gr8r-studio`, `gh stack --remote origin`. `upstream` is the original project.
+
+## Verification
+
+From the root on Node 26, run `npm ci` to install dependencies, then:
 
 ```bash
-ssh m1-mbp '
-  set -eu
-  cd ~/Projects/gr8r-studio
-  git pull --ff-only origin main
-  npm run build:server
-  grep -q "/api/config" dist/assets/*.js
-'
+npm run format:check
+npm run lint
+npm test
+npm run build
+docker build .
 ```
 
-- `server/server.js` serves `dist/` directly from disk, so frontend-only rebuilds apply immediately.
-- Restart the server when `server/` or Node-shared `src/` modules (`SHARED_CORE` in `eslint.config.js`) change:
-  `ssh m1-mbp 'launchctl kickstart -k user/$(id -u)/com.fitchmultz.gr8r'`
-- Verify after deploy: `gr8r status` reports `connected`, `https://m1-mbp.tail854973.ts.net:8443/` returns HTTP `200`, and frontend changes render live projects (not seed data) in a browser.
-- Roll out changes to `cli/gr8r.js`, `extensions/gr8r.js`, or `skills/gr8r-studio/SKILL.md` across all five devices via `mitch-devices` (`pi-package-rollout`).
+These match `.github/workflows/ci.yml`. Tests live in `server/test/`; run `node --test server/test/extension.test.js server/test/cli.test.js` for focused agent-interface checks.
