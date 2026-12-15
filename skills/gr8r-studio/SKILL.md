@@ -13,12 +13,11 @@ Make targeted workspace changes through the `gr8r` Pi tool or CLI. Never overwri
   - Pass `keys: ["PID-201", "PID-202"]` to batch `task_view`, `task_update`, `task_done`, or `task_cancel`; batches stop at the first error, so inspect affected tasks before retrying.
   - Pass returned `offset` values to page long results. Claims and receipts automatically attribute to the current Pi session.
 - **CLI (`gr8r`, fallback `node <SKILL_DIR>/../../cli/gr8r.js`):** Use for operations outside the Pi tool schema: `project create|update|delete`, `labels`/`label *`, `task claim --next`, `task reopen|delete`, `subtask add|update|undone|promote|remove`, `inbox read|unread`, `attach`/`files`/`file *`, `pr-sync`, and `activity`. Run `gr8r --help` or `gr8r <cmd> --help` for exact flags.
-- **Pi Durable (app) cloud sessions (off-tailnet):** Run `gr8r` through `local_device` (`action: "execute"`, `tool: "bash"`) on an online connected Mac (`m1-mbp`, `mitchs-m5-mbp`, or `alienarchy`).
 
 ## Connectivity & Auth
 
-- Client devices connect to `https://m1-mbp.tail854973.ts.net:8443` (never target `127.0.0.1:4180` remotely).
-- On tailnet/loopback routes, `gr8r` auto-fetches `GR8R_TOKEN` from `GET /api/config` and falls back to `http://127.0.0.1:1055` when split-Tailscale DNS/routing requires the local proxy. Non-tailnet routes require `GR8R_TOKEN` or `--token`.
+- Set `GR8R_URL` to your server’s base URL before starting Pi or the CLI. Without an override or saved URL, the CLI defaults to Mitch’s server.
+- On tailnet/loopback routes, `gr8r` auto-fetches `GR8R_TOKEN` from `GET /api/config`. Non-tailnet routes require `GR8R_TOKEN` or `--token`.
 - Run `gr8r config show` and `gr8r status` to verify endpoint and auth. Set `GITHUB_TOKEN` when `gr8r pr-sync` inspects private GitHub repositories.
 
 ## Key CLI Patterns
@@ -38,3 +37,9 @@ gr8r comment add PID-201 "Need approval before rotating webhook secret." --needs
 gr8r attach PID-201 ./qa-screenshot.png
 gr8r pr-sync --url https://github.com/fitchmultz/pi-durable/pull/447
 ```
+
+## Optional: Mitch’s Tailscale and device routing
+
+- Client devices connect to `https://m1-mbp.tail854973.ts.net:8443` (never target `127.0.0.1:4180` remotely).
+- When split-Tailscale DNS or routing requires a local proxy, `gr8r` falls back to `http://127.0.0.1:1055`.
+- **Pi Durable (app) cloud sessions (off-tailnet):** Run `gr8r` through `local_device` (`action: "execute"`, `tool: "bash"`) on an online connected Mac (`m1-mbp`, `mitchs-m5-mbp`, or `alienarchy`).
