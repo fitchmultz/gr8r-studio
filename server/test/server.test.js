@@ -521,7 +521,7 @@ test('rejects a malformed state and preserves existing rows and revision across 
   }
 });
 
-test('late GET /api/events during shutdown returns 503 and lets close() complete', async t => {
+test('late GET /api/events during shutdown returns 503 and lets close() complete', { timeout: 5000 }, async t => {
   const dir = sqliteDir(t);
   const srv = await startServer({ token: 'secret', dataFile: path.join(dir, 'state.sqlite'), distDir: dir });
   const sseSock = net.connect(srv.port, '127.0.0.1');
@@ -534,17 +534,24 @@ test('late GET /api/events during shutdown returns 503 and lets close() complete
   sseSock.write('GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n');
   await new Promise(resolve => setTimeout(resolve, 20));
   const closingPromise = srv.close();
-  const sseResp = new Promise(resolve => {
+  const sseHeaders = new Promise((resolve, reject) => {
     let raw = '';
-    sseSock.on('data', chunk => {
+    const onData = chunk => {
       raw += chunk.toString('utf8');
-    });
+      const idx = raw.indexOf('\r\n\r\n');
+      if (idx !== -1) {
+        sseSock.off('data', onData);
+        resolve(raw.slice(0, idx));
+      }
+    };
+    sseSock.on('data', onData);
     sseSock.once('end', () => resolve(raw));
+    sseSock.once('error', reject);
   });
   sseSock.write('Authorization: Bearer secret\r\n\r\n');
-  const raw = await sseResp;
-  assert.match(raw, /^HTTP\/1\.1 503 /);
-  assert.match(raw, /connection: close/i);
+  const headers = await sseHeaders;
+  assert.match(headers, /^HTTP\/1\.1 503 /);
+  assert.match(headers, /connection: close/i);
   await closingPromise;
   assert.equal(srv.server.listening, false);
 });
