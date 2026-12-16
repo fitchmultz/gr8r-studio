@@ -3,7 +3,8 @@ import path from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { MAX_SUMMARY_CHARS, queryInbox } from '../src/core/domain.js';
 
-const tables = ['projects', 'tasks', 'comments', 'docs', 'files', 'activity', 'notifs'];
+export const WORKSPACE_TABLES = ['projects', 'tasks', 'comments', 'docs', 'files', 'activity', 'notifs'];
+const tables = WORKSPACE_TABLES;
 const feeds = ['activity', 'notifs'];
 // Initial screens show 8 items on Project Overview, 50 in Task Drawer, and one 200-item page on #/activity (vs 7,552 historical rows on m1-mbp).
 const LITE_ACTIVITY_LIMIT = 200;
@@ -19,8 +20,7 @@ export const compareFeedRows = (a, b) => (b.at || 0) - (a.at || 0);
 
 export function liteState(state) {
   if (!state) return null;
-  const activity = Array.isArray(state.data.activity) ? state.data.activity : [];
-  const notifs = Array.isArray(state.data.notifs) ? state.data.notifs : [];
+  const { activity = [], notifs = [] } = state.data;
   const sortedNotifs = [...queryInbox(state.data)].sort(compareFeedRows);
   return {
     ...state,
@@ -119,8 +119,8 @@ export class SqliteWorkspaceStore {
     db.exec('BEGIN IMMEDIATE');
     try {
       for (const table of tables) {
-        const before = Array.isArray(previous.state?.data[table]) ? previous.state.data[table] : [],
-          after = Array.isArray(state?.data[table]) ? state.data[table] : [];
+        const before = previous.state?.data[table] ?? [],
+          after = state?.data[table] ?? [];
         const changes = diffRows(before, after);
         addRows(delta, table, changes);
         if (!changes.upserts.length && !changes.deletes.length && !changes.positions.length) continue;

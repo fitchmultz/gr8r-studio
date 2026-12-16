@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DomainError, formatTaskForApi, syncGitHubPullRequests } from '../src/core/domain.js';
 import { handleDomainApi } from './api.js';
 import { blobRefCounts, sanitizeStateBlobs } from './blobs.js';
-import { liteState, SqliteWorkspaceStore } from './store-sqlite.js';
+import { liteState, SqliteWorkspaceStore, WORKSPACE_TABLES } from './store-sqlite.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /* The workspace blob is ~100 KB; 10 MB bounds request memory while leaving room to grow. */
@@ -213,6 +213,7 @@ export function startServer({
   let store = sqliteStore.read();
   const subscribers = new Set();
   const sweepTimers = new Set();
+  let closing = false;
 
   const readBlobMeta = blobId => {
     try {
@@ -531,8 +532,8 @@ export function startServer({
           res.once('finish', () => {
             if (!req.complete) req.destroy();
           });
-          const limitLabel = maxBlobBytes === MAX_BLOB_BYTES ? '50 MB' : `${maxBlobBytes} byte`;
-          return send(res, 413, { error: `Blob exceeds ${limitLabel} limit` }, 'application/json', { connection: 'close' });
+          const limit = maxBlobBytes % (1024 * 1024) === 0 ? `${maxBlobBytes / (1024 * 1024)} MB` : `${maxBlobBytes} bytes`;
+          return send(res, 413, { error: `Blob exceeds ${limit} limit` }, 'application/json', { connection: 'close' });
         }
         throw err;
       }
@@ -583,6 +584,7 @@ export function startServer({
       });
     }
     if (url.pathname === '/api/events' && req.method === 'GET') {
+      if (closing) return send(res, 503, { error: 'server shutting down' }, 'application/json', { connection: 'close' });
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
@@ -658,7 +660,16 @@ export function startServer({
         return send(res, 400, { error: 'invalid body' });
       }
       const { baseRev, state } = body || {};
-      if (typeof baseRev !== 'number' || !state || !state.data || !Array.isArray(state.data.tasks)) return send(res, 400, { error: 'invalid state' });
+      if (
+        typeof baseRev !== 'number' ||
+        !state ||
+        !state.data ||
+        typeof state.data !== 'object' ||
+        !Array.isArray(state.data.tasks) ||
+        WORKSPACE_TABLES.some(table => state.data[table] !== undefined && !Array.isArray(state.data[table]))
+      ) {
+        return send(res, 400, { error: 'invalid state' });
+      }
       if (baseRev !== store.rev) return send(res, 409, store);
       const prevCounts = blobRefCounts(store.state?.data);
       const nextState = structuredClone(state);
@@ -698,7 +709,6 @@ export function startServer({
     send(res, 404, { error: 'no app build' });
   }
 
-  let closing = false;
   const server = createServer((req, res) => {
     res.once('finish', () => {
       if (closing) server.closeIdleConnections?.();
