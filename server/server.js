@@ -698,7 +698,11 @@ export function startServer({
     send(res, 404, { error: 'no app build' });
   }
 
+  let closing = false;
   const server = createServer((req, res) => {
+    res.once('finish', () => {
+      if (closing) server.closeIdleConnections?.();
+    });
     try {
       const url = new URL(req.url, 'http://localhost');
       if (url.pathname.startsWith('/api/')) {
@@ -725,6 +729,7 @@ export function startServer({
         distDir: DIST,
         close: () =>
           new Promise(done => {
+            closing = true;
             for (const tm of sweepTimers) clearTimeout(tm);
             sweepTimers.clear();
             for (const sub of subscribers) sub.end();
@@ -733,7 +738,7 @@ export function startServer({
               sqliteStore.close();
               done();
             });
-            server.closeAllConnections?.();
+            server.closeIdleConnections?.();
           }),
       }),
     );
