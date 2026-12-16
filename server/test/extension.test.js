@@ -79,7 +79,7 @@ test('Pi schema compiles the closed tool declaration and coerces a single key to
 async function startWorkspace(t) {
   const dir = await mkdtemp(join(tmpdir(), 'gr8r-extension-test-'));
   const token = 'extension-test-token';
-  const server = await startServer({ dataFile: join(dir, 'state.json'), distDir: dir, token, trustBootstrap: 'none' });
+  const server = await startServer({ dataFile: join(dir, 'state.sqlite'), distDir: dir, token, trustBootstrap: 'none' });
   const env = {
     GR8R_CONFIG: join(dir, 'config.json'),
     GR8R_URL: `http://127.0.0.1:${server.port}`,

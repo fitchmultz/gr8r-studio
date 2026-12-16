@@ -313,8 +313,6 @@ export class Gr8rClient {
       if (failedRef !== undefined) {
         yield* results;
         err.message = `Stopped at ${failedRef}: ${err.message}`;
-      } else if (err.status === 404) {
-        err.message = 'Update the Gr8r server before changing multiple tasks.';
       }
       throw err;
     }

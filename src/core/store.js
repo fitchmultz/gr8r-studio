@@ -21,7 +21,6 @@ export function refreshToday() {
 }
 // Previous and Next move from the period on screen, even if midnight passed since render.
 export const calendarDate = () => parse(S.ui.calDate) ?? TODAY;
-export const STORE_KEY = 'gr8r.v3';
 const UI_KEY = 'gr8r.ui';
 let localUI;
 export { DEFAULT_PREFS };
@@ -103,16 +102,7 @@ export const S = {
 hydrate(null);
 
 export async function loadCache() {
-  const legacy = readLocal(STORE_KEY);
-  let saved;
-  if (Array.isArray(legacy?.data?.tasks)) {
-    saved = legacy;
-    try {
-      if (await writeCache(saved)) localStorage.removeItem(STORE_KEY);
-    } catch {
-      /* Leave the only durable copy intact if IndexedDB is blocked. */
-    }
-  } else saved = await readCache().catch(() => null);
+  const saved = await readCache().catch(() => null);
   localUI = readLocal(UI_KEY);
   hydrate(saved);
   for (const kind of saved?.backfilledFeeds || []) backfilledFeeds.add(kind);

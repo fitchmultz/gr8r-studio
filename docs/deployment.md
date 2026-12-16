@@ -35,12 +35,7 @@ npm --prefix server start    # app + sync API on 127.0.0.1:4180
   (state file) and `DIST` (static dir) can be overridden through the environment.
 - The server persists workspace tables and a bounded revision log in SQLite WAL
   mode (`server/data/state.sqlite` plus `-wal` / `-shm` sidecars; override with
-  `GR8R_DATA`, where `.json` paths retain the legacy JSON file store). On first
-  open, an existing `server/data/state.json` is automatically migrated into
-  `state.sqlite`, verified via full reconstruction before commit, and retained as
-  `state.json.pre-sqlite.bak`. An unreadable or invalid legacy `state.json` or a
-  failed migration reconstruction check stops startup instead of starting an empty
-  workspace. Use `GET /api/backup/sqlite` (paired with `GET /api/status` for
+  `GR8R_DATA`). Use `GET /api/backup/sqlite` (paired with `GET /api/status` for
   revision and attachment blob discovery) for consistent online hot backups rather
   than copying `state.sqlite` without its WAL sidecars.
 

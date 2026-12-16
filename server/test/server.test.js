@@ -35,7 +35,7 @@ const state = marker => ({ data: { tasks: [{ id: 't1', title: marker }] }, prefs
 
 async function withServer(t, opts = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-test-'));
-  const srv = await startServer({ token: 'secret', dataFile: path.join(tmp, 'state.json'), distDir: tmp, ...opts });
+  const srv = await startServer({ token: 'secret', dataFile: path.join(tmp, 'state.sqlite'), distDir: tmp, ...opts });
   t.after(async () => {
     await srv.close();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -50,28 +50,36 @@ function sqliteDir(t) {
   return dir;
 }
 
-test('SQLite migrates the JSON workspace once; commits only changed rows and provides a restorable online backup', async t => {
+test('SQLite commits only changed rows, rolls back failed writes, and provides a restorable online backup', async t => {
   const dir = sqliteDir(t),
-    file = path.join(dir, 'state.sqlite'),
-    legacy = path.join(dir, 'state.json');
-  const full = createDefaultState(),
-    original = { rev: 42, state: full };
-  full.data.files.push({ id: 'f', blobId: 'a'.repeat(64) });
+    file = path.join(dir, 'state.sqlite');
+  const full = createDefaultState();
   full.data.notifs.push({ id: 'n', snippet: 'a'.repeat(290), read: false, at: 3 });
   full.data.comments.push({ id: 'c', text: 'a'.repeat(290) });
-  fs.writeFileSync(legacy, JSON.stringify(original));
   const opts = { token: 'secret', dataFile: file, distDir: dir };
   let srv = await startServer(opts);
   try {
     let base = `http://127.0.0.1:${srv.port}/api`;
-    assert.deepEqual(JSON.parse(fs.readFileSync(legacy + '.pre-sqlite.bak', 'utf8')), original);
-    assert.equal(fs.existsSync(legacy), false);
     assert.equal((await fetch(base + '/status')).status, 401);
     assert.equal((await fetch(base + '/backup/sqlite')).status, 401);
     const get = async route => (await fetch(base + route, { headers: auth })).json();
-    assert.deepEqual(await get('/status'), { rev: 42, initialized: true, storage: 'sqlite', blobIds: ['a'.repeat(64)] });
+    const { blobId } = await (
+      await fetch(base + '/blobs', { method: 'POST', headers: { ...auth, 'content-type': 'image/png' }, body: Buffer.from('blob') })
+    ).json();
+    full.data.files.push({ id: 'f', blobId });
+    assert.equal(
+      (
+        await fetch(base + '/sync', {
+          method: 'POST',
+          headers: { ...auth, 'content-type': 'application/json' },
+          body: JSON.stringify({ baseRev: 0, state: full }),
+        })
+      ).status,
+      200,
+    );
+    assert.deepEqual(await get('/status'), { rev: 1, initialized: true, storage: 'sqlite', blobIds: [blobId] });
     full.data.notifs[0].snippet = full.data.notifs[0].snippet.slice(0, 240);
-    assert.deepEqual(await get('/state'), original);
+    assert.deepEqual(await get('/state'), { rev: 1, state: full });
     const db = new DatabaseSync(file);
     try {
       assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
@@ -112,29 +120,6 @@ test('SQLite migrates the JSON workspace once; commits only changed rows and pro
     srv = await startServer({ ...opts, dataFile: copy });
     base = `http://127.0.0.1:${srv.port}/api`;
     assert.deepEqual(await get('/state'), expected);
-  } finally {
-    await srv.close();
-  }
-});
-
-test('SQLite refuses corrupt or unreadable legacy JSON and retries migration when repaired', async t => {
-  const dir = sqliteDir(t),
-    legacy = path.join(dir, 'state.json'),
-    opts = { token: 'secret', dataFile: path.join(dir, 'state.db') };
-  fs.writeFileSync(legacy, '{');
-  assert.throws(() => startServer(opts), SyntaxError);
-  fs.writeFileSync(legacy, JSON.stringify({ rev: 1 }));
-  assert.throws(() => startServer(opts), /Invalid workspace/);
-  fs.chmodSync(legacy, 0);
-  try {
-    assert.throws(() => startServer(opts), { code: 'EACCES' });
-  } finally {
-    fs.chmodSync(legacy, 0o600);
-  }
-  fs.writeFileSync(legacy, JSON.stringify({ rev: 1, state: state('repaired') }));
-  const srv = await startServer(opts);
-  try {
-    assert.deepEqual(await (await fetch(`http://127.0.0.1:${srv.port}/api/state`, { headers: auth })).json(), { rev: 1, state: state('repaired') });
   } finally {
     await srv.close();
   }
@@ -230,7 +215,6 @@ test('blob GET and HEAD share size and ETag; conditional GET skips the body', as
   const cached = await fetch(url, { headers: { ...auth, 'if-none-match': head.headers.get('etag') } });
   assert.equal(cached.status, 304);
   assert.equal((await cached.arrayBuffer()).byteLength, 0);
-  assert.equal((await fetch(base + '/api/backup/sqlite', { headers: auth })).status, 404);
 });
 
 test('undoing a task deletion restores its comment and dependency without reverting concurrent tasks', () => {
@@ -442,7 +426,7 @@ test('accepts a push at the current revision and returns the next one', async t 
 });
 
 test('a failed disk write keeps the last saved state and revision', async t => {
-  const { base, tmp, dataFile } = await withServer(t);
+  const { base, dataFile } = await withServer(t);
   const send = (baseRev, title) =>
     fetch(base + '/api/sync', {
       method: 'POST',
@@ -450,14 +434,15 @@ test('a failed disk write keeps the last saved state and revision', async t => {
       body: JSON.stringify({ baseRev, state: state(title) }),
     });
   assert.equal((await send(0, 'saved')).status, 200);
-  fs.chmodSync(tmp, 0o500);
+  const db = new DatabaseSync(dataFile);
   try {
+    db.exec("CREATE TRIGGER fail_sync BEFORE INSERT ON rev_log BEGIN SELECT RAISE(ABORT,'disk write failed'); END");
     assert.equal((await send(1, 'not saved')).status, 500);
     const current = await (await fetch(base + '/api/state', { headers: auth })).json();
     assert.deepEqual(current, { rev: 1, state: state('saved') });
-    assert.deepEqual(JSON.parse(fs.readFileSync(dataFile, 'utf8')), current);
+    db.exec('DROP TRIGGER fail_sync');
   } finally {
-    fs.chmodSync(tmp, 0o700);
+    db.close();
   }
   assert.equal((await send(1, 'retried')).status, 200);
   assert.equal((await (await fetch(base + '/api/state', { headers: auth })).json()).rev, 2);
@@ -465,7 +450,7 @@ test('a failed disk write keeps the last saved state and revision', async t => {
 
 test('an unreadable workspace prevents startup instead of starting empty', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-unreadable-'));
-  const dataFile = path.join(tmp, 'state.json');
+  const dataFile = path.join(tmp, 'state.sqlite');
   const first = await startServer({ token: 'secret', dataFile, distDir: tmp });
   let second;
   try {
@@ -485,7 +470,7 @@ test('an unreadable workspace prevents startup instead of starting empty', async
       async () => {
         second = await startServer({ token: 'secret', dataFile, distDir: tmp });
       },
-      { code: 'EACCES' },
+      { code: 'ERR_SQLITE_ERROR' },
     );
   } finally {
     fs.chmodSync(dataFile, 0o600);
@@ -508,19 +493,72 @@ test('rejects a stale push with the current state', async t => {
   assert.equal((await ok.json()).rev, 2);
 });
 
-test('rejects a malformed state', async t => {
-  const { base } = await withServer(t);
-  const bad = await fetch(base + '/api/sync', {
-    method: 'POST',
-    headers: { ...auth, 'content-type': 'application/json' },
-    body: JSON.stringify({ baseRev: 0, state: { data: {} } }),
+test('rejects a malformed state and preserves existing rows and revision across restart', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-malformed-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const dataFile = path.join(tmp, 'state.sqlite');
+  let srv = await startServer({ token: 'secret', dataFile, distDir: tmp });
+  try {
+    const base = `http://127.0.0.1:${srv.port}`;
+    const postSync = body =>
+      fetch(base + '/api/sync', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal((await postSync({ baseRev: 0, state: { data: {} } })).status, 400);
+    const seed = createDefaultState();
+    assert.equal((await postSync({ baseRev: 0, state: seed })).status, 200);
+    const before = await (await fetch(base + '/api/state', { headers: auth })).json();
+    const badProjects = structuredClone(before.state);
+    badProjects.data.projects = {};
+    assert.equal((await postSync({ baseRev: before.rev, state: badProjects })).status, 400);
+    const badFiles = structuredClone(before.state);
+    badFiles.data.files = 'not-an-array';
+    assert.equal((await postSync({ baseRev: before.rev, state: badFiles })).status, 400);
+    assert.deepEqual(await (await fetch(base + '/api/state', { headers: auth })).json(), before);
+    await srv.close();
+    srv = await startServer({ token: 'secret', dataFile, distDir: tmp });
+    assert.deepEqual(await (await fetch(`http://127.0.0.1:${srv.port}/api/state`, { headers: auth })).json(), before);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('late GET /api/events during shutdown returns 503 and lets close() complete', { timeout: 5000 }, async t => {
+  const dir = sqliteDir(t);
+  const srv = await startServer({ token: 'secret', dataFile: path.join(dir, 'state.sqlite'), distDir: dir });
+  const sseSock = net.connect(srv.port, '127.0.0.1');
+  t.after(() => {
+    sseSock.destroy();
+    if (srv.server.listening) return srv.close();
   });
-  assert.equal(bad.status, 400);
+  await new Promise(r => sseSock.once('connect', r));
+  // Start GET /api/events headers before close() so the socket is non-idle, then finish headers after shutdown begins.
+  sseSock.write('GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const closingPromise = srv.close();
+  const sseHeaders = new Promise((resolve, reject) => {
+    let raw = '';
+    const onData = chunk => {
+      raw += chunk.toString('utf8');
+      const idx = raw.indexOf('\r\n\r\n');
+      if (idx !== -1) {
+        sseSock.off('data', onData);
+        resolve(raw.slice(0, idx));
+      }
+    };
+    sseSock.on('data', onData);
+    sseSock.once('end', () => resolve(raw));
+    sseSock.once('error', reject);
+  });
+  sseSock.write('Authorization: Bearer secret\r\n\r\n');
+  const headers = await sseHeaders;
+  assert.match(headers, /^HTTP\/1\.1 503 /);
+  assert.match(headers, /connection: close/i);
+  await closingPromise;
+  assert.equal(srv.server.listening, false);
 });
 
 test('keeps state across a restart', async t => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-restart-'));
-  const dataFile = path.join(tmp, 'state.json');
+  const dataFile = path.join(tmp, 'state.sqlite');
   const first = await startServer({ token: 'secret', dataFile, distDir: tmp });
   await fetch(`http://127.0.0.1:${first.port}/api/sync`, {
     method: 'POST',
@@ -573,7 +611,7 @@ test('the CLI requires a token and honors GR8R_DATA, DIST and PORT', async t => 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-cli-'));
   fs.mkdirSync(path.join(tmp, 'dist'));
   fs.writeFileSync(path.join(tmp, 'dist', 'index.html'), '<!doctype html><title>cli</title>');
-  const dataFile = path.join(tmp, 'data', 'state.json');
+  const dataFile = path.join(tmp, 'data', 'state.sqlite');
   const child = spawn(process.execPath, [serverPath], {
     env: { ...process.env, GR8R_TOKEN: 'secret', PORT: '4191', HOST: '127.0.0.1', GR8R_DATA: dataFile, DIST: path.join(tmp, 'dist') },
   });
@@ -812,7 +850,7 @@ test('domain API applies atomic project, task, subtask, comment, search, and act
 });
 
 test('a failed disk write on a domain API mutation leaves in-memory state unchanged', async t => {
-  const { base, tmp } = await withServer(t);
+  const { base, dataFile } = await withServer(t);
   const post = (p, body) =>
     fetch(base + p, {
       method: 'POST',
@@ -820,14 +858,16 @@ test('a failed disk write on a domain API mutation leaves in-memory state unchan
       body: JSON.stringify(body),
     });
   assert.equal((await post('/api/projects', { name: 'Pi Durable', key: 'PID' })).status, 201);
-  fs.chmodSync(tmp, 0o500);
+  const db = new DatabaseSync(dataFile);
   try {
+    db.exec("CREATE TRIGGER fail_domain BEFORE INSERT ON rev_log BEGIN SELECT RAISE(ABORT,'disk write failed'); END");
     assert.equal((await post('/api/tasks', { project: 'PID', title: 'Should roll back' })).status, 500);
     const list = await (await fetch(base + '/api/tasks?project=PID', { headers: auth })).json();
     assert.equal(list.rev, 1);
     assert.equal(list.tasks.length, 0);
+    db.exec('DROP TRIGGER fail_domain');
   } finally {
-    fs.chmodSync(tmp, 0o700);
+    db.close();
   }
 });
 
@@ -1259,7 +1299,8 @@ test('POST /api/github/pull-requests and HMAC POST /api/webhooks/github link PRs
 });
 
 test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and attachment disposition for unsafe types', async t => {
-  const { base } = await withServer(t, { trustBootstrap: 'none' });
+  const maxBlobBytes = 64 * 1024;
+  const { base } = await withServer(t, { trustBootstrap: 'none', maxBlobBytes });
 
   // Unauthenticated upload and read are rejected when trustBootstrap=none.
   assert.equal((await fetch(base + '/api/blobs', { method: 'POST', body: Buffer.from('abc') })).status, 401);
@@ -1344,14 +1385,14 @@ test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and atta
   // Malformed percent-encoding returns 400 cleanly without throwing URIError.
   assert.equal((await fetch(base + '/api/blobs/%E0%A4%A', { headers: auth })).status, 400);
 
-  // Oversized >50 MB uploads return a clean 413 JSON error instead of ECONNRESET.
+  // Oversized uploads return a clean 413 JSON error instead of ECONNRESET.
   const tooBig = await fetch(base + '/api/blobs', {
     method: 'POST',
     headers: { ...auth, 'content-type': 'application/octet-stream', 'x-file-name': 'oversized.bin' },
-    body: Buffer.alloc(50 * 1024 * 1024 + 4096, 0x61),
+    body: Buffer.alloc(maxBlobBytes + 1, 0x61),
   });
   assert.equal(tooBig.status, 413);
-  assert.deepEqual(await tooBig.json(), { error: 'Blob exceeds 50 MB limit' });
+  assert.deepEqual(await tooBig.json(), { error: `Blob exceeds ${maxBlobBytes} bytes limit` });
 
   // Concurrent content-addressed re-upload + delete preserves the in-flight upload lease until attached, and rejects missing blobIds.
   await fetch(base + '/api/projects', {
@@ -1393,15 +1434,26 @@ test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and atta
   });
   assert.equal(missingBlobAttach.status, 409);
 
-  // Malformed non-array files/attachments in /api/sync do not poison subsequent writes.
+  // Malformed non-array files in /api/sync are rejected with 400, while malformed task attachments do not poison subsequent writes.
   const cur = await (await fetch(base + '/api/state', { headers: auth })).json();
-  const malformedState = structuredClone(cur.state);
-  malformedState.data.files = {};
-  malformedState.data.tasks = [{ id: 't_bad', title: 'Bad container', attachments: {} }];
+  const badFilesState = structuredClone(cur.state);
+  badFilesState.data.files = {};
+  assert.equal(
+    (
+      await fetch(base + '/api/sync', {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify({ baseRev: cur.rev, state: badFilesState }),
+      })
+    ).status,
+    400,
+  );
+  const malformedAttachmentsState = structuredClone(cur.state);
+  malformedAttachmentsState.data.tasks = [{ id: 't_bad', title: 'Bad container', attachments: {} }];
   const syncBad = await fetch(base + '/api/sync', {
     method: 'POST',
     headers: { ...auth, 'content-type': 'application/json' },
-    body: JSON.stringify({ baseRev: cur.rev, state: malformedState }),
+    body: JSON.stringify({ baseRev: cur.rev, state: malformedAttachmentsState }),
   });
   assert.equal(syncBad.status, 200);
   const afterBadProj = await fetch(base + '/api/projects', {
@@ -1412,7 +1464,7 @@ test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and atta
   assert.equal(afterBadProj.status, 201);
 
   // Orphaned POST /api/blobs uploads are automatically reclaimed once blobLeaseMs expires.
-  const shortLease = await withServer(t, { trustBootstrap: 'none', blobLeaseMs: 30 });
+  const shortLease = await withServer(t, { trustBootstrap: 'none', blobLeaseMs: 80 });
   const orphanUp = await (
     await fetch(shortLease.base + '/api/blobs', {
       method: 'POST',
@@ -1421,16 +1473,16 @@ test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and atta
     })
   ).json();
   assert.equal((await fetch(shortLease.base + `/api/blobs/${orphanUp.blobId}`, { headers: auth })).status, 200);
-  await new Promise(r => setTimeout(r, 90));
+  await new Promise(r => setTimeout(r, 130));
   assert.equal((await fetch(shortLease.base + `/api/blobs/${orphanUp.blobId}`, { headers: auth })).status, 404);
 
   // Restarting the server before an in-flight upload is attached preserves its lease across restart, while missing-blob workspace patches return 409.
   const restartDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-restart-'));
   t.after(() => fs.rmSync(restartDir, { recursive: true, force: true }));
-  const dataFile = path.join(restartDir, 'state.json');
+  const dataFile = path.join(restartDir, 'state.sqlite');
   const distDir = path.join(restartDir, 'dist');
   fs.mkdirSync(distDir);
-  const srv1 = await startServer({ port: 0, token: 'secret', dataFile, distDir, trustBootstrap: 'none', blobLeaseMs: 60 });
+  const srv1 = await startServer({ port: 0, token: 'secret', dataFile, distDir, trustBootstrap: 'none', blobLeaseMs: 80 });
   const base1 = `http://127.0.0.1:${srv1.port}`;
   const pRes = await (
     await fetch(base1 + '/api/projects', {
@@ -1455,7 +1507,7 @@ test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and atta
   ).json();
   await srv1.close();
 
-  const srv2 = await startServer({ port: 0, token: 'secret', dataFile, distDir, trustBootstrap: 'none', blobLeaseMs: 120 });
+  const srv2 = await startServer({ port: 0, token: 'secret', dataFile, distDir, trustBootstrap: 'none', blobLeaseMs: 80 });
   const base2 = `http://127.0.0.1:${srv2.port}`;
   // Uppercase/padded blobId in PATCH /api/workspace is normalized and protected from lease GC.
   const patchOk = await fetch(base2 + '/api/workspace', {
@@ -1480,7 +1532,7 @@ test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and atta
     }),
   });
   assert.equal(patchOk.status, 200);
-  await new Promise(r => setTimeout(r, 170));
+  await new Promise(r => setTimeout(r, 120));
   assert.equal((await fetch(base2 + `/api/blobs/${preRestartUp.blobId}`, { headers: auth })).status, 200);
 
   // PATCH /api/workspace with a missing blob + an unrelated task edit preserves the task edit and strips only the dead attachment.
@@ -1511,17 +1563,17 @@ test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and atta
     false,
   );
 
-  // state.json loss + restart preserves surviving blobs for browser POST /api/sync re-seed, while stripping missing rev-0 blob refs.
+  // SQLite state loss + restart preserves surviving blobs for browser POST /api/sync re-seed, while stripping missing rev-0 blob refs.
   const savedClientState = structuredClone(patchMissingJson.state);
   savedClientState.data.files.push({ id: 'f_dead_sync', name: 'dead-sync.png', project: pRes.project.id, blobId: 'b'.repeat(64) });
   await srv2.close();
-  fs.rmSync(dataFile, { force: true });
-  await new Promise(r => setTimeout(r, 90));
+  for (const suffix of ['', '-wal', '-shm']) fs.rmSync(dataFile + suffix, { force: true });
+  await new Promise(r => setTimeout(r, 80));
 
-  const srv3 = await startServer({ port: 0, token: 'secret', dataFile, distDir, trustBootstrap: 'none', blobLeaseMs: 40 });
+  const srv3 = await startServer({ port: 0, token: 'secret', dataFile, distDir, trustBootstrap: 'none', blobLeaseMs: 80 });
   const base3 = `http://127.0.0.1:${srv3.port}`;
-  await new Promise(r => setTimeout(r, 90));
-  // Even an intervening domain mutation + another server restart after state.json loss does not wipe settled blobs before /api/sync re-seeds.
+  await new Promise(r => setTimeout(r, 110));
+  // Even an intervening domain mutation + another server restart after SQLite state loss does not wipe settled blobs before /api/sync re-seeds.
   const interveningProj = await (
     await fetch(base3 + '/api/projects', {
       method: 'POST',
@@ -1531,9 +1583,9 @@ test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and atta
   ).json();
   assert.equal((await fetch(base3 + `/api/blobs/${preRestartUp.blobId}`, { headers: auth })).status, 200);
   await srv3.close();
-  await new Promise(r => setTimeout(r, 90));
+  await new Promise(r => setTimeout(r, 80));
 
-  const srv4 = await startServer({ port: 0, token: 'secret', dataFile, distDir, trustBootstrap: 'none', blobLeaseMs: 40 });
+  const srv4 = await startServer({ port: 0, token: 'secret', dataFile, distDir, trustBootstrap: 'none', blobLeaseMs: 80 });
   t.after(() => srv4.close());
   const base4 = `http://127.0.0.1:${srv4.port}`;
   assert.equal((await fetch(base4 + `/api/blobs/${preRestartUp.blobId}`, { headers: auth })).status, 200);
@@ -1556,7 +1608,7 @@ test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and atta
   assert.equal((await fetch(base4 + `/api/blobs/${preRestartUp.blobId}`, { headers: auth })).status, 200);
 
   // Deleting a file/task hides GET /api/blobs/:sha immediately (404), restores cleanly on Undo within blobDeleteGraceMs, and unlinks from disk after grace expiry.
-  const undoSrv = await withServer(t, { trustBootstrap: 'none', blobLeaseMs: 200, blobDeleteGraceMs: 120 });
+  const undoSrv = await withServer(t, { trustBootstrap: 'none', blobLeaseMs: 120, blobDeleteGraceMs: 80 });
   const undoProj = await (
     await fetch(undoSrv.base + '/api/projects', {
       method: 'POST',
@@ -1601,7 +1653,7 @@ test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and atta
   assert.equal((await fetch(undoSrv.base + `/api/blobs/${undoUp.blobId}`, { headers: auth })).status, 200);
 
   await fetch(undoSrv.base + `/api/files/${undoFile.file.id}`, { method: 'DELETE', headers: auth });
-  await new Promise(r => setTimeout(r, 175));
+  await new Promise(r => setTimeout(r, 130));
   assert.equal(fs.existsSync(path.join(path.dirname(undoSrv.dataFile), 'blobs', undoUp.blobId)), false);
   assert.ok(undoProj.project.id);
 });

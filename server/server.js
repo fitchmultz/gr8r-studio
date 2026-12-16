@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DomainError, formatTaskForApi, syncGitHubPullRequests } from '../src/core/domain.js';
 import { handleDomainApi } from './api.js';
 import { blobRefCounts, sanitizeStateBlobs } from './blobs.js';
-import { liteState, SqliteWorkspaceStore } from './store-sqlite.js';
+import { liteState, SqliteWorkspaceStore, WORKSPACE_TABLES } from './store-sqlite.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /* The workspace blob is ~100 KB; 10 MB bounds request memory while leaving room to grow. */
@@ -145,23 +145,6 @@ export function isTrustedPrivateRequest(req) {
   return hops.length === 1 && isTailnetIp(hops[0]);
 }
 
-function readStore(file) {
-  try {
-    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!j || typeof j.rev !== 'number') throw new Error(`Invalid workspace file: ${file}`);
-    return { rev: j.rev, state: j.state ?? null };
-  } catch (error) {
-    if (error.code === 'ENOENT') return { rev: 0, state: null };
-    throw error;
-  }
-}
-function writeStore(file, store) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(store));
-  fs.renameSync(tmp, file);
-}
-
 function matchesETag(req, tag) {
   return String(req.headers['if-none-match'] || '')
     .split(',')
@@ -197,6 +180,7 @@ export function startServer({
   distDir,
   trustBootstrap = process.env.GR8R_TRUST_BOOTSTRAP || 'tailnet',
   webhookSecret = process.env.GR8R_GITHUB_WEBHOOK_SECRET || '',
+  maxBlobBytes = MAX_BLOB_BYTES,
   blobLeaseMs = PENDING_BLOB_TTL_MS,
   blobDeleteGraceMs = Math.min(DELETE_GRACE_TTL_MS, blobLeaseMs),
 }) {
@@ -225,10 +209,11 @@ export function startServer({
   const DATA = dataFile || path.join(HERE, 'data', 'state.sqlite');
   const BLOBS_DIR = path.join(path.dirname(DATA), 'blobs');
   const DIST = distDir || path.join(HERE, '..', 'dist');
-  const sqliteStore = /\.(sqlite|db)$/i.test(DATA) ? new SqliteWorkspaceStore(DATA) : null;
-  let store = sqliteStore ? sqliteStore.read() : readStore(DATA);
+  const sqliteStore = new SqliteWorkspaceStore(DATA);
+  let store = sqliteStore.read();
   const subscribers = new Set();
   const sweepTimers = new Set();
+  let closing = false;
 
   const readBlobMeta = blobId => {
     try {
@@ -321,12 +306,7 @@ export function startServer({
   };
   const commitState = (state, { isFullSync = false } = {}) => {
     const prevCounts = blobRefCounts(store.state?.data);
-    if (sqliteStore) store = sqliteStore.commit(state, store, { isFullSync });
-    else {
-      const next = { rev: store.rev + 1, state };
-      writeStore(DATA, next);
-      store = next;
-    }
+    store = sqliteStore.commit(state, store, { isFullSync });
     const now = Date.now();
     const nextCounts = blobRefCounts(state?.data);
     for (const [bid, nextCount] of nextCounts) {
@@ -546,13 +526,14 @@ export function startServer({
     if (url.pathname === '/api/blobs' && req.method === 'POST') {
       let buf;
       try {
-        buf = await readRawBody(req, MAX_BLOB_BYTES);
+        buf = await readRawBody(req, maxBlobBytes);
       } catch (err) {
         if (err?.code === 'PAYLOAD_TOO_LARGE') {
           res.once('finish', () => {
             if (!req.complete) req.destroy();
           });
-          return send(res, 413, { error: 'Blob exceeds 50 MB limit' }, 'application/json', { connection: 'close' });
+          const limit = maxBlobBytes % (1024 * 1024) === 0 ? `${maxBlobBytes / (1024 * 1024)} MB` : `${maxBlobBytes} bytes`;
+          return send(res, 413, { error: `Blob exceeds ${limit} limit` }, 'application/json', { connection: 'close' });
         }
         throw err;
       }
@@ -603,6 +584,7 @@ export function startServer({
       });
     }
     if (url.pathname === '/api/events' && req.method === 'GET') {
+      if (closing) return send(res, 503, { error: 'server shutting down' }, 'application/json', { connection: 'close' });
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
@@ -639,18 +621,17 @@ export function startServer({
       const since = raw !== null && /^\d+$/.test(raw) ? Number(raw) : NaN;
       const rev = store.rev;
       if (since === rev) return send(res, 200, { rev, noop: true });
-      return send(res, 200, sqliteStore && Number.isSafeInteger(since) ? sqliteStore.changes(since, rev) : { rev, reset: true });
+      return send(res, 200, Number.isSafeInteger(since) ? sqliteStore.changes(since, rev) : { rev, reset: true });
     }
     if (url.pathname === '/api/status' && req.method === 'GET') {
       return send(res, 200, {
         rev: store.rev,
         initialized: !!store.state,
-        storage: sqliteStore ? 'sqlite' : 'json',
+        storage: 'sqlite',
         blobIds: [...blobRefCounts(store.state?.data).keys()].sort(),
       });
     }
     if (url.pathname === '/api/backup/sqlite' && req.method === 'GET') {
-      if (!sqliteStore) return send(res, 404, { error: 'sqlite backup unavailable for json store' });
       const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gr8r-backup-'));
       const file = path.join(dir, 'state.sqlite');
       try {
@@ -679,7 +660,16 @@ export function startServer({
         return send(res, 400, { error: 'invalid body' });
       }
       const { baseRev, state } = body || {};
-      if (typeof baseRev !== 'number' || !state || !state.data || !Array.isArray(state.data.tasks)) return send(res, 400, { error: 'invalid state' });
+      if (
+        typeof baseRev !== 'number' ||
+        !state ||
+        !state.data ||
+        typeof state.data !== 'object' ||
+        !Array.isArray(state.data.tasks) ||
+        WORKSPACE_TABLES.some(table => state.data[table] !== undefined && !Array.isArray(state.data[table]))
+      ) {
+        return send(res, 400, { error: 'invalid state' });
+      }
       if (baseRev !== store.rev) return send(res, 409, store);
       const prevCounts = blobRefCounts(store.state?.data);
       const nextState = structuredClone(state);
@@ -696,7 +686,7 @@ export function startServer({
       res,
       url,
       getStore: () => store,
-      changesSince: since => sqliteStore?.changes(since, store.rev),
+      changesSince: since => sqliteStore.changes(since, store.rev),
       commitState,
       readBody,
       send,
@@ -720,6 +710,9 @@ export function startServer({
   }
 
   const server = createServer((req, res) => {
+    res.once('finish', () => {
+      if (closing) server.closeIdleConnections?.();
+    });
     try {
       const url = new URL(req.url, 'http://localhost');
       if (url.pathname.startsWith('/api/')) {
@@ -746,14 +739,16 @@ export function startServer({
         distDir: DIST,
         close: () =>
           new Promise(done => {
+            closing = true;
             for (const tm of sweepTimers) clearTimeout(tm);
             sweepTimers.clear();
             for (const sub of subscribers) sub.end();
             subscribers.clear();
             server.close(() => {
-              sqliteStore?.close();
+              sqliteStore.close();
               done();
             });
+            server.closeIdleConnections?.();
           }),
       }),
     );
