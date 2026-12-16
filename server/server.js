@@ -711,7 +711,7 @@ export function startServer({
 
   const server = createServer((req, res) => {
     res.once('finish', () => {
-      if (closing) server.closeIdleConnections?.();
+      if (closing) server.closeIdleConnections();
     });
     try {
       const url = new URL(req.url, 'http://localhost');
@@ -748,7 +748,6 @@ export function startServer({
               sqliteStore.close();
               done();
             });
-            server.closeIdleConnections?.();
           }),
       }),
     );

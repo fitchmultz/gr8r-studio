@@ -37,10 +37,10 @@ jobs:
           fi
       - name: Set up Docker Buildx
         if: steps.docker.outputs.run == 'true'
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
       - name: Build Docker image
         if: steps.docker.outputs.run == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: false
