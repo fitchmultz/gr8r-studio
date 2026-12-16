@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
-import { isDeepStrictEqual } from 'node:util';
 import { MAX_SUMMARY_CHARS, queryInbox } from '../src/core/domain.js';
 
 const tables = ['projects', 'tasks', 'comments', 'docs', 'files', 'activity', 'notifs'];
@@ -20,7 +19,8 @@ export const compareFeedRows = (a, b) => (b.at || 0) - (a.at || 0);
 
 export function liteState(state) {
   if (!state) return null;
-  const { activity = [], notifs = [] } = state.data;
+  const activity = Array.isArray(state.data.activity) ? state.data.activity : [];
+  const notifs = Array.isArray(state.data.notifs) ? state.data.notifs : [];
   const sortedNotifs = [...queryInbox(state.data)].sort(compareFeedRows);
   return {
     ...state,
@@ -85,8 +85,6 @@ export class SqliteWorkspaceStore {
       for (const table of tables)
         this.db.exec(`CREATE TABLE IF NOT EXISTS ${table}(id TEXT PRIMARY KEY, ord INTEGER NOT NULL,
         ${feeds.includes(table) ? 'at INTEGER,' : ''} ${table === 'notifs' ? 'read INTEGER,' : ''} json TEXT NOT NULL)`);
-      const initialized = this.db.prepare("SELECT 1 FROM kv_meta WHERE key='collections' OR (key='rev' AND json!='0')").get();
-      if (!initialized) this.migrate(path.join(path.dirname(file), 'state.json'), { rev: 0, state: null });
     } catch (err) {
       this.db.close();
       throw err;
@@ -113,25 +111,7 @@ export class SqliteWorkspaceStore {
     return { rev, state: { ...fields('state.'), data } };
   }
 
-  migrate(file, previous) {
-    let raw;
-    try {
-      raw = fs.readFileSync(file, 'utf8');
-    } catch (err) {
-      if (err.code === 'ENOENT') return;
-      throw err;
-    }
-    const legacy = JSON.parse(raw);
-    if (!Number.isSafeInteger(legacy?.rev) || legacy.rev < 0 || !(Array.isArray(legacy.state?.data?.tasks) || (legacy.rev === 0 && legacy.state === null)))
-      throw new Error(`Invalid workspace file: ${file}`);
-    this.commit(legacy.state, previous, { rev: legacy.rev, isFullSync: true, verify: true });
-    const bak = file + '.pre-sqlite.bak';
-    if (!fs.existsSync(bak)) fs.renameSync(file, bak);
-    else if (fs.readFileSync(bak, 'utf8') === raw) fs.unlinkSync(file);
-    else fs.renameSync(file, `${bak}.${crypto.randomUUID()}`);
-  }
-
-  commit(state, previous, { rev = previous.rev + 1, isFullSync = false, verify = false } = {}) {
+  commit(state, previous, { rev = previous.rev + 1, isFullSync = false } = {}) {
     for (const n of state?.data.notifs || [])
       if (typeof n.snippet === 'string' && n.snippet.length > MAX_SUMMARY_CHARS) n.snippet = n.snippet.slice(0, MAX_SUMMARY_CHARS);
     const delta = { upserts: {}, deletes: {} };
@@ -139,8 +119,8 @@ export class SqliteWorkspaceStore {
     db.exec('BEGIN IMMEDIATE');
     try {
       for (const table of tables) {
-        const before = previous.state?.data[table] ?? [],
-          after = state?.data[table] ?? [];
+        const before = Array.isArray(previous.state?.data[table]) ? previous.state.data[table] : [],
+          after = Array.isArray(state?.data[table]) ? state.data[table] : [];
         const changes = diffRows(before, after);
         addRows(delta, table, changes);
         if (!changes.upserts.length && !changes.deletes.length && !changes.positions.length) continue;
@@ -194,7 +174,6 @@ export class SqliteWorkspaceStore {
         JSON.stringify(isFullSync || !previous.state ? { fullReset: true } : delta),
       );
       db.prepare('DELETE FROM rev_log WHERE rev < ?').run(rev - REV_LOG_WINDOW);
-      if (verify && !isDeepStrictEqual(this.read(), { rev, state })) throw new Error('SQLite migration failed reconstruction check');
       db.exec('COMMIT');
       return { rev, state };
     } catch (err) {

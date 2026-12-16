@@ -152,7 +152,7 @@ test('gr8r rejects operands that fixed-arity commands cannot consume', async () 
 
 async function startCliWorkspace(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-batch-cli-'));
-  const srv = await startServer({ dataFile: path.join(dir, 'state.json'), distDir: dir, token: 'gr8r-secret', trustBootstrap: 'none' });
+  const srv = await startServer({ dataFile: path.join(dir, 'state.sqlite'), distDir: dir, token: 'gr8r-secret', trustBootstrap: 'none' });
   t.after(async () => {
     await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -503,7 +503,7 @@ test('gr8r CLI manages config, projects, tasks, Markdown stdin, subtasks, commen
   fs.mkdirSync(distDir);
   fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><title>gr8r</title>');
 
-  const srv = await startServer({ dataFile: path.join(dir, 'state.json'), distDir, token: 'cli-secret' });
+  const srv = await startServer({ dataFile: path.join(dir, 'state.sqlite'), distDir, token: 'cli-secret' });
   const baseUrl = `http://127.0.0.1:${srv.port}`;
   const proxy = await startHttpProxy();
 
@@ -634,7 +634,7 @@ test('gr8r CLI manages config, projects, tasks, Markdown stdin, subtasks, commen
 
 test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is disabled, and works with explicit GR8R_TOKEN', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-cli-strict-'));
-  const srv = await startServer({ dataFile: path.join(dir, 'state.json'), distDir: dir, token: 'strict-secret', trustBootstrap: 'none' });
+  const srv = await startServer({ dataFile: path.join(dir, 'state.sqlite'), distDir: dir, token: 'strict-secret', trustBootstrap: 'none' });
   t.after(async () => {
     await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -759,7 +759,7 @@ test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is disabled,
 
 test('gr8r CLI resolves Pi session identity, supports task create deps, validates per-command flags, and formats inbox/blocks output', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-cli-polish-'));
-  const srv = await startServer({ dataFile: path.join(dir, 'state.json'), distDir: dir, token: 'polish-secret' });
+  const srv = await startServer({ dataFile: path.join(dir, 'state.sqlite'), distDir: dir, token: 'polish-secret' });
   t.after(async () => {
     await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });

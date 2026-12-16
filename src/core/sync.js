@@ -23,7 +23,7 @@ import { toast } from '../ui/toast.js';
    the app stays standalone. On private loopback / Tailscale Serve routes,
    GET /api/config bootstraps GR8R_TOKEN automatically; on non-Tailscale routes
    it returns { authRequired: true } and prompts once for GR8R_TOKEN, verified
-   against POST /api/auth. VITE_SYNC_TOKEN remains as a build-time fallback. */
+   against POST /api/auth. */
 const TOKEN_KEY = 'gr8r.token';
 const BASE = import.meta.env.VITE_SYNC_URL;
 
@@ -43,7 +43,7 @@ function writeSavedToken(tok) {
   }
 }
 
-let TOKEN = import.meta.env.VITE_SYNC_TOKEN || readSavedToken() || '';
+let TOKEN = readSavedToken();
 let auth = TOKEN ? { authorization: 'Bearer ' + TOKEN } : {};
 const syncOn = !!BASE;
 let authWarned = false;
