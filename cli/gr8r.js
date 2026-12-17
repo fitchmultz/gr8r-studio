@@ -254,6 +254,7 @@ export class Gr8rClient {
 
   selectTransport(proxy, noProxy = '') {
     const route = transportFor(this.apiBase, proxy, noProxy);
+    this.fallbackOrigin = route.autoProxy ? route : undefined;
     this.proxy = route.autoProxy || proxy;
     this.transport = route.autoProxy ? transportFor(this.apiBase, route.autoProxy, '') : route;
     const { explicitToken } = this;
@@ -267,6 +268,9 @@ export class Gr8rClient {
   }
 
   async tryProxy(err) {
+    if (this.fallbackOrigin && !err.outcomeUnknown && PROXY_RETRY_CODES.has(err.code)) {
+      this.fallbackOrigin.autoProxy = undefined;
+    }
     if (this.signal?.aborted || err.outcomeUnknown || this.proxy || !PROXY_RETRY_CODES.has(err.code)) return false;
     if (!new URL(this.apiBase).hostname.endsWith('.ts.net')) return false;
     const direct = this.transport;
@@ -279,6 +283,7 @@ export class Gr8rClient {
     }
     direct.tokens.delete(this.explicitToken);
     this.selectTransport(direct.autoProxy);
+    this.fallbackOrigin = direct;
     return true;
   }
 

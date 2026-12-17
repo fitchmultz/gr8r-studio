@@ -123,6 +123,25 @@ test('concurrent Tailscale callers switch routes together and only cache bootstr
   assert.equal(later.transport, first.transport);
   assert.equal(first.transport.tokens.get('').token, 'proxy-only');
   assert.deepEqual(requests, [[`${url}/api/config`, undefined], ...Array(3).fill([`${url}/api/workspace`, 'Bearer proxy-only'])]);
+
+  // If the fallback proxy later stops and direct connectivity recovers, unpin autoProxy on the next failure.
+  proxied.agent.destroy();
+  let proxyDown = true;
+  t.mock.method(proxied.agent, 'createConnection', (_, callback) => {
+    if (proxyDown) {
+      queueMicrotask(() => callback(Object.assign(new Error('proxy stopped'), { code: 'ECONNREFUSED' })));
+      return;
+    }
+    return connect({ host: '127.0.0.1', port });
+  });
+  t.mock.method(direct.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
+  await assert.rejects(() => get(client()), { code: 'ECONNREFUSED' });
+  assert.equal(direct.autoProxy, undefined);
+  proxyDown = false;
+  const recovered = client();
+  assert.equal(recovered.transport, direct);
+  await get(recovered);
+  assert.equal(direct.tokens.get('').token, 'proxy-only');
 });
 
 test('concurrent clients refresh once on rotation, including blobs, and stop after a second rejection', async t => {
