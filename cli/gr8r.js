@@ -22,10 +22,19 @@ export function configFilePath(env = process.env) {
   return path.join(base, 'gr8r', 'config.json');
 }
 
+let cachedConfig;
+
 export function readUserConfig(env = process.env) {
   const file = configFilePath(env);
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8')) || {};
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (!stat) return {};
+    const { dev, ino, size, mtimeMs, ctimeMs } = stat;
+    const key = JSON.stringify([file, dev, ino, size, mtimeMs, ctimeMs]);
+    if (cachedConfig?.key !== key) {
+      cachedConfig = { key, config: JSON.parse(fs.readFileSync(file, 'utf8')) };
+    }
+    return { ...cachedConfig.config };
   } catch {
     return {};
   }
@@ -69,26 +78,42 @@ function normalizeProxyUrl(raw) {
   return m ? `http://${m[1]}` : s;
 }
 
-function rawHttpRequest(targetUrl, { method = 'GET', headers = {}, body, proxyUrl, noProxy = '', timeoutMs = 20000, signal } = {}) {
+const transports = new Map();
+
+function transportFor(apiBase, proxy, noProxy) {
+  const key = JSON.stringify([apiBase, proxy, noProxy]);
+  let transport = transports.get(key);
+  if (!transport) {
+    const mod = new URL(apiBase).protocol === 'https:' ? https : http;
+    // Node's Agent unrefs idle sockets and refs them again while a request is active.
+    const agent = new mod.Agent({
+      keepAlive: true,
+      timeout: 15000,
+      proxyEnv: proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: noProxy } : undefined,
+    });
+    transport = { agent, tokens: new Map() };
+    transports.set(key, transport);
+  }
+  return transport;
+}
+
+function rawHttpRequest(targetUrl, { method = 'GET', headers = {}, body, agent, timeoutMs = 20000, signal } = {}) {
   const u = new URL(targetUrl);
   const isHttps = u.protocol === 'https:';
   const payload = body == null ? null : Buffer.isBuffer(body) ? body : Buffer.from(body);
   const reqHeaders = {
     accept: 'application/json',
-    connection: 'close',
     ...(payload ? { 'content-length': payload.length } : {}),
     ...headers,
   };
   const mod = isHttps ? https : http;
-  const agent = proxyUrl
-    ? new mod.Agent({
-        keepAlive: false,
-        proxyEnv: { HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: noProxy },
-      })
-    : false;
 
   return new Promise((resolve, reject) => {
     let connected = false;
+    const fail = err => {
+      if (connected && method !== 'GET') err.outcomeUnknown = true;
+      reject(err);
+    };
     const req = mod.request(
       u,
       {
@@ -100,7 +125,7 @@ function rawHttpRequest(targetUrl, { method = 'GET', headers = {}, body, proxyUr
       },
       res => {
         const chunks = [];
-        res.on('error', reject);
+        res.on('error', fail);
         res.on('data', c => chunks.push(c));
         res.on('end', () => {
           const buffer = Buffer.concat(chunks);
@@ -127,66 +152,83 @@ function rawHttpRequest(targetUrl, { method = 'GET', headers = {}, body, proxyUr
       err.code = connected ? 'ERR_HTTP_REQUEST_TIMEOUT' : 'ETIMEDOUT';
       req.destroy(err);
     });
-    req.once('error', reject);
+    req.once('error', fail);
     if (payload) req.write(payload);
     req.end();
   });
 }
 
 const SESSION_SCAN_CHUNK_BYTES = 65536;
+const sessionNames = new Map();
+
+// Check both ends of the completed records without rereading the journal.
+function sessionSample(fd, end) {
+  const prefix = Math.min(256, end);
+  const suffix = Math.min(64, end - prefix);
+  const sample = Buffer.alloc(prefix + suffix);
+  if (prefix && fs.readSync(fd, sample, 0, prefix, 0) !== prefix) return;
+  if (suffix && fs.readSync(fd, sample, prefix, suffix, end - suffix) !== suffix) return;
+  return sample;
+}
+
+function sessionInfoName(line) {
+  if (!line.includes('session_info')) return;
+  try {
+    const entry = JSON.parse(line);
+    if (entry?.type === 'session_info' && typeof entry.name === 'string') return entry.name.trim() || undefined;
+  } catch {
+    // Ignore malformed or mid-write journal lines.
+  }
+}
 
 export function resolveSessionNameFromFile(file) {
   if (!file) return undefined;
   try {
     const fd = fs.openSync(file, 'r');
-    let latest;
     try {
+      const { dev, ino, size, mtimeMs, ctimeMs } = fs.fstatSync(fd);
+      const cached = sessionNames.get(file);
+      const sameFile = cached && dev === cached.dev && ino === cached.ino;
+      if (sameFile && size === cached.size && mtimeMs === cached.mtimeMs && ctimeMs === cached.ctimeMs) return cached.latestName;
+      const resume = sameFile && size > cached.size && cached.carryOffset > 0 && sessionSample(fd, cached.carryOffset)?.equals(cached.sample);
+
+      // Replay the final unterminated record: Pi may have stopped mid-line or mid-codepoint.
+      let offset = resume ? cached.carryOffset : 0;
+      let carryOffset = offset;
+      let completeName = resume ? cached.completeName : undefined;
       const buf = Buffer.allocUnsafe(SESSION_SCAN_CHUNK_BYTES);
       const decoder = new StringDecoder('utf8');
       let carry = '';
-      let offset = 0;
-      while (true) {
-        const n = fs.readSync(fd, buf, 0, buf.length, offset);
+      while (offset < size) {
+        const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - offset), offset);
         if (!n) break;
         offset += n;
-        const text = carry + decoder.write(buf.subarray(0, n));
+        const chunk = buf.subarray(0, n);
+        const text = carry + decoder.write(chunk);
         const lastNewline = text.lastIndexOf('\n');
         if (lastNewline < 0) {
           carry = text.length > SESSION_SCAN_CHUNK_BYTES ? '' : text;
           continue;
         }
+        carryOffset = offset - n + chunk.lastIndexOf(10) + 1;
         const complete = text.slice(0, lastNewline);
         carry = text.slice(lastNewline + 1);
         if (!complete.includes('session_info')) continue;
         for (const line of complete.split('\n')) {
-          if (!line.includes('session_info')) continue;
-          try {
-            const entry = JSON.parse(line);
-            if (entry?.type === 'session_info' && typeof entry.name === 'string' && entry.name.trim()) {
-              latest = entry.name.trim();
-            }
-          } catch {
-            // Ignore malformed or mid-write journal lines.
-          }
+          completeName = sessionInfoName(line) ?? completeName;
         }
       }
-      carry += decoder.end();
-      if (carry.includes('session_info')) {
-        try {
-          const entry = JSON.parse(carry);
-          if (entry?.type === 'session_info' && typeof entry.name === 'string' && entry.name.trim()) {
-            latest = entry.name.trim();
-          }
-        } catch {
-          // Trailing incomplete entry while Pi is writing.
-        }
-      }
+      const latestName = sessionInfoName(carry + decoder.end()) ?? completeName;
+      const sample = resume && carryOffset === cached.carryOffset ? cached.sample : sessionSample(fd, carryOffset);
+      if (sample) sessionNames.set(file, { dev, ino, size: offset, mtimeMs, ctimeMs, latestName, completeName, carryOffset, sample });
+      else sessionNames.delete(file);
+      return latestName;
     } finally {
       fs.closeSync(fd);
     }
-    return latest;
   } catch {
     // PI_SESSION_FILE is optional and may no longer exist.
+    sessionNames.delete(file);
   }
 }
 
@@ -214,7 +256,7 @@ export class Gr8rClient {
   constructor({ url, token, proxy, agent, env = process.env, sessionId = resolveSessionId(env), signal } = {}) {
     const cfg = readUserConfig(env);
     this.apiBase = normalizeApiBase(url || env.GR8R_URL || cfg.url || DEFAULT_URL);
-    this.token = token || env.GR8R_TOKEN || cfg.token || '';
+    const explicitToken = token || env.GR8R_TOKEN || cfg.token || '';
     this.agent = resolveDefaultAgent(agent, env);
     this.sessionId = sessionId;
     this.signal = signal;
@@ -222,25 +264,32 @@ export class Gr8rClient {
     const ambientProxy = env.HTTPS_PROXY ?? env.HTTP_PROXY ?? env.ALL_PROXY ?? '';
     const rawProxy = explicitProxy !== undefined ? explicitProxy : ambientProxy;
     this.proxy = normalizeProxyUrl(rawProxy);
-    this.noProxy = explicitProxy !== undefined ? (env.NO_PROXY ?? env.no_proxy ?? '') : (env.NO_PROXY ?? env.no_proxy ?? 'localhost,127.0.0.1,::1');
-    this.autoProxyChecked = false;
+    const noProxy = env.NO_PROXY ?? env.no_proxy ?? (explicitProxy !== undefined ? '' : 'localhost,127.0.0.1,::1');
+    this.transport = transportFor(this.apiBase, this.proxy, this.proxy ? noProxy : '');
+    const { tokens } = this.transport;
+    if (!tokens.has(explicitToken)) tokens.set(explicitToken, { explicitToken, token: explicitToken, generation: 0 });
+    this.auth = tokens.get(explicitToken);
   }
 
-  async sendRaw(apiPath, opts = {}) {
+  get token() {
+    return this.auth.token;
+  }
+
+  async sendRaw(apiPath, opts = {}, signal = this.signal) {
     const fullUrl = this.apiBase + apiPath;
-    this.signal?.throwIfAborted();
-    const request = () => rawHttpRequest(fullUrl, { ...opts, proxyUrl: this.proxy || undefined, noProxy: this.noProxy, signal: this.signal });
+    signal?.throwIfAborted();
+    const request = () => rawHttpRequest(fullUrl, { ...opts, agent: this.transport.agent, signal });
     try {
       return await request();
     } catch (err) {
-      this.signal?.throwIfAborted();
+      signal?.throwIfAborted();
       const host = new URL(fullUrl).hostname;
-      if (!this.proxy && !this.autoProxyChecked && PROXY_RETRY_CODES.has(err?.code) && host.endsWith('.ts.net')) {
+      if (!err.outcomeUnknown && !this.proxy && !this.autoProxyChecked && PROXY_RETRY_CODES.has(err?.code) && host.endsWith('.ts.net')) {
         this.autoProxyChecked = true;
         const p = new URL(TAILSCALE_PROXY);
-        if (await probeTcpPort(p.hostname, +p.port, this.signal)) {
+        if (await probeTcpPort(p.hostname, +p.port, signal)) {
           this.proxy = TAILSCALE_PROXY;
-          this.noProxy = '';
+          this.transport = transportFor(this.apiBase, this.proxy, '');
           return request();
         }
       }
@@ -248,9 +297,8 @@ export class Gr8rClient {
     }
   }
 
-  async ensureToken(force = false) {
-    if (this.token && !force) return this.token;
-    const res = await this.sendRaw('/config', { method: 'GET' });
+  async fetchToken(signal) {
+    const res = await this.sendRaw('/config', {}, signal);
     if (res.status === 200 && res.json?.authRequired && !res.json?.token) {
       throw new Error(
         `Server at ${this.apiBase} requires an explicit token on non-Tailscale routes. Set GR8R_TOKEN, pass --token, or run "gr8r config set --token <token>".`,
@@ -259,35 +307,72 @@ export class Gr8rClient {
     if (res.status !== 200 || !res.json?.token) {
       throw new Error(`Failed to obtain token from ${this.apiBase}/config (HTTP ${res.status})`);
     }
-    this.token = res.json.token;
-    return this.token;
+    return res.json.token;
   }
 
-  async request(method, apiPath, body) {
-    await this.ensureToken(false);
-    const makeOpts = () => ({
-      method,
-      headers: {
-        authorization: `Bearer ${this.token}`,
-        ...(this.agent ? { 'x-gr8r-agent': encodeURIComponent(this.agent) } : {}),
-        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const writes = method !== 'GET';
-    const send = async () => {
+  async ensureToken() {
+    const { auth, signal } = this;
+    signal?.throwIfAborted();
+    if (auth.token) return auth.token;
+
+    // The bootstrap belongs to all waiters, not the first Pi call's signal.
+    if (!auth.pending) {
+      const controller = new AbortController();
+      const pending = { controller, waiters: 0 };
+      auth.pending = pending;
+      pending.promise = this.fetchToken(controller.signal).then(token => {
+        if (auth.pending === pending) {
+          auth.token = token;
+          auth.generation++;
+        }
+        return token;
+      });
+    }
+    const pending = auth.pending;
+    pending.waiters++;
+    const cancelled = Promise.withResolvers();
+    const abort = () => cancelled.reject(signal.reason);
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      return await Promise.race([pending.promise, cancelled.promise]);
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      if (--pending.waiters === 0) {
+        auth.pending = undefined;
+        if (!auth.token) {
+          pending.controller.abort();
+          auth.token = auth.explicitToken;
+        }
+      }
+    }
+  }
+
+  async authorizedRequest(apiPath, opts) {
+    const writes = opts.method !== 'GET';
+    const send = async token => {
       this.signal?.throwIfAborted();
       try {
-        return await this.sendRaw(apiPath, makeOpts());
+        return await this.sendRaw(apiPath, {
+          ...opts,
+          headers: {
+            authorization: `Bearer ${token}`,
+            ...(this.agent ? { 'x-gr8r-agent': encodeURIComponent(this.agent) } : {}),
+            ...opts.headers,
+          },
+        });
       } catch (err) {
         if (!writes) throw err;
         throw Object.assign(new Error(err?.message ?? String(err), { cause: err }), { outcomeUnknown: true });
       }
     };
-    let res = await send();
-    if (res.status === 401) {
-      await this.ensureToken(true);
-      res = await send();
+    let res;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const token = await this.ensureToken();
+      const generation = this.auth.generation;
+      res = await send(token);
+      if (res.status !== 401 && res.status !== 403) break;
+      // A concurrent request may have already refreshed the rejected token.
+      if (this.auth.generation === generation) this.auth.token = attempt === 0 ? '' : this.auth.explicitToken;
     }
     if (res.status < 200 || res.status >= 300) {
       const detail = res.json?.error || res.text?.trim() || `HTTP ${res.status}`;
@@ -297,6 +382,15 @@ export class Gr8rClient {
       if (writes && res.status >= 500) err.outcomeUnknown = true;
       throw err;
     }
+    return res;
+  }
+
+  async request(method, apiPath, body) {
+    const res = await this.authorizedRequest(apiPath, {
+      method,
+      headers: body !== undefined ? { 'content-type': 'application/json' } : {},
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
     return res.json;
   }
 
@@ -344,46 +438,17 @@ export class Gr8rClient {
   }
 
   async uploadBlob(buf, fileName) {
-    await this.ensureToken(false);
-    const makeOpts = () => ({
+    const res = await this.authorizedRequest('/blobs', {
       method: 'POST',
-      headers: {
-        authorization: `Bearer ${this.token}`,
-        'content-type': 'application/octet-stream',
-        'x-file-name': encodeURIComponent(fileName),
-        ...(this.agent ? { 'x-gr8r-agent': encodeURIComponent(this.agent) } : {}),
-      },
+      headers: { 'content-type': 'application/octet-stream', 'x-file-name': encodeURIComponent(fileName) },
       body: buf,
       timeoutMs: 60000,
     });
-    let res = await this.sendRaw('/blobs', makeOpts());
-    if (res.status === 401) {
-      await this.ensureToken(true);
-      res = await this.sendRaw('/blobs', makeOpts());
-    }
-    if (res.status < 200 || res.status >= 300) {
-      const detail = res.json?.error || res.text?.trim() || `HTTP ${res.status}`;
-      throw new Error(detail);
-    }
     return res.json;
   }
 
   async downloadBlob(blobId) {
-    await this.ensureToken(false);
-    const makeOpts = () => ({
-      method: 'GET',
-      headers: { authorization: `Bearer ${this.token}` },
-      timeoutMs: 60000,
-    });
-    let res = await this.sendRaw(`/blobs/${encodeURIComponent(blobId)}?download=1`, makeOpts());
-    if (res.status === 401) {
-      await this.ensureToken(true);
-      res = await this.sendRaw(`/blobs/${encodeURIComponent(blobId)}?download=1`, makeOpts());
-    }
-    if (res.status < 200 || res.status >= 300) {
-      const detail = res.json?.error || res.text?.trim() || `HTTP ${res.status}`;
-      throw new Error(detail);
-    }
+    const res = await this.authorizedRequest(`/blobs/${encodeURIComponent(blobId)}?download=1`, { method: 'GET', timeoutMs: 60000 });
     return res.buffer;
   }
 }

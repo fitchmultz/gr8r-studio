@@ -47,6 +47,166 @@ async function startHttpProxy() {
   };
 }
 
+async function startEndpoint(t, handler) {
+  const server = http.createServer(handler);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+  return { url: `http://127.0.0.1:${server.address().port}`, env: { GR8R_CONFIG: '/dev/null' } };
+}
+
+test('clients share a connection and bootstrap per route, preserving agent and explicit token isolation', async t => {
+  const seen = [];
+  const sockets = new Set();
+  let configs = 0;
+  const handler = (req, res) => {
+    sockets.add(req.socket);
+    if (req.url.endsWith('/api/config')) return res.end(JSON.stringify({ token: `auto-${++configs}` }));
+    seen.push([req.headers.authorization, req.headers['x-gr8r-agent']]);
+    res.end('{}');
+  };
+  const options = await startEndpoint(t, handler);
+  const get = overrides => new Gr8rClient({ ...options, ...overrides }).request('GET', '/workspace');
+  await get({ agent: 'first' });
+  await get({ agent: 'second' });
+  await get({ token: 'manual' });
+  assert.equal(sockets.size, 1);
+  const { url: proxy } = await startEndpoint(t, handler);
+  await get({ proxy });
+  await get({ proxy });
+  assert.equal(sockets.size, 2);
+  await get({ proxy, env: { ...options.env, NO_PROXY: '127.0.0.1' } });
+  assert.equal(sockets.size, 3);
+  assert.deepEqual(seen, [
+    ['Bearer auto-1', 'first'],
+    ['Bearer auto-1', 'second'],
+    ['Bearer manual', undefined],
+    ['Bearer auto-2', undefined],
+    ['Bearer auto-2', undefined],
+    ['Bearer auto-3', undefined],
+  ]);
+});
+
+test('concurrent clients refresh once on rotation, including blobs, and stop after a second rejection', async t => {
+  let token = 'first';
+  let status = 401;
+  let configs = 0;
+  let attempts = 0;
+  const options = await startEndpoint(t, (req, res) => {
+    if (req.url === '/api/config') {
+      configs++;
+      return res.end(JSON.stringify({ token }));
+    }
+    attempts++;
+    if (req.headers.authorization !== `Bearer ${token}` || req.url === '/api/deny') return res.writeHead(status).end();
+    res.end('{"ok":true}');
+  });
+  const client = () => new Gr8rClient(options);
+  const get = () => client().request('GET', '/workspace');
+  assert.deepEqual(await Promise.all([get(), get()]), [{ ok: true }, { ok: true }]);
+  assert.equal(configs, 1);
+  token = 'second';
+  await Promise.all([get(), get(), get()]);
+  assert.equal(configs, 2);
+  status = 403;
+  token = 'third';
+  assert.deepEqual(await client().uploadBlob(Buffer.from('data'), 'file'), { ok: true });
+  assert.equal((await client().downloadBlob('id')).toString(), '{"ok":true}');
+  assert.equal(configs, 3);
+  attempts = 0;
+  await assert.rejects(client().request('POST', '/deny', {}), { status: 403 });
+  assert.equal(attempts, 2);
+  assert.equal(configs, 4);
+  await get();
+  assert.equal(configs, 5);
+});
+
+test('a failed refresh does not permanently suppress an explicit token on routes without bootstrap', async t => {
+  let ready = false;
+  const options = await startEndpoint(t, (req, res) => {
+    if (req.url === '/api/config') return res.end('{"authRequired":true}');
+    if (!ready || req.headers.authorization !== 'Bearer manual') return res.writeHead(401).end();
+    res.end('{"ok":true}');
+  });
+  const get = () => new Gr8rClient({ ...options, token: 'manual' }).request('GET', '/workspace');
+  await assert.rejects(get(), /requires an explicit token/);
+  ready = true;
+  assert.deepEqual(await get(), { ok: true });
+});
+
+test('a late auth rejection cannot invalidate a newer bootstrap that returned the same token', async t => {
+  const delayed = Promise.withResolvers();
+  let configs = 0;
+  let reads = 0;
+  const options = await startEndpoint(t, (req, res) => {
+    if (req.url === '/api/config') {
+      configs++;
+      return res.end('{"token":"same"}');
+    }
+    if (++reads === 1) return delayed.resolve(res);
+    if (reads === 2) return res.writeHead(401).end();
+    res.end('{}');
+  });
+  const get = () => new Gr8rClient(options).request('GET', '/workspace');
+  const slow = get();
+  const response = await delayed.promise;
+  await get();
+  response.writeHead(401).end();
+  await slow;
+  assert.equal(reads, 4);
+  assert.equal(configs, 2);
+});
+
+test('cancelling a bootstrap waiter leaves its peers running; a failed write is never replayed', { timeout: 5000 }, async t => {
+  const config = Promise.withResolvers();
+  let configs = 0;
+  let writes = 0;
+  const options = await startEndpoint(t, (req, res) => {
+    if (req.url === '/api/config') {
+      configs++;
+      return config.resolve(res);
+    }
+    if (req.method === 'POST') {
+      writes++;
+      return req.socket.destroy();
+    }
+    res.end('{"ok":true}');
+  });
+  const controller = new AbortController();
+  const first = new Gr8rClient({ ...options, signal: controller.signal }).request('GET', '/workspace');
+  const response = await config.promise;
+  const second = new Gr8rClient(options).request('GET', '/workspace');
+  controller.abort();
+  await assert.rejects(first, { name: 'AbortError' });
+  response.end('{"token":"active"}');
+  assert.deepEqual(await second, { ok: true });
+  assert.equal(configs, 1);
+  await assert.rejects(new Gr8rClient(options).request('POST', '/tasks', {}), { outcomeUnknown: true });
+  assert.equal(writes, 1);
+});
+
+test('cancelling the last waiter closes bootstrap and allows a new request', { timeout: 5000 }, async t => {
+  const started = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  let configs = 0;
+  const options = await startEndpoint(t, (req, res) => {
+    if (req.url !== '/api/config') return res.end('{}');
+    if (++configs > 1) return res.end('{"token":"next"}');
+    res.once('close', closed.resolve);
+    started.resolve();
+  });
+  const controller = new AbortController();
+  const request = new Gr8rClient({ ...options, signal: controller.signal }).request('GET', '/workspace');
+  await started.promise;
+  controller.abort();
+  await assert.rejects(request, { name: 'AbortError' });
+  await closed.promise;
+  await new Gr8rClient(options).request('GET', '/workspace');
+  assert.equal(configs, 2);
+});
+
 async function invoke(args, { env, stdin = '', readStdin = () => stdin } = {}) {
   const out = [];
   const err = [];
@@ -393,6 +553,62 @@ test('gr8r reads stdin only when explicitly passed - and handles open pipes with
   });
   assert.equal(openPipeCreate.code, 0, openPipeCreate.err);
   assert.equal(JSON.parse(openPipeCreate.out).task.title, 'From open pipe');
+});
+
+test('session lookup skips unchanged journals, resumes at unfinished records and resets after truncation or replacement', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-session-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'session.jsonl');
+  const entry = name => JSON.stringify({ type: 'session_info', name });
+  const start = `${entry('initial 🌎')}\n${'{}\n'.repeat(1000)}`;
+  fs.writeFileSync(file, start);
+  assert.equal(resolveSessionNameFromFile(file), 'initial 🌎');
+  const reads = t.mock.method(fs, 'readSync');
+  assert.equal(resolveSessionNameFromFile(file), 'initial 🌎');
+  assert.equal(reads.mock.callCount(), 0);
+  const rename = Buffer.from(entry('renamed 🌱'));
+  fs.appendFileSync(file, rename.subarray(0, -4));
+  assert.equal(resolveSessionNameFromFile(file), 'initial 🌎');
+  assert.equal(reads.mock.calls.at(-1).arguments[4], Buffer.byteLength(start));
+  assert.ok(reads.mock.calls.reduce((bytes, call) => bytes + call.result, 0) <= 320 + rename.length);
+  reads.mock.resetCalls();
+  fs.appendFileSync(file, rename.subarray(-4));
+  assert.equal(resolveSessionNameFromFile(file), 'renamed 🌱');
+  assert.equal(reads.mock.calls.at(-1).arguments[4], Buffer.byteLength(start));
+  fs.writeFileSync(file, '{}\n');
+  assert.equal(resolveSessionNameFromFile(file), undefined);
+  fs.appendFileSync(file, entry('one'));
+  assert.equal(resolveSessionNameFromFile(file), 'one');
+  fs.writeFileSync(`${file}.tmp`, `{}\n${entry('two')}`);
+  fs.renameSync(`${file}.tmp`, file);
+  assert.equal(resolveSessionNameFromFile(file), 'two');
+});
+
+test('session lookup notices same-inode rewrites of equal or greater size', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-session-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'session.jsonl');
+  const entry = name => JSON.stringify({ type: 'session_info', name }) + '\n';
+  const filler = '{}\n'.repeat(200);
+  fs.writeFileSync(file, entry('old') + filler);
+  const { ino, size } = fs.statSync(file);
+  assert.equal(resolveSessionNameFromFile(file), 'old');
+
+  fs.writeFileSync(file, entry('new') + filler);
+  fs.utimesSync(file, 1, 1); // Distinct even on filesystems with coarse timestamps.
+  assert.equal(fs.statSync(file).size, size);
+  assert.equal(resolveSessionNameFromFile(file), 'new');
+
+  // Only the prefix changed before the old end of file.
+  fs.writeFileSync(file, entry('big') + filler + filler);
+  assert.equal(fs.statSync(file).ino, ino);
+  assert.ok(fs.statSync(file).size > size);
+  assert.equal(resolveSessionNameFromFile(file), 'big');
+
+  // Same prefix, but a new name just before the previous append boundary.
+  fs.writeFileSync(file, entry('big') + filler + filler.slice(60) + entry('boundary') + filler);
+  assert.equal(fs.statSync(file).ino, ino);
+  assert.equal(resolveSessionNameFromFile(file), 'boundary');
 });
 
 test('gr8r preserves startup session-info records past 64 KiB, prefers later renames, and forwards claim TTL and session ID', async t => {
