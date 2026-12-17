@@ -253,10 +253,8 @@ export class Gr8rClient {
   }
 
   selectTransport(proxy, noProxy = '') {
-    const route = transportFor(this.apiBase, proxy, noProxy);
-    this.fallbackOrigin = route.autoProxy ? route : undefined;
-    this.proxy = route.autoProxy || proxy;
-    this.transport = route.autoProxy ? transportFor(this.apiBase, route.autoProxy, '') : route;
+    this.proxy = proxy;
+    this.transport = transportFor(this.apiBase, proxy, noProxy);
     const { explicitToken } = this;
     const { tokens } = this.transport;
     if (!tokens.has(explicitToken)) tokens.set(explicitToken, { explicitToken, token: explicitToken, generation: 0 });
@@ -268,22 +266,15 @@ export class Gr8rClient {
   }
 
   async tryProxy(err) {
-    if (this.fallbackOrigin && !err.outcomeUnknown && PROXY_RETRY_CODES.has(err.code)) {
-      this.fallbackOrigin.autoProxy = undefined;
-    }
     if (this.signal?.aborted || err.outcomeUnknown || this.proxy || !PROXY_RETRY_CODES.has(err.code)) return false;
     if (!new URL(this.apiBase).hostname.endsWith('.ts.net')) return false;
     const direct = this.transport;
-    if (!direct.autoProxy) {
-      const p = new URL(TAILSCALE_PROXY);
-      const reachable = await probeTcpPort(p.hostname, +p.port, this.signal);
-      this.signal?.throwIfAborted();
-      if (!reachable) return false;
-      direct.autoProxy = TAILSCALE_PROXY;
-    }
+    const p = new URL(TAILSCALE_PROXY);
+    const reachable = await probeTcpPort(p.hostname, +p.port, this.signal);
+    this.signal?.throwIfAborted();
+    if (!reachable) return false;
     direct.tokens.delete(this.explicitToken);
-    this.selectTransport(direct.autoProxy);
-    this.fallbackOrigin = direct;
+    this.selectTransport(TAILSCALE_PROXY);
     return true;
   }
 
@@ -306,7 +297,6 @@ export class Gr8rClient {
   }
 
   async ensureToken() {
-    if (this.transport.autoProxy) this.selectTransport(this.transport.autoProxy);
     const { auth, signal } = this;
     signal?.throwIfAborted();
     if (auth.token) return auth.token;

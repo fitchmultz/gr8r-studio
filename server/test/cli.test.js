@@ -116,7 +116,7 @@ test('concurrent Tailscale callers switch routes together and only cache bootstr
   await Promise.all([get(first), get(second)]);
   const later = client();
   await get(later);
-  assert.equal(directAttempts.mock.callCount(), 1);
+  assert.equal(directAttempts.mock.callCount(), 2);
   assert.equal(direct.tokens.size, 0);
   assert.equal(first.transport, proxied);
   assert.equal(first.transport, second.transport);
@@ -124,20 +124,8 @@ test('concurrent Tailscale callers switch routes together and only cache bootstr
   assert.equal(first.transport.tokens.get('').token, 'proxy-only');
   assert.deepEqual(requests, [[`${url}/api/config`, undefined], ...Array(3).fill([`${url}/api/workspace`, 'Bearer proxy-only'])]);
 
-  // If the fallback proxy later stops and direct connectivity recovers, unpin autoProxy on the next failure.
-  proxied.agent.destroy();
-  let proxyDown = true;
-  t.mock.method(proxied.agent, 'createConnection', (_, callback) => {
-    if (proxyDown) {
-      queueMicrotask(() => callback(Object.assign(new Error('proxy stopped'), { code: 'ECONNREFUSED' })));
-      return;
-    }
-    return connect({ host: '127.0.0.1', port });
-  });
+  // Once direct connectivity recovers, a fresh client uses direct immediately without proxy pinning.
   t.mock.method(direct.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
-  await assert.rejects(() => get(client()), { code: 'ECONNREFUSED' });
-  assert.equal(direct.autoProxy, undefined);
-  proxyDown = false;
   const recovered = client();
   assert.equal(recovered.transport, direct);
   await get(recovered);
