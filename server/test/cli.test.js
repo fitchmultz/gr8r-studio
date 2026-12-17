@@ -47,6 +47,209 @@ async function startHttpProxy() {
   };
 }
 
+async function startEndpoint(t, handler) {
+  const server = http.createServer(handler);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+  return { url: `http://127.0.0.1:${server.address().port}`, env: { GR8R_CONFIG: '/dev/null' } };
+}
+
+test('clients share a connection and bootstrap per route, preserving agent and explicit token isolation', async t => {
+  const seen = [];
+  const sockets = new Set();
+  let configs = 0;
+  const handler = (req, res) => {
+    sockets.add(req.socket);
+    if (req.url.endsWith('/api/config')) return res.end(JSON.stringify({ token: `auto-${++configs}` }));
+    seen.push([req.headers.authorization, req.headers['x-gr8r-agent']]);
+    res.end('{}');
+  };
+  const options = await startEndpoint(t, handler);
+  const get = overrides => new Gr8rClient({ ...options, ...overrides }).request('GET', '/workspace');
+  await get({ agent: 'first' });
+  await get({ agent: 'second' });
+  await get({ token: 'manual' });
+  assert.equal(sockets.size, 1);
+  const { url: proxy } = await startEndpoint(t, handler);
+  await get({ proxy });
+  await get({ proxy });
+  assert.equal(sockets.size, 2);
+  await get({ proxy, env: { ...options.env, NO_PROXY: '127.0.0.1' } });
+  assert.equal(sockets.size, 3);
+  assert.deepEqual(seen, [
+    ['Bearer auto-1', 'first'],
+    ['Bearer auto-1', 'second'],
+    ['Bearer manual', undefined],
+    ['Bearer auto-2', undefined],
+    ['Bearer auto-2', undefined],
+    ['Bearer auto-3', undefined],
+  ]);
+});
+
+test('concurrent Tailscale callers switch routes together and only cache bootstrap on the proxy', async t => {
+  const requests = [];
+  const proxy = await startEndpoint(t, (req, res) => {
+    requests.push([req.url, req.headers.authorization]);
+    res.end(req.url.endsWith('/config') ? '{"token":"proxy-only"}' : '{"ok":true}');
+  });
+  const url = 'http://workspace.test.ts.net';
+  const client = () => new Gr8rClient({ url, env: proxy.env });
+  const first = client();
+  const second = client();
+  const direct = first.transport;
+  const proxied = new Gr8rClient({ url, proxy: 'http://127.0.0.1:1055', env: proxy.env }).transport;
+  const connect = net.connect;
+  const port = Number(new URL(proxy.url).port);
+  const directAttempts = t.mock.method(direct.agent, 'createConnection', (_, callback) => {
+    queueMicrotask(() => callback(Object.assign(new Error('no direct route'), { code: 'ENOTFOUND' })));
+  });
+  // Redirect the local Tailscale port probe and HTTP proxy connections to our ephemeral listener.
+  t.mock.method(net, 'connect', opts => {
+    assert.equal(opts.port, 1055);
+    return connect({ ...opts, port });
+  });
+  t.mock.method(proxied.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
+  const get = c => c.request('GET', '/workspace');
+  await Promise.all([get(first), get(second)]);
+  const later = client();
+  await get(later);
+  assert.equal(directAttempts.mock.callCount(), 2);
+  assert.equal(direct.tokens.size, 0);
+  assert.equal(first.transport, proxied);
+  assert.equal(first.transport, second.transport);
+  assert.equal(later.transport, first.transport);
+  assert.equal(first.transport.tokens.get('').token, 'proxy-only');
+  assert.deepEqual(requests, [[`${url}/api/config`, undefined], ...Array(3).fill([`${url}/api/workspace`, 'Bearer proxy-only'])]);
+
+  // Once direct connectivity recovers, a fresh client uses direct immediately without proxy pinning.
+  t.mock.method(direct.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
+  const recovered = client();
+  assert.equal(recovered.transport, direct);
+  await get(recovered);
+  assert.equal(direct.tokens.get('').token, 'proxy-only');
+});
+
+test('concurrent clients refresh once on rotation, including blobs, and stop after a second rejection', async t => {
+  let token = 'first';
+  let status = 401;
+  let configs = 0;
+  let attempts = 0;
+  const options = await startEndpoint(t, (req, res) => {
+    if (req.url === '/api/config') {
+      configs++;
+      return res.end(JSON.stringify({ token }));
+    }
+    attempts++;
+    if (req.headers.authorization !== `Bearer ${token}` || req.url === '/api/deny') return res.writeHead(status).end();
+    res.end('{"ok":true}');
+  });
+  const client = () => new Gr8rClient(options);
+  const get = () => client().request('GET', '/workspace');
+  assert.deepEqual(await Promise.all([get(), get()]), [{ ok: true }, { ok: true }]);
+  assert.equal(configs, 1);
+  token = 'second';
+  await Promise.all([get(), get(), get()]);
+  assert.equal(configs, 2);
+  status = 403;
+  token = 'third';
+  assert.deepEqual(await client().uploadBlob(Buffer.from('data'), 'file'), { ok: true });
+  assert.equal((await client().downloadBlob('id')).toString(), '{"ok":true}');
+  assert.equal(configs, 3);
+  attempts = 0;
+  await assert.rejects(client().request('POST', '/deny', {}), { status: 403 });
+  assert.equal(attempts, 2);
+  assert.equal(configs, 4);
+  await get();
+  assert.equal(configs, 5);
+});
+
+test('a failed refresh does not permanently suppress an explicit token on routes without bootstrap', async t => {
+  let ready = false;
+  const options = await startEndpoint(t, (req, res) => {
+    if (req.url === '/api/config') return res.end('{"authRequired":true}');
+    if (!ready || req.headers.authorization !== 'Bearer manual') return res.writeHead(401).end();
+    res.end('{"ok":true}');
+  });
+  const get = () => new Gr8rClient({ ...options, token: 'manual' }).request('GET', '/workspace');
+  await assert.rejects(get(), /requires an explicit token/);
+  ready = true;
+  assert.deepEqual(await get(), { ok: true });
+});
+
+test('a late auth rejection cannot invalidate a newer bootstrap that returned the same token', async t => {
+  const delayed = Promise.withResolvers();
+  let configs = 0;
+  let reads = 0;
+  const options = await startEndpoint(t, (req, res) => {
+    if (req.url === '/api/config') {
+      configs++;
+      return res.end('{"token":"same"}');
+    }
+    if (++reads === 1) return delayed.resolve(res);
+    if (reads === 2) return res.writeHead(401).end();
+    res.end('{}');
+  });
+  const get = () => new Gr8rClient(options).request('GET', '/workspace');
+  const slow = get();
+  const response = await delayed.promise;
+  await get();
+  response.writeHead(401).end();
+  await slow;
+  assert.equal(reads, 4);
+  assert.equal(configs, 2);
+});
+
+test('cancelling a bootstrap waiter leaves its peers running; a failed write is never replayed', { timeout: 5000 }, async t => {
+  const config = Promise.withResolvers();
+  let configs = 0;
+  let writes = 0;
+  const options = await startEndpoint(t, (req, res) => {
+    if (req.url === '/api/config') {
+      configs++;
+      return config.resolve(res);
+    }
+    if (req.method === 'POST') {
+      writes++;
+      return req.socket.destroy();
+    }
+    res.end('{"ok":true}');
+  });
+  const controller = new AbortController();
+  const first = new Gr8rClient({ ...options, signal: controller.signal }).request('GET', '/workspace');
+  const response = await config.promise;
+  const second = new Gr8rClient(options).request('GET', '/workspace');
+  controller.abort();
+  await assert.rejects(first, { name: 'AbortError' });
+  response.end('{"token":"active"}');
+  assert.deepEqual(await second, { ok: true });
+  assert.equal(configs, 1);
+  await assert.rejects(new Gr8rClient(options).request('POST', '/tasks', {}), { outcomeUnknown: true });
+  assert.equal(writes, 1);
+});
+
+test('cancelling the last waiter closes bootstrap and allows a new request', { timeout: 5000 }, async t => {
+  const started = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  let configs = 0;
+  const options = await startEndpoint(t, (req, res) => {
+    if (req.url !== '/api/config') return res.end('{}');
+    if (++configs > 1) return res.end('{"token":"next"}');
+    res.once('close', closed.resolve);
+    started.resolve();
+  });
+  const controller = new AbortController();
+  const request = new Gr8rClient({ ...options, signal: controller.signal }).request('GET', '/workspace');
+  await started.promise;
+  controller.abort();
+  await assert.rejects(request, { name: 'AbortError' });
+  await closed.promise;
+  await new Gr8rClient(options).request('GET', '/workspace');
+  assert.equal(configs, 2);
+});
+
 async function invoke(args, { env, stdin = '', readStdin = () => stdin } = {}) {
   const out = [];
   const err = [];

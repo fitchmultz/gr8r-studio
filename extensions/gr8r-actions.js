@@ -256,7 +256,7 @@ async function executeAction(p, client, record) {
 
 export async function runAction(args, manager, signal, record) {
   const sessionId = manager.getSessionId().trim() || undefined;
-  const agent = args.agent ?? resolveSessionAgent({ name: manager.getSessionName(), file: manager.getSessionFile(), id: sessionId });
+  const agent = args.agent ?? resolveSessionAgent({ name: manager.getSessionName(), id: sessionId }) ?? null;
   const client = new Gr8rClient({ agent, sessionId, signal });
   return executeAction(args, client, record);
 }
