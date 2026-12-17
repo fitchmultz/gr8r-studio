@@ -7,7 +7,6 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { text as readStreamText } from 'node:stream/consumers';
-import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
@@ -171,10 +170,21 @@ function sessionSample(fd, end) {
   return sample;
 }
 
+// PI_SESSION_FILE is an append-only Pi JSONL journal. Check the boundaries and the
+// winning record to catch truncate-and-regrow, replacement and in-place renames.
+function canResumeSession(fd, cached) {
+  const { carryOffset, sample, completeRecord } = cached;
+  if (!carryOffset || !sessionSample(fd, carryOffset)?.equals(sample)) return false;
+  if (!completeRecord) return true;
+  const { offset, bytes } = completeRecord;
+  const current = Buffer.allocUnsafe(bytes.length);
+  return fs.readSync(fd, current, 0, current.length, offset) === current.length && current.equals(bytes);
+}
+
 function sessionInfoName(line) {
-  if (!line.includes('session_info')) return;
+  if (!line?.includes('session_info')) return;
   try {
-    const entry = JSON.parse(line);
+    const entry = JSON.parse(line.toString('utf8'));
     if (entry?.type === 'session_info' && typeof entry.name === 'string') return entry.name.trim() || undefined;
   } catch {
     // Ignore malformed or mid-write journal lines.
@@ -190,37 +200,38 @@ export function resolveSessionNameFromFile(file) {
       const cached = sessionNames.get(file);
       const sameFile = cached && dev === cached.dev && ino === cached.ino;
       if (sameFile && size === cached.size && mtimeMs === cached.mtimeMs && ctimeMs === cached.ctimeMs) return cached.latestName;
-      const resume = sameFile && size > cached.size && cached.carryOffset > 0 && sessionSample(fd, cached.carryOffset)?.equals(cached.sample);
+      const resume = sameFile && size > cached.size && canResumeSession(fd, cached);
 
       // Replay the final unterminated record: Pi may have stopped mid-line or mid-codepoint.
       let offset = resume ? cached.carryOffset : 0;
       let carryOffset = offset;
-      let completeName = resume ? cached.completeName : undefined;
+      let completeRecord = resume ? cached.completeRecord : undefined;
       const buf = Buffer.allocUnsafe(SESSION_SCAN_CHUNK_BYTES);
-      const decoder = new StringDecoder('utf8');
-      let carry = '';
+      let carry = Buffer.alloc(0);
       while (offset < size) {
         const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - offset), offset);
         if (!n) break;
         offset += n;
         const chunk = buf.subarray(0, n);
-        const text = carry + decoder.write(chunk);
-        const lastNewline = text.lastIndexOf('\n');
-        if (lastNewline < 0) {
-          carry = text.length > SESSION_SCAN_CHUNK_BYTES ? '' : text;
-          continue;
+        const data = carry?.length ? Buffer.concat([carry, chunk]) : chunk;
+        const end = data.lastIndexOf(10) + 1;
+        if (end && data.includes('session_info')) {
+          // A discarded oversized line ends at the first newline.
+          let start = carry ? 0 : data.indexOf(10) + 1;
+          while (start < end) {
+            const next = data.indexOf(10, start) + 1;
+            const line = data.subarray(start, next);
+            const name = sessionInfoName(line);
+            if (name) completeRecord = { name, offset: offset - data.length + start, bytes: Buffer.from(line) };
+            start = next;
+          }
         }
-        carryOffset = offset - n + chunk.lastIndexOf(10) + 1;
-        const complete = text.slice(0, lastNewline);
-        carry = text.slice(lastNewline + 1);
-        if (!complete.includes('session_info')) continue;
-        for (const line of complete.split('\n')) {
-          completeName = sessionInfoName(line) ?? completeName;
-        }
+        if (end) carryOffset = offset - data.length + end;
+        carry = offset - carryOffset > SESSION_SCAN_CHUNK_BYTES ? undefined : Buffer.from(data.subarray(end));
       }
-      const latestName = sessionInfoName(carry + decoder.end()) ?? completeName;
+      const latestName = sessionInfoName(carry) ?? completeRecord?.name;
       const sample = resume && carryOffset === cached.carryOffset ? cached.sample : sessionSample(fd, carryOffset);
-      if (sample) sessionNames.set(file, { dev, ino, size: offset, mtimeMs, ctimeMs, latestName, completeName, carryOffset, sample });
+      if (sample) sessionNames.set(file, { dev, ino, size: offset, mtimeMs, ctimeMs, latestName, completeRecord, carryOffset, sample });
       else sessionNames.delete(file);
       return latestName;
     } finally {
@@ -256,16 +267,23 @@ export class Gr8rClient {
   constructor({ url, token, proxy, agent, env = process.env, sessionId = resolveSessionId(env), signal } = {}) {
     const cfg = readUserConfig(env);
     this.apiBase = normalizeApiBase(url || env.GR8R_URL || cfg.url || DEFAULT_URL);
-    const explicitToken = token || env.GR8R_TOKEN || cfg.token || '';
+    this.explicitToken = token || env.GR8R_TOKEN || cfg.token || '';
     this.agent = resolveDefaultAgent(agent, env);
     this.sessionId = sessionId;
     this.signal = signal;
     const explicitProxy = proxy ?? env.GR8R_PROXY ?? cfg.proxy;
     const ambientProxy = env.HTTPS_PROXY ?? env.HTTP_PROXY ?? env.ALL_PROXY ?? '';
     const rawProxy = explicitProxy !== undefined ? explicitProxy : ambientProxy;
-    this.proxy = normalizeProxyUrl(rawProxy);
+    const proxyUrl = normalizeProxyUrl(rawProxy);
     const noProxy = env.NO_PROXY ?? env.no_proxy ?? (explicitProxy !== undefined ? '' : 'localhost,127.0.0.1,::1');
-    this.transport = transportFor(this.apiBase, this.proxy, this.proxy ? noProxy : '');
+    this.selectTransport(proxyUrl, proxyUrl ? noProxy : '');
+  }
+
+  selectTransport(proxy, noProxy = '') {
+    const route = transportFor(this.apiBase, proxy, noProxy);
+    this.proxy = route.autoProxy || proxy;
+    this.transport = route.autoProxy ? transportFor(this.apiBase, route.autoProxy, '') : route;
+    const { explicitToken } = this;
     const { tokens } = this.transport;
     if (!tokens.has(explicitToken)) tokens.set(explicitToken, { explicitToken, token: explicitToken, generation: 0 });
     this.auth = tokens.get(explicitToken);
@@ -275,26 +293,25 @@ export class Gr8rClient {
     return this.auth.token;
   }
 
-  async sendRaw(apiPath, opts = {}, signal = this.signal) {
-    const fullUrl = this.apiBase + apiPath;
-    signal?.throwIfAborted();
-    const request = () => rawHttpRequest(fullUrl, { ...opts, agent: this.transport.agent, signal });
-    try {
-      return await request();
-    } catch (err) {
-      signal?.throwIfAborted();
-      const host = new URL(fullUrl).hostname;
-      if (!err.outcomeUnknown && !this.proxy && !this.autoProxyChecked && PROXY_RETRY_CODES.has(err?.code) && host.endsWith('.ts.net')) {
-        this.autoProxyChecked = true;
-        const p = new URL(TAILSCALE_PROXY);
-        if (await probeTcpPort(p.hostname, +p.port, signal)) {
-          this.proxy = TAILSCALE_PROXY;
-          this.transport = transportFor(this.apiBase, this.proxy, '');
-          return request();
-        }
-      }
-      throw err;
+  async tryProxy(err) {
+    if (this.signal?.aborted || err.outcomeUnknown || this.proxy || !PROXY_RETRY_CODES.has(err.code)) return false;
+    if (!new URL(this.apiBase).hostname.endsWith('.ts.net')) return false;
+    const direct = this.transport;
+    if (!direct.autoProxy) {
+      const p = new URL(TAILSCALE_PROXY);
+      const reachable = await probeTcpPort(p.hostname, +p.port, this.signal);
+      this.signal?.throwIfAborted();
+      if (!reachable) return false;
+      direct.autoProxy = TAILSCALE_PROXY;
     }
+    direct.tokens.delete(this.explicitToken);
+    this.selectTransport(direct.autoProxy);
+    return true;
+  }
+
+  async sendRaw(apiPath, opts = {}, signal = this.signal) {
+    signal?.throwIfAborted();
+    return rawHttpRequest(this.apiBase + apiPath, { ...opts, agent: this.transport.agent, signal });
   }
 
   async fetchToken(signal) {
@@ -311,6 +328,7 @@ export class Gr8rClient {
   }
 
   async ensureToken() {
+    if (this.transport.autoProxy) this.selectTransport(this.transport.autoProxy);
     const { auth, signal } = this;
     signal?.throwIfAborted();
     if (auth.token) return auth.token;
@@ -335,6 +353,10 @@ export class Gr8rClient {
     signal?.addEventListener('abort', abort, { once: true });
     try {
       return await Promise.race([pending.promise, cancelled.promise]);
+    } catch (err) {
+      // Each waiter switches routes before joining the proxy's own bootstrap.
+      if (await this.tryProxy(err)) return this.ensureToken();
+      throw err;
     } finally {
       signal?.removeEventListener('abort', abort);
       if (--pending.waiters === 0) {
@@ -361,6 +383,7 @@ export class Gr8rClient {
           },
         });
       } catch (err) {
+        if (await this.tryProxy(err)) return this.authorizedRequest(apiPath, opts);
         if (!writes) throw err;
         throw Object.assign(new Error(err?.message ?? String(err), { cause: err }), { outcomeUnknown: true });
       }

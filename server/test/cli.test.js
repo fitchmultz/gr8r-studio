@@ -89,6 +89,42 @@ test('clients share a connection and bootstrap per route, preserving agent and e
   ]);
 });
 
+test('concurrent Tailscale callers switch routes together and only cache bootstrap on the proxy', async t => {
+  const requests = [];
+  const proxy = await startEndpoint(t, (req, res) => {
+    requests.push([req.url, req.headers.authorization]);
+    res.end(req.url.endsWith('/config') ? '{"token":"proxy-only"}' : '{"ok":true}');
+  });
+  const url = 'http://workspace.test.ts.net';
+  const client = () => new Gr8rClient({ url, env: proxy.env });
+  const first = client();
+  const second = client();
+  const direct = first.transport;
+  const proxied = new Gr8rClient({ url, proxy: 'http://127.0.0.1:1055', env: proxy.env }).transport;
+  const connect = net.connect;
+  const port = Number(new URL(proxy.url).port);
+  const directAttempts = t.mock.method(direct.agent, 'createConnection', (_, callback) => {
+    queueMicrotask(() => callback(Object.assign(new Error('no direct route'), { code: 'ENOTFOUND' })));
+  });
+  // Redirect the local Tailscale port probe and HTTP proxy connections to our ephemeral listener.
+  t.mock.method(net, 'connect', opts => {
+    assert.equal(opts.port, 1055);
+    return connect({ ...opts, port });
+  });
+  t.mock.method(proxied.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
+  const get = c => c.request('GET', '/workspace');
+  await Promise.all([get(first), get(second)]);
+  const later = client();
+  await get(later);
+  assert.equal(directAttempts.mock.callCount(), 1);
+  assert.equal(direct.tokens.size, 0);
+  assert.equal(first.transport, proxied);
+  assert.equal(first.transport, second.transport);
+  assert.equal(later.transport, first.transport);
+  assert.equal(first.transport.tokens.get('').token, 'proxy-only');
+  assert.deepEqual(requests, [[`${url}/api/config`, undefined], ...Array(3).fill([`${url}/api/workspace`, 'Bearer proxy-only'])]);
+});
+
 test('concurrent clients refresh once on rotation, including blobs, and stop after a second rejection', async t => {
   let token = 'first';
   let status = 401;
@@ -560,7 +596,8 @@ test('session lookup skips unchanged journals, resumes at unfinished records and
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'session.jsonl');
   const entry = name => JSON.stringify({ type: 'session_info', name });
-  const start = `${entry('initial 🌎')}\n${'{}\n'.repeat(1000)}`;
+  const initial = `${entry('initial 🌎')}\n`;
+  const start = initial + '{}\n'.repeat(1000);
   fs.writeFileSync(file, start);
   assert.equal(resolveSessionNameFromFile(file), 'initial 🌎');
   const reads = t.mock.method(fs, 'readSync');
@@ -570,7 +607,7 @@ test('session lookup skips unchanged journals, resumes at unfinished records and
   fs.appendFileSync(file, rename.subarray(0, -4));
   assert.equal(resolveSessionNameFromFile(file), 'initial 🌎');
   assert.equal(reads.mock.calls.at(-1).arguments[4], Buffer.byteLength(start));
-  assert.ok(reads.mock.calls.reduce((bytes, call) => bytes + call.result, 0) <= 320 + rename.length);
+  assert.ok(reads.mock.calls.reduce((bytes, call) => bytes + call.result, 0) <= 320 + Buffer.byteLength(initial) + rename.length);
   reads.mock.resetCalls();
   fs.appendFileSync(file, rename.subarray(-4));
   assert.equal(resolveSessionNameFromFile(file), 'renamed 🌱');
@@ -609,6 +646,17 @@ test('session lookup notices same-inode rewrites of equal or greater size', t =>
   fs.writeFileSync(file, entry('big') + filler + filler.slice(60) + entry('boundary') + filler);
   assert.equal(fs.statSync(file).ino, ino);
   assert.equal(resolveSessionNameFromFile(file), 'boundary');
+
+  // A middle rename can leave both boundary samples unchanged.
+  const middle = filler + entry('old') + filler;
+  fs.writeFileSync(file, middle);
+  assert.equal(resolveSessionNameFromFile(file), 'old');
+  fs.writeFileSync(file, filler + entry('new') + filler + '{}\n');
+  assert.equal(resolveSessionNameFromFile(file), 'new');
+  fs.writeFileSync(file, middle);
+  assert.equal(resolveSessionNameFromFile(file), 'old');
+  fs.writeFileSync(file, filler + filler + filler);
+  assert.equal(resolveSessionNameFromFile(file), undefined);
 });
 
 test('gr8r preserves startup session-info records past 64 KiB, prefers later renames, and forwards claim TTL and session ID', async t => {
