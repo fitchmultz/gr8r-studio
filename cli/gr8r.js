@@ -7,6 +7,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { text as readStreamText } from 'node:stream/consumers';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
@@ -87,7 +88,8 @@ function transportFor(apiBase, proxy, noProxy) {
     // Node's Agent unrefs idle sockets and refs them again while a request is active.
     const agent = new mod.Agent({
       keepAlive: true,
-      timeout: 15000,
+      // http.Agent#keepSocketAlive needs a nonzero timeout to honor Keep-Alive: timeout=N (nodejs/node#66734); remove once nodejs/node#66779 ships.
+      timeout: 15_000,
       proxyEnv: proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: noProxy } : undefined,
     });
     transport = { agent, tokens: new Map() };
@@ -158,88 +160,59 @@ function rawHttpRequest(targetUrl, { method = 'GET', headers = {}, body, agent, 
 }
 
 const SESSION_SCAN_CHUNK_BYTES = 65536;
-const sessionNames = new Map();
-
-// Check both ends of the completed records without rereading the journal.
-function sessionSample(fd, end) {
-  const prefix = Math.min(256, end);
-  const suffix = Math.min(64, end - prefix);
-  const sample = Buffer.alloc(prefix + suffix);
-  if (prefix && fs.readSync(fd, sample, 0, prefix, 0) !== prefix) return;
-  if (suffix && fs.readSync(fd, sample, prefix, suffix, end - suffix) !== suffix) return;
-  return sample;
-}
-
-// PI_SESSION_FILE is an append-only Pi JSONL journal. Check the boundaries and the
-// winning record to catch truncate-and-regrow, replacement and in-place renames.
-function canResumeSession(fd, cached) {
-  const { carryOffset, sample, completeRecord } = cached;
-  if (!carryOffset || !sessionSample(fd, carryOffset)?.equals(sample)) return false;
-  if (!completeRecord) return true;
-  const { offset, bytes } = completeRecord;
-  const current = Buffer.allocUnsafe(bytes.length);
-  return fs.readSync(fd, current, 0, current.length, offset) === current.length && current.equals(bytes);
-}
-
-function sessionInfoName(line) {
-  if (!line?.includes('session_info')) return;
-  try {
-    const entry = JSON.parse(line.toString('utf8'));
-    if (entry?.type === 'session_info' && typeof entry.name === 'string') return entry.name.trim() || undefined;
-  } catch {
-    // Ignore malformed or mid-write journal lines.
-  }
-}
 
 export function resolveSessionNameFromFile(file) {
   if (!file) return undefined;
   try {
     const fd = fs.openSync(file, 'r');
+    let latest;
     try {
-      const { dev, ino, size, mtimeMs, ctimeMs } = fs.fstatSync(fd);
-      const cached = sessionNames.get(file);
-      const sameFile = cached && dev === cached.dev && ino === cached.ino;
-      if (sameFile && size === cached.size && mtimeMs === cached.mtimeMs && ctimeMs === cached.ctimeMs) return cached.latestName;
-      const resume = sameFile && size > cached.size && canResumeSession(fd, cached);
-
-      // Replay the final unterminated record: Pi may have stopped mid-line or mid-codepoint.
-      let offset = resume ? cached.carryOffset : 0;
-      let carryOffset = offset;
-      let completeRecord = resume ? cached.completeRecord : undefined;
       const buf = Buffer.allocUnsafe(SESSION_SCAN_CHUNK_BYTES);
-      let carry = Buffer.alloc(0);
-      while (offset < size) {
-        const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - offset), offset);
+      const decoder = new StringDecoder('utf8');
+      let carry = '';
+      let offset = 0;
+      while (true) {
+        const n = fs.readSync(fd, buf, 0, buf.length, offset);
         if (!n) break;
         offset += n;
-        const chunk = buf.subarray(0, n);
-        const data = carry?.length ? Buffer.concat([carry, chunk]) : chunk;
-        const end = data.lastIndexOf(10) + 1;
-        if (end && data.includes('session_info')) {
-          // A discarded oversized line ends at the first newline.
-          let start = carry ? 0 : data.indexOf(10) + 1;
-          while (start < end) {
-            const next = data.indexOf(10, start) + 1;
-            const line = data.subarray(start, next);
-            const name = sessionInfoName(line);
-            if (name) completeRecord = { name, offset: offset - data.length + start, bytes: Buffer.from(line) };
-            start = next;
+        const text = carry + decoder.write(buf.subarray(0, n));
+        const lastNewline = text.lastIndexOf('\n');
+        if (lastNewline < 0) {
+          carry = text.length > SESSION_SCAN_CHUNK_BYTES ? '' : text;
+          continue;
+        }
+        const complete = text.slice(0, lastNewline);
+        carry = text.slice(lastNewline + 1);
+        if (!complete.includes('session_info')) continue;
+        for (const line of complete.split('\n')) {
+          if (!line.includes('session_info')) continue;
+          try {
+            const entry = JSON.parse(line);
+            if (entry?.type === 'session_info' && typeof entry.name === 'string' && entry.name.trim()) {
+              latest = entry.name.trim();
+            }
+          } catch {
+            // Ignore malformed or mid-write journal lines.
           }
         }
-        if (end) carryOffset = offset - data.length + end;
-        carry = offset - carryOffset > SESSION_SCAN_CHUNK_BYTES ? undefined : Buffer.from(data.subarray(end));
       }
-      const latestName = sessionInfoName(carry) ?? completeRecord?.name;
-      const sample = resume && carryOffset === cached.carryOffset ? cached.sample : sessionSample(fd, carryOffset);
-      if (sample) sessionNames.set(file, { dev, ino, size: offset, mtimeMs, ctimeMs, latestName, completeRecord, carryOffset, sample });
-      else sessionNames.delete(file);
-      return latestName;
+      carry += decoder.end();
+      if (carry.includes('session_info')) {
+        try {
+          const entry = JSON.parse(carry);
+          if (entry?.type === 'session_info' && typeof entry.name === 'string' && entry.name.trim()) {
+            latest = entry.name.trim();
+          }
+        } catch {
+          // Trailing incomplete entry while Pi is writing.
+        }
+      }
     } finally {
       fs.closeSync(fd);
     }
+    return latest;
   } catch {
     // PI_SESSION_FILE is optional and may no longer exist.
-    sessionNames.delete(file);
   }
 }
 

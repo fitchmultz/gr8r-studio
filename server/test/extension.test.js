@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -101,13 +101,11 @@ async function startWorkspace(t) {
     await rm(dir, { recursive: true, force: true });
   });
   const client = new Gr8rClient({ env });
-  const sessionFile = join(dir, 'session.jsonl');
-  await writeFile(sessionFile, JSON.stringify({ type: 'session_info', name: 'Journal session' }) + '\n');
   const ctx = {
     sessionManager: {
       getSessionName: () => 'Slice worker',
       getSessionId: () => '27cfbbe8-5c0d-4822-8bcd-a49d259b77e0',
-      getSessionFile: () => sessionFile,
+      getSessionFile: () => assert.fail('The Pi tool should use the live session name or ID without consulting the journal'),
     },
   };
   const { compile } = await import('@earendil-works/pi-schema');
@@ -163,17 +161,13 @@ test('native gr8r runs workspace actions against the server and attributes chang
   assert.equal(comments[0].text, 'Decision made');
   assert.equal(comments[0].needsOwner, false);
   assert.equal(comments[0].agent, 'pi:Slice worker');
-  await invoke({ action: 'comment_add', keys: ['AA-201'], text: 'From file' }, undefined, {
-    sessionManager: { ...ctx.sessionManager, getSessionName: () => undefined },
-  });
   const override = await call({ action: 'comment_add', keys: ['AA-201'], text: 'Explicit attribution', agent: 'someone-else' });
   assert.deepEqual(override.details.keys, ['AA-201']);
   const fallback = await invoke({ action: 'comment_add', keys: ['AA-201'], text: 'From session ID' }, undefined, {
-    sessionManager: { ...ctx.sessionManager, getSessionName: () => undefined, getSessionFile: () => undefined },
+    sessionManager: { ...ctx.sessionManager, getSessionName: () => undefined },
   });
   assert.equal(fallback.isError, undefined, fallback.content[0].text);
   const detail = await call({ action: 'task_view', keys: ['AA-201', dependent.details.keys[0]] });
-  assert.match(detail.text, /\[pi:Journal session\].*From file/);
   assert.match(detail.text, /\[someone-else\].*Explicit attribution/);
   assert.match(detail.text, /\[pi:27cfbbe8\].*From session ID/);
   assert.match(detail.text, /Spawned follow-ups: AA-202/);
@@ -600,7 +594,6 @@ test('gr8r extension defers loading gr8r-actions.js, cli/gr8r.js, and src/core/d
         getBranch: () => [],
         getSessionId: () => 'session-1',
         getSessionName: () => 'tester',
-        getSessionFile: () => undefined,
       },
       ui: { notify: () => {} },
     };
