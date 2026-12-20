@@ -101,4 +101,4 @@ ssh m1-mbp '
 - Restart the server when `server/` or Node-shared `src/` modules (`SHARED_CORE` in `eslint.config.js`) change:
   `ssh m1-mbp 'launchctl kickstart -k user/$(id -u)/com.fitchmultz.gr8r'`
 - Verify after deploy: `gr8r status` reports `connected`, `https://m1-mbp.tail854973.ts.net:8443/` returns HTTP `200`, and frontend changes render live projects (not seed data) in a browser.
-- Roll out changes to `cli/gr8r.js`, `extensions/gr8r.js`, or `skills/gr8r-studio/SKILL.md` across all five devices via `mitch-devices` (`pi-package-rollout`).
+- Roll out changes to `cli/gr8r.js`, `extensions/gr8r.js`, or `skills/gr8r-studio/SKILL.md` to all managed Pi devices using the default targets of `pi-package-rollout` in `mitch-devices`.
