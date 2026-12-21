@@ -5,8 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -19,6 +23,11 @@ jobs:
       - run: npm run format:check
       - run: npm run build
       - run: npm test
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
       - name: Check Docker inputs
         id: docker
         shell: bash
@@ -46,3 +55,11 @@ jobs:
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  build:
+    needs: [test, docker]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both jobs to pass
+        run: test "${{ needs.test.result }}" = success && test "${{ needs.docker.result }}" = success
