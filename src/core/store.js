@@ -227,6 +227,15 @@ export function applyDeltas(state, deltas) {
       const target = key.startsWith('data.') ? next.data : key.startsWith('state.') ? next : null;
       if (target) Object.defineProperty(target, key.slice(key.indexOf('.') + 1), { value, writable: true, enumerable: true, configurable: true });
     }
+    for (const [key, patch] of Object.entries(delta.metaPatched || {})) {
+      const target = key.startsWith('data.') ? next.data : key.startsWith('state.') ? next : null;
+      if (!target) continue;
+      const field = key.slice(key.indexOf('.') + 1);
+      const cur = target[field] && typeof target[field] === 'object' && !Array.isArray(target[field]) ? { ...target[field] } : {};
+      for (const k of patch.unset || []) delete cur[k];
+      for (const [k, v] of Object.entries(patch.set || {})) Object.defineProperty(cur, k, { value: v, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(target, field, { value: cur, writable: true, enumerable: true, configurable: true });
+    }
     for (const key of delta.metaDeleted || []) {
       if (lite && (key === 'data.notifs' || key === 'data.activity')) continue;
       if (key.startsWith('data.')) delete next.data[key.slice(5)];

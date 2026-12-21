@@ -1657,3 +1657,68 @@ test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and atta
   assert.equal(fs.existsSync(path.join(path.dirname(undoSrv.dataFile), 'blobs', undoUp.blobId)), false);
   assert.ok(undoProj.project.id);
 });
+
+test('SqliteWorkspaceStore diffs plain-object metadata keys into compact metaPatched deltas', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-meta-patch-'));
+  const store = new SqliteWorkspaceStore(path.join(dir, 'state.sqlite'));
+  try {
+    const watermarks = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`fitchmultz/repo#${i}`, 1_700_000_000_000 + i]));
+    const initial = createDefaultState();
+    initial.data.prWatermarks = watermarks;
+    const rev1 = store.commit(initial, { rev: 0, state: null });
+
+    const beforeUpdate = structuredClone(rev1.state);
+    const updated = structuredClone(rev1.state);
+    updated.data.prWatermarks['fitchmultz/repo#2000'] = 1_700_000_009_999;
+    updated.data.prWatermarks['fitchmultz/repo#0'] = 1_700_000_010_000;
+    const rev2 = store.commit(updated, rev1);
+
+    const row2 = store.db.prepare('SELECT delta_json FROM rev_log WHERE rev=?').get(rev2.rev);
+    assert.ok(row2.delta_json.length < 512, `expected compact delta, got ${row2.delta_json.length} bytes`);
+    const changes2 = store.changes(rev1.rev, rev2.rev);
+    assert.equal(changes2.deltas[0].metaChanged, undefined);
+    assert.deepEqual(changes2.deltas[0].metaPatched, {
+      'data.prWatermarks': {
+        set: { 'fitchmultz/repo#0': 1_700_000_010_000, 'fitchmultz/repo#2000': 1_700_000_009_999 },
+      },
+    });
+    assert.deepEqual(applyDeltas(beforeUpdate, changes2.deltas), rev2.state);
+    assert.equal(beforeUpdate.data.prWatermarks['fitchmultz/repo#2000'], undefined);
+
+    const removed = structuredClone(rev2.state);
+    delete removed.data.prWatermarks['fitchmultz/repo#1'];
+    removed.data.nestedMeta = { a: { x: 1 }, b: 2 };
+    const rev3 = store.commit(removed, rev2);
+
+    const nestedUpdated = structuredClone(rev3.state);
+    nestedUpdated.data.nestedMeta.a = { x: 2 };
+    const rev4 = store.commit(nestedUpdated, rev3);
+
+    const reordered = structuredClone(rev4.state);
+    reordered.data.nestedMeta = { b: 2, a: { x: 2 } };
+    const rev5 = store.commit(reordered, rev4);
+
+    const changes2to5 = store.changes(rev2.rev, rev5.rev);
+    assert.deepEqual(changes2to5.deltas[0].metaPatched, { 'data.prWatermarks': { unset: ['fitchmultz/repo#1'] } });
+    assert.deepEqual(changes2to5.deltas[0].metaChanged, { 'data.nestedMeta': { a: { x: 1 }, b: 2 } });
+    assert.deepEqual(changes2to5.deltas[1].metaPatched, { 'data.nestedMeta': { set: { a: { x: 2 } } } });
+    assert.equal(changes2to5.deltas[2].metaPatched, undefined);
+    assert.equal(changes2to5.deltas[2].metaChanged, undefined);
+    assert.deepEqual(applyDeltas(rev2.state, changes2to5.deltas), rev4.state);
+    assert.deepEqual(store.read().state, rev5.state);
+
+    const withProto = structuredClone(rev5.state);
+    Object.defineProperty(withProto.data.nestedMeta, '__proto__', { value: 42, enumerable: true, writable: true, configurable: true });
+    const rev6 = store.commit(withProto, rev5);
+    const changes6 = store.changes(rev5.rev, rev6.rev);
+    const expectedProtoSet = Object.create(null);
+    expectedProtoSet['__proto__'] = 42;
+    assert.deepEqual(changes6.deltas[0].metaPatched, { 'data.nestedMeta': { set: { ...expectedProtoSet } } });
+    assert.deepEqual(applyDeltas(rev5.state, changes6.deltas), store.read().state);
+    assert.equal(Object.hasOwn(applyDeltas(rev5.state, changes6.deltas).data.nestedMeta, '__proto__'), true);
+    assert.equal({}.polluted, undefined);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

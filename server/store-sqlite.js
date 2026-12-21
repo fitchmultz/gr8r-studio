@@ -35,6 +35,25 @@ export function liteState(state) {
   };
 }
 
+function isPlainObject(v) {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+// Diff plain-object metadata keys (e.g. data.prWatermarks) so updating one entry
+// does not copy the entire map into rev_log on every commit.
+function diffMetaObject(before, after) {
+  const set = Object.create(null);
+  const unset = [];
+  for (const [k, v] of Object.entries(after)) {
+    if (v === undefined) continue;
+    if (!Object.hasOwn(before, k) || (!Object.is(before[k], v) && JSON.stringify(before[k]) !== JSON.stringify(v))) set[k] = v;
+  }
+  for (const k of Object.keys(before)) {
+    if (!Object.hasOwn(after, k) || after[k] === undefined) unset.push(k);
+  }
+  return { ...(Object.keys(set).length ? { set } : {}), ...(unset.length ? { unset } : {}) };
+}
+
 function metadata(state) {
   const meta = new Map();
   if (!state) return meta;
@@ -148,14 +167,19 @@ export class SqliteWorkspaceStore {
       const oldMeta = metadata(previous.state),
         nextMeta = metadata(state);
       const put = db.prepare('INSERT OR REPLACE INTO kv_meta VALUES(?,?)');
-      for (const [key, val] of nextMeta)
-        if (JSON.stringify(val) !== JSON.stringify(oldMeta.get(key))) {
+      for (const [key, val] of nextMeta) {
+        const prev = oldMeta.get(key);
+        if (JSON.stringify(val) !== JSON.stringify(prev)) {
           put.run(key, JSON.stringify(val));
           if (key === 'collections') {
-            for (const table of val) if (!oldMeta.get(key)?.includes(table)) delta.upserts[table] ??= [];
-            for (const table of oldMeta.get(key) ?? []) if (!val.includes(table)) (delta.metaDeleted ??= []).push('data.' + table);
+            for (const table of val) if (!prev?.includes(table)) delta.upserts[table] ??= [];
+            for (const table of prev ?? []) if (!val.includes(table)) (delta.metaDeleted ??= []).push('data.' + table);
+          } else if (isPlainObject(prev) && isPlainObject(val)) {
+            const patch = diffMetaObject(prev, val);
+            if (patch.set || patch.unset) (delta.metaPatched ??= {})[key] = patch;
           } else (delta.metaChanged ??= {})[key] = val;
         }
+      }
       for (const key of oldMeta.keys())
         if (!nextMeta.has(key)) {
           db.prepare('DELETE FROM kv_meta WHERE key=?').run(key);
