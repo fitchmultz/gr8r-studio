@@ -42,7 +42,7 @@ function isPlainObject(v) {
 // Diff plain-object metadata keys (e.g. data.prWatermarks) so updating one entry
 // does not copy the entire map into rev_log on every commit.
 function diffMetaObject(before, after) {
-  const set = {};
+  const set = Object.create(null);
   const unset = [];
   for (const [k, v] of Object.entries(after)) {
     if (v === undefined) continue;

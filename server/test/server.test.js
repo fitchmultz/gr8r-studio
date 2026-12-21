@@ -1706,6 +1706,17 @@ test('SqliteWorkspaceStore diffs plain-object metadata keys into compact metaPat
     assert.equal(changes2to5.deltas[2].metaChanged, undefined);
     assert.deepEqual(applyDeltas(rev2.state, changes2to5.deltas), rev4.state);
     assert.deepEqual(store.read().state, rev5.state);
+
+    const withProto = structuredClone(rev5.state);
+    Object.defineProperty(withProto.data.nestedMeta, '__proto__', { value: 42, enumerable: true, writable: true, configurable: true });
+    const rev6 = store.commit(withProto, rev5);
+    const changes6 = store.changes(rev5.rev, rev6.rev);
+    const expectedProtoSet = Object.create(null);
+    expectedProtoSet['__proto__'] = 42;
+    assert.deepEqual(changes6.deltas[0].metaPatched, { 'data.nestedMeta': { set: { ...expectedProtoSet } } });
+    assert.deepEqual(applyDeltas(rev5.state, changes6.deltas), store.read().state);
+    assert.equal(Object.hasOwn(applyDeltas(rev5.state, changes6.deltas).data.nestedMeta, '__proto__'), true);
+    assert.equal({}.polluted, undefined);
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
