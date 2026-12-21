@@ -42,4 +42,4 @@ gr8r pr-sync --url https://github.com/fitchmultz/pi-durable/pull/447
 
 - Client devices connect to `https://m1-mbp.tail854973.ts.net:8443` (never target `127.0.0.1:4180` remotely).
 - When split-Tailscale DNS or routing requires a local proxy, `gr8r` falls back to `http://127.0.0.1:1055`.
-- **Pi Durable (app) cloud sessions (off-tailnet):** Run `gr8r` through `local_device` (`action: "execute"`, `tool: "bash"`) on an online connected Mac (`m1-mbp`, `mitchs-m5-mbp`, or `alienarchy`).
+- **Pi Durable (app) cloud sessions (off-tailnet):** Run `gr8r` through `local_device` (`action: "execute"`, `tool: "bash"`) on an online connected device (`m1-mbp`, `mitchs-m5-mbp`, or `alienarchy`).
