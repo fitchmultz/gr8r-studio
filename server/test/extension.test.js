@@ -1,26 +1,32 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { Gr8rClient } from '../../cli/gr8r.js';
+import { Gr8rClient, runCli } from '../../cli/gr8r.js';
 import gr8rExtension from '../../extensions/gr8r.js';
 import { startServer } from '../server.js';
 
 const execFileAsync = promisify(execFile);
 
-function register(search = {}) {
+function register(search = {}, appendEntry) {
   const tools = [];
-  const events = new Map();
+  const events = new EventEmitter();
+  const hooks = new Map();
+  const emit = async (name, ...args) => {
+    for (const listener of hooks.get(name) ?? []) await listener(...args);
+  };
   let active = ['read'];
   const warnings = [];
   gr8rExtension({
+    appendEntry,
     registerTool: tool => tools.push(tool),
-    on: (name, handler) => events.set(name, handler),
+    events,
+    on: (name, handler) => hooks.set(name, [...(hooks.get(name) ?? []), handler]),
     getAllTools: () => [...tools, { name: 'tool_search', reachesTools: () => 'all', ...search }],
     getActiveTools: () => active,
     setActiveTools: tools => {
@@ -28,11 +34,11 @@ function register(search = {}) {
     },
   });
   assert.equal(tools.length, 1);
-  return { tool: tools[0], events, active: () => active, warnings, notify: message => warnings.push(message) };
+  return { tool: tools[0], events, emit, active: () => active, warnings, notify: message => warnings.push(message) };
 }
 
 test('Pi registers one deferred gr8r tool and leaves an explicitly removed tool_search off', async () => {
-  const { tool, events, active, notify, warnings } = register();
+  const { tool, emit, active, notify, warnings } = register();
   assert.equal(tool.name, 'gr8r');
   assert.equal(tool.label, 'Gr8r');
   assert.equal(tool.exposure, 'deferred');
@@ -44,10 +50,10 @@ test('Pi registers one deferred gr8r tool and leaves an explicitly removed tool_
     ...ctx,
     sessionManager: { getBranch: () => [{ type: 'message', message: { role: 'system', toolsRemoved: [{ name: 'tool_search' }] } }] },
   };
-  await events.get('session_tree')({}, removed);
+  await emit('session_tree', {}, removed);
   assert.deepEqual(active(), ['read']);
   assert.match(warnings[0], /Enable tool_search or codemode/);
-  await events.get('session_start')({ type: 'session_start', reason: 'startup' }, ctx);
+  await emit('session_start', { type: 'session_start', reason: 'startup' }, ctx);
   assert.deepEqual(active(), ['read', 'tool_search']);
 });
 
@@ -56,8 +62,8 @@ for (const reason of ['startup', 'reload']) {
     const disabled = register({ deactivated: true });
     const untouched = register();
     const sessionManager = { getBranch: () => [] };
-    for (const { events, notify } of [disabled, untouched]) {
-      await events.get('session_start')({ type: 'session_start', reason }, { sessionManager, ui: { notify } });
+    for (const { emit, notify } of [disabled, untouched]) {
+      await emit('session_start', { type: 'session_start', reason }, { sessionManager, ui: { notify } });
     }
     assert.deepEqual(disabled.active(), ['read']);
     assert.match(disabled.warnings[0], /Enable tool_search or codemode/);
@@ -76,7 +82,7 @@ test('Pi schema compiles the closed tool declaration and coerces a single key to
   assert.equal(validator.check({ action: 'tasks', offset: -1 }), false);
 });
 
-async function startWorkspace(t) {
+async function startWorkspace(t, appendEntry) {
   const dir = await mkdtemp(join(tmpdir(), 'gr8r-extension-test-'));
   const token = 'extension-test-token';
   const server = await startServer({ dataFile: join(dir, 'state.sqlite'), distDir: dir, token, trustBootstrap: 'none' });
@@ -90,13 +96,13 @@ async function startWorkspace(t) {
   };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
-  const { tool, events } = register();
+  const { tool, events, emit } = register({}, appendEntry);
   t.after(async () => {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    await events.get('session_shutdown')();
+    await emit('session_shutdown');
     await server.close();
     await rm(dir, { recursive: true, force: true });
   });
@@ -125,7 +131,7 @@ async function startWorkspace(t) {
     assert.equal(result.isError, undefined, result.content[0].text);
     return { text: result.content[0].text, details: result.details, structuredContent: result.structuredContent };
   };
-  return { client, ctx, call, invoke, tool };
+  return { client, ctx, call, invoke, tool, emit, events };
 }
 
 test('native gr8r runs workspace actions against the server and attributes changes to the current Pi session', async t => {
@@ -541,7 +547,7 @@ test('native gr8r caps large tool replies and provides the full text and a conti
 });
 
 test('ensureDiscovery requests deferred images when inspecting the session branch', async () => {
-  const { events, notify } = register();
+  const { emit, notify } = register();
   const calls = [];
   const ctx = {
     sessionManager: {
@@ -552,17 +558,368 @@ test('ensureDiscovery requests deferred images when inspecting the session branc
     },
     ui: { notify },
   };
-  await events.get('session_start')({ type: 'session_start', reason: 'startup' }, ctx);
-  await events.get('session_tree')({}, ctx);
+  await emit('session_start', { type: 'session_start', reason: 'startup' }, ctx);
+  await emit('session_tree', {}, ctx);
   assert.deepEqual(calls, [
     [undefined, { images: 'defer' }],
     [undefined, { images: 'defer' }],
   ]);
 });
 
+async function recoverySession(t) {
+  let sequence = 0;
+  const branch = [{ type: 'message', id: 'root', message: { role: 'user', content: 'Start' } }];
+  const appendEntry = (customType, data) => branch.push({ type: 'custom', id: `custom-${++sequence}`, customType, data });
+  const { client, ctx, invoke, emit, events } = await startWorkspace(t, appendEntry);
+  const manager = ctx.sessionManager;
+  manager.getBranch = () => branch.slice();
+  manager.getLeafId = () => branch.at(-1)?.id;
+  const lifecycle = name => emit(name, { type: name }, ctx);
+  await lifecycle('session_start');
+  await client.request('POST', '/projects', { key: 'AA', name: 'Recovery' });
+  const create = (title, fields) => client.request('POST', '/tasks', { project: 'AA', title, ...fields });
+  const evidence = (overrides = {}, bus = events) => {
+    const sections = [];
+    bus.emit(
+      'pi-posthorse:recovery-evidence',
+      Object.freeze({
+        version: 1,
+        sessionId: manager.getSessionId(),
+        branchLeafId: branch.at(-1).id,
+        chainStartId: null,
+        cwd: process.cwd(),
+        maxChars: 800,
+        ...overrides,
+        addSection: section => sections.push(section),
+      }),
+    );
+    assert.ok(sections.length <= 1);
+    return sections.join('');
+  };
+  const expect = (pattern, options, bus) => t.waitFor(() => assert.match(evidence(options, bus), pattern));
+  // Like Pi, dispatch tool_result before appending the final top-level message.
+  const record = async (toolName, input, result, nested) => {
+    const id = `call-${++sequence}`;
+    const call = { type: 'toolCall', id, name: nested ? 'codemode' : toolName, arguments: nested ? { code: '/* suppressed */' } : input };
+    const assistant = `assistant-${sequence}`;
+    branch.push({ type: 'message', id: assistant, message: { role: 'assistant', content: [call] } });
+    const receipt = { role: 'toolResult', toolName, toolCallId: nested ? `${id}/1` : id, ...result };
+    await emit('tool_result', { type: 'tool_result', input, ...receipt, ...(nested && { parentToolCallId: id }) }, ctx);
+    const message = nested ? { role: 'toolResult', toolName: 'codemode', toolCallId: id, content: [] } : receipt;
+    branch.push({ type: 'message', id: `result-${sequence}`, message });
+    return assistant;
+  };
+  const direct = async (input, nested = false) => {
+    const result = await invoke(input);
+    await record('gr8r', input, result, nested);
+    return result;
+  };
+  const bash = (command, output, options = {}, nested = false) =>
+    record('bash', { command }, { content: [{ type: 'text', text: output }], ...options }, nested);
+  const cli = async (args, nested = false) => {
+    const lines = [];
+    assert.equal(await runCli(args, { stdout: line => lines.push(line) }), 0);
+    const command = `gr8r ${args.map(arg => (arg.includes(' ') ? `'${arg}'` : arg)).join(' ')}`;
+    const output = lines.join('\n');
+    return bash(command, output, nested ? { content: [], structuredContent: { output, truncated: false, exit_code: 0 } } : {}, nested);
+  };
+  return { client, ctx, create, lifecycle, evidence, expect, direct, bash, cli, branch };
+}
+
+test('recovery uses only confirmed direct mutations, including the applied prefix of a failed batch', async t => {
+  const { create, direct, evidence, expect, lifecycle } = await recoverySession(t);
+  await create('First');
+  await create('Second', { subtasks: ['Check'] });
+  const keys = ['AA-201', 'AA-202'];
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  for (const input of [
+    { action: 'tasks' },
+    { action: 'task_view', keys },
+    { action: 'search', query: 'First' },
+    { action: 'status' },
+    { action: 'inbox' },
+    { action: 'doc_upsert', project: 'AA', title: 'AA-201' },
+    { action: 'doc_view', project: 'AA', doc: 'AA-201' },
+    { action: 'task_claim', keys: ['AA-999'] },
+  ])
+    await direct(input);
+  await lifecycle('agent_settled');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(evidence(), '');
+  assert.deepEqual(
+    requests.mock.calls.filter(call => call.arguments[0] === 'GET' && call.arguments[1].startsWith('/tasks/')).map(call => call.arguments[1]),
+    ['/tasks/AA-201', '/tasks/AA-202'],
+  );
+  const partial = await direct({ action: 'task_update', title: 'Changed', keys: ['AA-201', 'AA-999', 'AA-202'] });
+  assert.equal(partial.isError, true);
+  await expect(/AA-201 \[\w+\] Changed/);
+  assert.doesNotMatch(evidence(), /AA-999|AA-202/);
+  await direct({ action: 'task_done', keys: ['AA-201'] });
+  assert.equal(evidence(), '');
+  await direct({ action: 'task_claim', keys: ['AA-202'] });
+  await expect(/AA-202/);
+  await direct({ action: 'task_release', keys: ['AA-202'] });
+  assert.equal(evidence(), '');
+  await direct({ action: 'subtask_done', keys: ['AA-202'], targets: ['1'] });
+  await expect(/AA-202 .*subtasks 1\/1/);
+  await direct({ action: 'task_done', keys: ['AA-202'] });
+  assert.equal(evidence(), '');
+  await create('Third');
+  await direct({ action: 'comment_add', keys: ['AA-203'], text: 'Private comment' });
+  await expect(/AA-203/);
+  assert.doesNotMatch(evidence(), /Private comment/);
+  await direct({ action: 'task_cancel', keys: ['AA-203'] });
+  assert.equal(evidence(), '');
+});
+
+test('recovery checks branch bounds synchronously before turn_end and restores only ancestral receipts', async t => {
+  const { direct, branch, evidence, expect, lifecycle, ctx } = await recoverySession(t);
+  await direct({ action: 'task_create', project: 'AA', title: 'Before' });
+  const first = branch.at(-1).id;
+  await expect(/AA-201/);
+  const split = branch.length;
+  await direct({ action: 'task_create', project: 'AA', title: 'After' });
+  const second = branch.at(-1).id;
+  await expect(/AA-202/);
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  branch.push({ type: 'message', id: 'new-leaf', message: { role: 'assistant', content: [] } });
+  const section = evidence({ chainStartId: second });
+  assert.match(section, /^Gr8r Studio \(last checked \d{4}-\d\d-\d\dT[\d:.]+Z; verify before acting\):\nAA-202 /);
+  assert.doesNotMatch(section, /Before/);
+  assert.match(evidence({ branchLeafId: first }), /Before/);
+  assert.doesNotMatch(evidence({ branchLeafId: first }), /After/);
+  for (const invalid of [
+    { version: 2 },
+    { sessionId: 'another' },
+    { branchLeafId: 'other' },
+    { branchLeafId: null },
+    { chainStartId: 'other' },
+    { chainStartId: second, branchLeafId: first },
+    { chainStartId: 'new-leaf' },
+  ]) {
+    assert.equal(evidence(invalid), '');
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.mock.callCount(), 0);
+  await lifecycle('turn_end');
+  branch.splice(split, Infinity, { id: 'sibling', type: 'message', message: { role: 'user', content: 'Different branch' } });
+  ctx.sessionManager.getBranch = (...args) => {
+    if (args.length) throw new TypeError('legacy host');
+    return branch;
+  };
+  await lifecycle('session_tree');
+  await expect(/Before/);
+  assert.doesNotMatch(evidence(), /After/);
+  assert.equal(evidence({ chainStartId: second }), '');
+});
+
+test('bash recovery matches real CLI receipts, nested codemode results and JSON batches, never queried tasks', async t => {
+  const { create, cli, direct, evidence, expect, branch, ctx, lifecycle } = await recoverySession(t);
+  await create('Ready', { status: 'todo', subtasks: ['Test'] });
+  await cli(['task', 'view', 'AA-201', '--json']);
+  await cli(['tasks', '--json']);
+  await cli(['search', 'Ready']);
+  assert.equal(evidence(), '');
+  const assistant = await cli(['--json', 'task', 'claim', '--next', '-p', 'AA'], true);
+  await expect(/AA-201/, { chainStartId: assistant });
+  const custom = branch.find(entry => entry.type === 'custom');
+  assert.equal(custom.customType, 'gr8r-recovery:mutation');
+  assert.doesNotMatch(JSON.stringify(custom.data), /Ready|Test|gr8r task/);
+  assert.equal(evidence({ chainStartId: custom.id }), '');
+  await direct({ action: 'task_create', project: 'AA', title: 'Nested direct' }, true);
+  await expect(/AA-202/);
+  const restarted = register();
+  await restarted.emit('session_start', {}, ctx);
+  await expect(/AA-202.*\nAA-201/, {}, restarted.events);
+  await restarted.emit('session_shutdown');
+  await cli(['task', 'release', 'AA-201']);
+  await cli(['task', 'delete', 'AA-202', '--yes', '--json']);
+  assert.equal(evidence(), '');
+  await cli(['task', 'start', 'AA-201'], true);
+  await expect(/AA-201 \[progress\]/);
+  await cli(['task', 'release', 'AA-201', '--json']);
+  assert.equal(evidence(), '');
+  await cli(['subtask', 'done', 'AA-201', '1']);
+  await expect(/subtasks 1\/1/);
+  await cli(['task', 'update', 'AA-201', '--status', 'done']);
+  assert.equal(evidence(), '');
+  await cli(['task', 'create', 'Other task', '-p', 'AA']);
+  await expect(/Other task/);
+  const other = evidence().match(/\n(AA-\d+) /)[1];
+  await cli(['task', 'update', 'AA-201', other, '--status', 'review', '--json']);
+  await expect(/Other task.*\nAA-201 \[review\]/);
+  await cli(['task', 'cancel', 'AA-201', other]);
+  assert.equal(evidence(), '');
+  await cli(['task', 'reopen', 'AA-201']);
+  await expect(/AA-201 \[todo\]/);
+  await cli(['task', 'update', 'AA-201', '--archive']);
+  assert.equal(evidence(), '');
+  await lifecycle('session_tree');
+  assert.equal(evidence(), '');
+});
+
+test('bash recovery rejects failed, ambiguous, truncated or cross-workspace receipts and incidental key mentions', async t => {
+  const { bash, create, evidence, lifecycle } = await recoverySession(t);
+  await create('Ready');
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  const command = 'gr8r task start AA-201';
+  const receipt = 'Updated AA-201 -> progress: Ready [rev 1]';
+  for (const invalid of [
+    'echo gr8r task start AA-201',
+    'gr8r task view AA-201',
+    'gr8r task claim AA-201',
+    'gr8r task start AA-202',
+    `false && ${command}`,
+    `${command} | tail`,
+    `GR8R_URL=https://elsewhere ${command}`,
+    `${command} --url=https://elsewhere`,
+    'gr8r search "gr8r task start AA-201"',
+    'gr8r task view AA-201 --json',
+  ])
+    await bash(invalid, receipt);
+  for (const output of ['AA-201 is ready', `Maybe ${receipt}`, `${receipt}\nmore text`, `${receipt}\nUpdated AA-202 -> todo: Not changed [rev 1]`])
+    await bash(command, output);
+  for (const options of [
+    { isError: true },
+    { structuredContent: { output: receipt, truncated: true } },
+    { structuredContent: { output: receipt, exit_code: 1 } },
+    { structuredContent: { output: 'wrong output' } },
+    { details: { truncation: { truncated: true } } },
+  ])
+    await bash(command, receipt, options);
+  await lifecycle('agent_settled');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.mock.callCount(), 0);
+  assert.equal(evidence(), '');
+});
+
+test('recovery refreshes live progress and blockers, retaining only the latest three compact complete lines', async t => {
+  const { create, client, direct, evidence, expect, lifecycle } = await recoverySession(t);
+  await create('Dependency');
+  await direct({ action: 'task_create', project: 'AA', title: 'First\nstep', description: 'Private body', deps: ['AA-201'], subtasks: ['Check'] });
+  await expect(/First step · subtasks 0\/1 · blocked by AA-201 · rev \d+$/);
+  assert.doesNotMatch(evidence(), /Private body/);
+  await client.markSubtasksDone('AA-202', ['1']);
+  await client.request('PATCH', '/tasks/AA-202', { status: 'review' });
+  await lifecycle('agent_settled');
+  await expect(/AA-202 \[review\] First step · subtasks 1\/1/);
+  await client.request('PATCH', '/tasks/AA-202', { status: 'done' });
+  await lifecycle('agent_settled');
+  await expect(/^$/);
+  for (const title of ['Old', 'Second', 'Third', 'Latest']) {
+    await direct({ action: 'task_create', project: 'AA', title: `${title} ${'🧪'.repeat(100)}` });
+  }
+  await expect(/Latest.*\n.*Third.*\n.*Second/);
+  const section = evidence({ maxChars: 5000 });
+  assert.ok(section.length <= 800);
+  assert.doesNotMatch(section, /Old|\p{Surrogate}/u);
+  const first = section.split('\n').slice(0, 2).join('\n');
+  assert.match(first, / · rev \d+$/);
+  assert.equal(evidence({ maxChars: first.length }).length, first.length);
+  assert.equal(evidence({ maxChars: 50 }), '');
+  const deps = [];
+  for (let i = 0; i < 12; i++) deps.push((await create(`Dependency ${i}`)).task.key);
+  await direct({ action: 'task_update', keys: ['AA-204', 'AA-205', 'AA-206'], deps });
+  await expect(/Latest.*blocked by.*\n.*Third.*blocked by/);
+  const capped = evidence({ maxChars: 5000 });
+  assert.ok(capped.length <= 800);
+  assert.equal(capped.split('\n').length, 3);
+  assert.match(capped, / · rev \d+$/);
+});
+
+test('recovery promotes earlier mutations when the latest tasks are released, closed or deleted', async t => {
+  const { client, create, direct, evidence, expect, lifecycle } = await recoverySession(t);
+  const keys = [];
+  for (const title of ['A', 'B', 'C', 'D', 'E', 'F']) keys.push((await create(title)).task.key);
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  const reads = () => requests.mock.calls.filter(call => call.arguments[0] === 'GET').map(call => call.arguments[1]);
+  await direct({ action: 'task_update', keys, status: 'progress' });
+  await expect(/AA-206.*\nAA-205.*\nAA-204/);
+  assert.deepEqual(reads().sort(), ['/tasks/AA-204', '/tasks/AA-205', '/tasks/AA-206']);
+
+  await direct({ action: 'task_release', keys: ['AA-206'] });
+  await expect(/AA-205.*\nAA-204.*\nAA-203/);
+  assert.doesNotMatch(evidence(), /AA-206/);
+  await client.request('PATCH', '/tasks/AA-205', { status: 'done' });
+  await client.request('DELETE', '/tasks/AA-204');
+  requests.mock.resetCalls();
+  await lifecycle('agent_settled');
+  await expect(/AA-203.*\nAA-202.*\nAA-201/);
+  assert.equal(evidence().split('\n').length, 4);
+  assert.deepEqual(reads().sort(), ['/tasks/AA-201', '/tasks/AA-202', '/tasks/AA-203', '/tasks/AA-204', '/tasks/AA-205']);
+});
+
+test('settling skips branch scans and turn_end reuses the indexed leaf after synchronous evidence collection', async t => {
+  const { ctx, direct, branch, lifecycle, expect } = await recoverySession(t);
+  const scans = t.mock.method(ctx.sessionManager, 'getBranch');
+  await lifecycle('agent_settled');
+  await lifecycle('turn_end');
+  assert.equal(scans.mock.callCount(), 0);
+
+  await direct({ action: 'task_create', project: 'AA', title: 'Before rollover' });
+  await expect(/Before rollover/, { chainStartId: branch.at(-1).id });
+  scans.mock.resetCalls();
+  await lifecycle('turn_end');
+  await lifecycle('agent_settled');
+  assert.equal(scans.mock.callCount(), 0);
+  branch.push({ id: 'new-leaf', type: 'message', message: { role: 'user', content: 'more' } });
+  await lifecycle('turn_end');
+  await lifecycle('turn_end');
+  assert.equal(scans.mock.callCount(), 1);
+});
+
+test('recovery coalesces background checks, retains last verification on network failure, and rejects stale generations', async t => {
+  const { create, cli, evidence, expect, ctx, lifecycle, branch } = await recoverySession(t);
+  await create('Real task');
+  await cli(['comment', 'add', 'AA-201', 'Private note']);
+  await expect(/Real task/);
+  const saved = evidence();
+  const reads = [];
+  t.mock.method(Gr8rClient.prototype, 'request', function (method, path) {
+    assert.equal(method, 'GET');
+    assert.equal(path, '/tasks/AA-201');
+    const deferred = Promise.withResolvers();
+    reads.push({ ...deferred, signal: this.signal });
+    return deferred.promise;
+  });
+  await lifecycle('agent_settled');
+  await t.waitFor(() => assert.equal(reads.length, 1));
+  await lifecycle('agent_settled');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads.length, 1);
+  reads[0].reject(new Error('offline'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(evidence(), saved);
+  await lifecycle('agent_settled');
+  await t.waitFor(() => assert.equal(reads.length, 2));
+  await lifecycle('session_tree');
+  assert.equal(reads[1].signal.aborted, true);
+  await t.waitFor(() => assert.equal(reads.length, 3));
+  reads[1].resolve({ task: { key: 'AA-201', title: 'Stale', status: 'todo' }, rev: 10 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(evidence(), '');
+  reads[2].resolve({ task: { key: 'AA-201', title: 'Fresh', status: 'progress' }, rev: 11 });
+  await expect(/Fresh/);
+  await lifecycle('agent_settled');
+  await t.waitFor(() => assert.equal(reads.length, 4));
+  reads[3].reject(Object.assign(new Error('deleted'), { status: 404 }));
+  await expect(/^$/);
+  await lifecycle('session_tree');
+  await t.waitFor(() => assert.equal(reads.length, 5));
+  ctx.sessionManager.getSessionId = () => 'new-session';
+  branch.splice(1);
+  await lifecycle('session_switch');
+  assert.equal(reads[4].signal.aborted, true);
+  reads[4].resolve({ task: { key: 'AA-201', title: 'Stale', status: 'todo' }, rev: 12 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(evidence(), '');
+});
+
 test('gr8r extension defers loading gr8r-actions.js, cli/gr8r.js, and src/core/domain.js until first execute()', async () => {
   const extensionUrl = new URL('../../extensions/gr8r.js', import.meta.url).href;
   const script = `
+    import assert from 'node:assert/strict';
+    import { EventEmitter } from 'node:events';
     import { registerHooks } from 'node:module';
     const loaded = [];
     registerHooks({
@@ -579,16 +936,8 @@ test('gr8r extension defers loading gr8r-actions.js, cli/gr8r.js, and src/core/d
       },
     });
     const { default: gr8rExtension } = await import(${JSON.stringify(extensionUrl)});
-    const tools = [];
-    const events = new Map();
-    let active = ['read'];
-    gr8rExtension({
-      registerTool: tool => tools.push(tool),
-      on: (name, handler) => events.set(name, handler),
-      getAllTools: () => [...tools, { name: 'tool_search', reachesTools: () => 'all' }],
-      getActiveTools: () => active,
-      setActiveTools: next => { active = next; },
-    });
+    ${register.toString()}
+    const { emit, tool } = register();
     const ctx = {
       sessionManager: {
         getBranch: () => [],
@@ -597,10 +946,11 @@ test('gr8r extension defers loading gr8r-actions.js, cli/gr8r.js, and src/core/d
       },
       ui: { notify: () => {} },
     };
-    await events.get('session_start')({ type: 'session_start', reason: 'startup' }, ctx);
-    await events.get('session_tree')({}, ctx);
+    await emit('session_start', { type: 'session_start', reason: 'startup' }, ctx);
+    await emit('session_tree', {}, ctx);
+    await emit('agent_settled', {}, ctx);
     const beforeExecute = [...loaded];
-    await tools[0].execute('call-1', { action: 'unknown_action' }, undefined, undefined, ctx);
+    await tool.execute('call-1', { action: 'unknown_action' }, undefined, undefined, ctx);
     const afterExecute = [...loaded];
     process.stdout.write(JSON.stringify({ beforeExecute, afterExecute }));
   `;
