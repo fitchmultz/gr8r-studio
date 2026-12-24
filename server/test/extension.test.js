@@ -225,11 +225,13 @@ test('task receipts show one unchecked result from the returned task without ext
   assert.match(marked.text, /Completed 2 subtasks .*2\/4 done.*unchecked #2: Check rollout 🧪+…$/u);
   assert.doesNotMatch(marked.text, /Build|Publish|Later|\n|\p{Surrogate}/u);
   assert.ok(marked.text.length < 160);
+  const milestone = await call({ action: 'task_update', keys, verified: 'Build and publish passed' });
+  assert.match(milestone.text, /AA-201 \[progress\] Release · subtasks 2\/4 · unchecked #2: Check rollout/);
   const done = await call({ action: 'task_done', keys });
   assert.match(done.text, /AA-201 \[done\] Release · subtasks 2\/4 · unchecked #2: Check rollout/);
   assert.deepEqual(
     requests.mock.calls.map(c => c.arguments[0]),
-    ['POST', 'POST', 'GET', 'PATCH', 'PATCH', 'PATCH'],
+    ['POST', 'POST', 'GET', 'PATCH', 'PATCH', 'PATCH', 'PATCH'],
   );
   const { task } = await client.request('GET', '/tasks/AA-201');
   assert.equal(task.status, 'done');

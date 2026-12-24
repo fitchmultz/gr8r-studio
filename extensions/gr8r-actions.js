@@ -181,7 +181,7 @@ async function executeAction(p, client, record) {
       for await (const { rev, task, spawned, unblocked } of client.patchTasks(keys(), body)) {
         record(rev, task.key);
         count++;
-        rows.push(row(taskLine(task) + (status ? progress(task) : '')));
+        rows.push(row(taskLine(task) + progress(task)));
         if (spawned) rows.push(row(`Spawned next occurrence ${taskLine(spawned)}`));
         for (const t of unblocked || []) rows.push(row(`Unblocked: ${t.key} (${short(t.title)})`));
       }
