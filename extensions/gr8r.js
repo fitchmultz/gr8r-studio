@@ -145,6 +145,7 @@ export default function gr8rExtension(pi) {
     promptGuidelines: [
       'Use gr8r for personal project work; use the WorkOS tracker for WorkOS work.',
       'Use gr8r task_view to find task keys, subtasks, and comment IDs before editing them.',
+      'Track multiple requested outcomes with gr8r subtasks.',
     ],
     parameters,
     outputSchema,

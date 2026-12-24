@@ -211,6 +211,51 @@ test('native gr8r runs workspace actions against the server and attributes chang
   assert.match(searchPage2.text, /\[26-31 of 31\]/);
 });
 
+test('task receipts show one unchecked result from the returned task without extra reads or implicit completion', async t => {
+  const { call, client } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  const subtasks = ['Build', `Check\n  rollout ${'🧪'.repeat(100)}`, 'Publish', 'Later'];
+  const created = await call({ action: 'task_create', project: 'AA', title: 'Release', subtasks });
+  const keys = created.details.keys;
+  assert.match(created.text, /subtasks 0\/4 · unchecked #1: Build/);
+  assert.doesNotMatch(created.text, /Check|Publish|Later/);
+  assert.match((await call({ action: 'task_claim', keys })).text, /subtasks 0\/4 · unchecked #1: Build/);
+  const marked = await call({ action: 'subtask_done', keys, targets: ['1', 'Publish'] });
+  assert.match(marked.text, /Completed 2 subtasks .*2\/4 done.*unchecked #2: Check rollout 🧪+…$/u);
+  assert.doesNotMatch(marked.text, /Build|Publish|Later|\n|\p{Surrogate}/u);
+  assert.ok(marked.text.length < 160);
+  const milestone = await call({ action: 'task_update', keys, verified: 'Build and publish passed' });
+  assert.match(milestone.text, /AA-201 \[progress\] Release · subtasks 2\/4 · unchecked #2: Check rollout/);
+  const done = await call({ action: 'task_done', keys });
+  assert.match(done.text, /AA-201 \[done\] Release · subtasks 2\/4 · unchecked #2: Check rollout/);
+  assert.deepEqual(
+    requests.mock.calls.map(c => c.arguments[0]),
+    ['POST', 'POST', 'GET', 'PATCH', 'PATCH', 'PATCH', 'PATCH'],
+  );
+  const { task } = await client.request('GET', '/tasks/AA-201');
+  assert.equal(task.status, 'done');
+  assert.deepEqual(
+    task.subtasks.map(s => s.done),
+    [true, false, true, false],
+  );
+  assert.deepEqual(Object.keys(marked.details).sort(), ['action', 'count', 'keys', 'rev']);
+});
+
+test('batch closures keep unchecked items with their own task and stay quiet for one-offs and completed lists', async t => {
+  const { client, call } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const create = (title, subtasks) => call({ action: 'task_create', project: 'AA', title, subtasks });
+  const one = await create('One-off');
+  assert.doesNotMatch(one.text, /subtasks|unchecked/);
+  await create('Ready', ['Check']);
+  await create('Deferred', ['Run audit']);
+  const complete = await call({ action: 'subtask_done', keys: ['AA-202'], all: true });
+  assert.match(complete.text, /1\/1 done\)\.$/);
+  const batch = await call({ action: 'task_update', keys: ['AA-201', 'AA-202', 'AA-203'], status: 'done' });
+  assert.match(batch.text, /AA-201 \[done\] One-off\nAA-202 \[done\] Ready\nAA-203 \[done\] Deferred · subtasks 0\/1 · unchecked #1: Run audit/);
+});
+
 test('search shows the matching comment passage on its own page', async t => {
   const { client, call } = await startWorkspace(t);
   await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
@@ -433,7 +478,7 @@ test('native gr8r identifies an archived task without blaming its active project
 test('native gr8r failures reject through codemode and report which batch changes applied', async t => {
   const { client, invoke, tool } = await startWorkspace(t);
   await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
-  await client.request('POST', '/tasks', { project: 'AA', title: 'First' });
+  await client.request('POST', '/tasks', { project: 'AA', title: 'First', subtasks: ['Deferred audit'] });
   await client.request('POST', '/tasks', { project: 'AA', title: 'Second' });
 
   const missing = await invoke({ action: 'task_view', keys: ['AA-999'] });
@@ -485,6 +530,9 @@ test('native gr8r failures reject through codemode and report which batch change
   assert.deepEqual(partial.details.keys, ['AA-201']);
   assert.equal(partial.details.count, 1);
   assert.match(partial.content[0].text, /applied: AA-201.*\n.*task_view/);
+  const { task } = await client.request('GET', '/tasks/AA-201');
+  assert.equal(task.status, 'done');
+  assert.equal(task.subtasks[0].done, false);
   assert.equal((await client.request('GET', '/tasks/AA-202')).task.status, 'todo');
 });
 
@@ -797,12 +845,13 @@ test('recovery refreshes live progress and blockers, retaining only the latest t
   const { create, client, direct, evidence, expect, lifecycle } = await recoverySession(t);
   await create('Dependency');
   await direct({ action: 'task_create', project: 'AA', title: 'First\nstep', description: 'Private body', deps: ['AA-201'], subtasks: ['Check'] });
-  await expect(/First step · subtasks 0\/1 · blocked by AA-201 · rev \d+$/);
+  await expect(/First step · subtasks 0\/1 · blocked by AA-201 · rev \d+ · unchecked #1: Check$/);
   assert.doesNotMatch(evidence(), /Private body/);
   await client.markSubtasksDone('AA-202', ['1']);
   await client.request('PATCH', '/tasks/AA-202', { status: 'review' });
   await lifecycle('agent_settled');
   await expect(/AA-202 \[review\] First step · subtasks 1\/1/);
+  assert.doesNotMatch(evidence(), /unchecked/);
   await client.request('PATCH', '/tasks/AA-202', { status: 'done' });
   await lifecycle('agent_settled');
   await expect(/^$/);
@@ -825,6 +874,32 @@ test('recovery refreshes live progress and blockers, retaining only the latest t
   assert.ok(capped.length <= 800);
   assert.equal(capped.split('\n').length, 3);
   assert.match(capped, / · rev \d+$/);
+});
+
+test('recovery spends only spare space on unchecked results and persists no preview in nested receipts', async t => {
+  const { branch, create, direct, evidence, expect, lifecycle } = await recoverySession(t);
+  const keys = [];
+  for (const title of ['Oldest', 'Middle', 'Recent']) {
+    const subtasks = [`${title}\n  check ${'🧪'.repeat(100)}`, 'Not shown'];
+    keys.push((await create(`${title} ${'x'.repeat(150)}`, { subtasks })).task.key);
+  }
+  await direct({ action: 'task_update', keys, status: 'progress' }, true);
+  await expect(/Recent.*\n.*Middle.*\n.*Oldest/);
+  const section = evidence({ maxChars: 5000 });
+  assert.ok(section.length <= 800);
+  assert.equal(section.split('\n').length, 4);
+  assert.match(section, /Recent.*unchecked #1: Recent check 🧪+…/u);
+  assert.doesNotMatch(section, /Middle check|Oldest check|Not shown|\p{Surrogate}/u);
+  const base = section.replace(/ · unchecked .+$/gm, '');
+  assert.equal(evidence({ maxChars: base.length }), base);
+  assert.deepEqual(
+    branch.find(entry => entry.type === 'custom').data.changes,
+    keys.map(key => ({ key, remove: false })),
+  );
+  await direct({ action: 'subtask_done', keys: ['AA-203'], targets: ['1'] }, true);
+  await lifecycle('session_tree');
+  await expect(/Recent.*subtasks 1\/2.*unchecked #2: Not shown/);
+  assert.doesNotMatch(evidence(), /Recent check/);
 });
 
 test('recovery promotes earlier mutations when the latest tasks are released, closed or deleted', async t => {
@@ -913,6 +988,30 @@ test('recovery coalesces background checks, retains last verification on network
   reads[4].resolve({ task: { key: 'AA-201', title: 'Stale', status: 'todo' }, rev: 12 });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(evidence(), '');
+});
+
+test('a completion invalidates the cached unchecked item and any pre-completion read still in flight', async t => {
+  const { direct, lifecycle, expect, evidence } = await recoverySession(t);
+  await direct({ action: 'task_create', project: 'AA', title: 'Release', subtasks: ['Build', 'Verify'] });
+  await expect(/unchecked #1: Build/);
+  const held = Promise.withResolvers();
+  const request = Gr8rClient.prototype.request;
+  let before;
+  t.mock.method(
+    Gr8rClient.prototype,
+    'request',
+    async function (...args) {
+      before = await request.apply(this, args);
+      return held.promise;
+    },
+    { times: 1 },
+  );
+  await lifecycle('agent_settled');
+  await t.waitFor(() => assert.ok(before));
+  await direct({ action: 'subtask_done', keys: ['AA-201'], targets: ['1'] });
+  assert.doesNotMatch(evidence(), /Build/);
+  held.resolve(before);
+  await expect(/subtasks 1\/2.*unchecked #2: Verify/);
 });
 
 test('gr8r extension defers loading gr8r-actions.js, cli/gr8r.js, and src/core/domain.js until first execute()', async () => {

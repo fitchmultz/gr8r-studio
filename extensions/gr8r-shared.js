@@ -10,3 +10,9 @@ export const singleLine = value =>
 export const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text).replace(/\p{Surrogate}/gu, '');
 
 export const short = (value, length = PREVIEW_LENGTH) => clip(singleLine(value), length);
+
+// Use the same 1-based position as subtask_done, even when titles repeat or are clipped.
+export function uncheckedPreview(task) {
+  const index = task.subtasks?.findIndex(s => !s.done) ?? -1;
+  return index < 0 ? '' : ` · unchecked #${index + 1}: ${short(task.subtasks[index].title, 80)}`;
+}
