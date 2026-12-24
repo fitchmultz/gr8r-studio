@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringEnum } from '@earendil-works/pi-ai';
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from '@earendil-works/pi-coding-agent';
+import { branchEntries, registerRecovery } from './gr8r-recovery.js';
 import { short, TASK_BODY_FIELDS } from './gr8r-shared.js';
 
 const PAGE_SIZE = 25;
@@ -107,8 +108,7 @@ function discovery(pi) {
     // Fitch Pi tracks deselection before the next prompt. Official Pi records it on the branch.
     const keepInactive =
       search?.deactivated ||
-      ctx.sessionManager
-        .getBranch(undefined, { images: 'defer' })
+      branchEntries(ctx.sessionManager)
         .findLast(
           entry =>
             entry.type === 'message' &&
@@ -134,6 +134,7 @@ export default function gr8rExtension(pi) {
     tempDirs.clear();
   });
   discovery(pi);
+  registerRecovery(pi);
   pi.registerTool({
     name: 'gr8r',
     label: 'Gr8r',
