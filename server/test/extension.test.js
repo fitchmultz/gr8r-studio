@@ -573,6 +573,7 @@ async function recoverySession(t) {
   const { client, ctx, invoke, emit, events } = await startWorkspace(t, appendEntry);
   const manager = ctx.sessionManager;
   manager.getBranch = () => branch.slice();
+  manager.getLeafId = () => branch.at(-1)?.id;
   const lifecycle = name => emit(name, { type: name }, ctx);
   await lifecycle('session_start');
   await client.request('POST', '/projects', { key: 'AA', name: 'Recovery' });
@@ -824,6 +825,47 @@ test('recovery refreshes live progress and blockers, retaining only the latest t
   assert.ok(capped.length <= 800);
   assert.equal(capped.split('\n').length, 3);
   assert.match(capped, / · rev \d+$/);
+});
+
+test('recovery promotes earlier mutations when the latest tasks are released, closed or deleted', async t => {
+  const { client, create, direct, evidence, expect, lifecycle } = await recoverySession(t);
+  const keys = [];
+  for (const title of ['A', 'B', 'C', 'D', 'E', 'F']) keys.push((await create(title)).task.key);
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  const reads = () => requests.mock.calls.filter(call => call.arguments[0] === 'GET').map(call => call.arguments[1]);
+  await direct({ action: 'task_update', keys, status: 'progress' });
+  await expect(/AA-206.*\nAA-205.*\nAA-204/);
+  assert.deepEqual(reads().sort(), ['/tasks/AA-204', '/tasks/AA-205', '/tasks/AA-206']);
+
+  await direct({ action: 'task_release', keys: ['AA-206'] });
+  await expect(/AA-205.*\nAA-204.*\nAA-203/);
+  assert.doesNotMatch(evidence(), /AA-206/);
+  await client.request('PATCH', '/tasks/AA-205', { status: 'done' });
+  await client.request('DELETE', '/tasks/AA-204');
+  requests.mock.resetCalls();
+  await lifecycle('agent_settled');
+  await expect(/AA-203.*\nAA-202.*\nAA-201/);
+  assert.equal(evidence().split('\n').length, 4);
+  assert.deepEqual(reads().sort(), ['/tasks/AA-201', '/tasks/AA-202', '/tasks/AA-203', '/tasks/AA-204', '/tasks/AA-205']);
+});
+
+test('settling skips branch scans and turn_end reuses the indexed leaf after synchronous evidence collection', async t => {
+  const { ctx, direct, branch, lifecycle, expect } = await recoverySession(t);
+  const scans = t.mock.method(ctx.sessionManager, 'getBranch');
+  await lifecycle('agent_settled');
+  await lifecycle('turn_end');
+  assert.equal(scans.mock.callCount(), 0);
+
+  await direct({ action: 'task_create', project: 'AA', title: 'Before rollover' });
+  await expect(/Before rollover/, { chainStartId: branch.at(-1).id });
+  scans.mock.resetCalls();
+  await lifecycle('turn_end');
+  await lifecycle('agent_settled');
+  assert.equal(scans.mock.callCount(), 0);
+  branch.push({ id: 'new-leaf', type: 'message', message: { role: 'user', content: 'more' } });
+  await lifecycle('turn_end');
+  await lifecycle('turn_end');
+  assert.equal(scans.mock.callCount(), 1);
 });
 
 test('recovery coalesces background checks, retains last verification on network failure, and rejects stale generations', async t => {

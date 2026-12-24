@@ -165,54 +165,67 @@ export function registerRecovery(pi) {
   let sessionId;
   let sessionManager;
   let controller;
+  let indexedLeaf;
   let positions = new Map();
+  // Keep all open anchors in mutation order, but cache live data only for the
+  // newest three. An earlier task can re-enter the window without a new write.
   const active = new Map();
+  let candidates = new Map();
 
   async function refresh(key, item, signal) {
     item.loading = true;
     item.changed = false;
     try {
       const { Gr8rClient } = await import('../cli/gr8r.js');
-      if (signal.aborted || active.get(key) !== item) return;
+      if (signal.aborted || candidates.get(key) !== item) return;
       item.changed = false;
       const client = new Gr8rClient({ signal, sessionId, agent: null });
       const { task, rev } = await client.request('GET', `/tasks/${encodeURIComponent(key)}`);
-      if (signal.aborted || active.get(key) !== item || item.changed) return;
-      if (closed(task) || task.key !== key) active.delete(key);
+      if (signal.aborted || candidates.get(key) !== item || item.changed) return;
+      if (closed(task) || task.key !== key) discard(key);
       else {
         item.line = taskLine(task, rev);
         item.checked = new Date().toISOString();
       }
     } catch (err) {
       // Keep the last successful check on transient failures.
-      if (err.status === 404 && !item.changed && active.get(key) === item) active.delete(key);
+      if (err.status === 404 && !item.changed && candidates.get(key) === item) discard(key);
     } finally {
       item.loading = false;
       // Coalesce mutations received during a read into one follow-up check.
-      if (item.changed && !signal.aborted && active.get(key) === item) void refresh(key, item, signal);
+      if (item.changed && !signal.aborted && candidates.get(key) === item) void refresh(key, item, signal);
     }
   }
 
-  function schedule() {
-    for (const [key, item] of active) if (!item.loading) void refresh(key, item, controller.signal);
+  function discard(key) {
+    active.delete(key);
+    schedule(true);
+  }
+
+  function schedule(promotionsOnly = false) {
+    const previous = candidates;
+    candidates = new Map();
+    for (const key of [...active.keys()].slice(-3)) {
+      const item = previous.get(key) ?? {};
+      candidates.set(key, item);
+      if (!item.loading && (!promotionsOnly || !previous.has(key))) void refresh(key, item, controller.signal);
+    }
   }
 
   function apply(changes, entryId, callId) {
     for (const { key, remove } of changes) {
-      const item = active.get(key) ?? {};
       active.delete(key);
       if (remove) continue;
-      item.entryId = entryId;
-      item.callId = callId;
-      item.changed = item.loading;
-      active.set(key, item);
-      if (active.size > 3) active.delete(active.keys().next().value);
+      active.set(key, { entryId, callId });
+      const item = candidates.get(key);
+      if (item?.loading) item.changed = true;
     }
   }
 
   function index(manager) {
     sessionManager = manager;
     const branch = branchEntries(manager);
+    indexedLeaf = branch.at(-1)?.id;
     positions = new Map(branch.map(({ id }, i) => [id, i]));
     // tool_result fires before Pi appends the result. Replace the provisional
     // assistant anchor once the top-level result has its own branch entry.
@@ -231,6 +244,7 @@ export function registerRecovery(pi) {
     controller?.abort();
     controller = new AbortController();
     active.clear();
+    candidates.clear();
     positions.clear();
     sessionManager = ctx.sessionManager;
     sessionId = sessionManager.getSessionId?.();
@@ -256,6 +270,7 @@ export function registerRecovery(pi) {
     sessionId = undefined;
     sessionManager = undefined;
     active.clear();
+    candidates.clear();
   });
   pi.on('tool_result', (event, ctx) => {
     if (!sessionId || sessionId !== ctx.sessionManager.getSessionId()) return;
@@ -276,11 +291,13 @@ export function registerRecovery(pi) {
     schedule();
   });
   pi.on('turn_end', (_, ctx) => {
-    if (active.size && sessionId === ctx.sessionManager.getSessionId()) index(ctx.sessionManager);
+    if (!active.size || sessionId !== ctx.sessionManager.getSessionId()) return;
+    sessionManager = ctx.sessionManager;
+    if (sessionManager.getLeafId?.() !== indexedLeaf || active.values().some(item => item.callId)) index(sessionManager);
   });
   pi.on('agent_settled', (_, ctx) => {
     if (!sessionId || sessionId !== ctx.sessionManager.getSessionId()) return;
-    index(ctx.sessionManager);
+    sessionManager = ctx.sessionManager;
     schedule();
   });
   pi.events.on('pi-posthorse:recovery-evidence', request => {
@@ -295,8 +312,8 @@ export function registerRecovery(pi) {
     let checked;
     let section = '';
     const lines = [];
-    for (const item of [...active.values()].reverse()) {
-      const pos = positions.get(item.entryId);
+    for (const [key, item] of [...candidates].reverse()) {
+      const pos = positions.get(active.get(key).entryId);
       if (!item.line || pos === undefined || pos < start || pos > leaf) continue;
       const oldest = !checked || item.checked < checked ? item.checked : checked;
       const candidate = [`Gr8r Studio (last checked ${oldest}; verify before acting):`, ...lines, item.line].join('\n');
