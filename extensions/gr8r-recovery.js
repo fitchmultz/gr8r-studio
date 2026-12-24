@@ -1,5 +1,5 @@
 import { isClosedStatus, ST } from '../src/core/constants.js';
-import { short } from './gr8r-shared.js';
+import { short, uncheckedPreview } from './gr8r-shared.js';
 
 const activeActions = new Set(['task_create', 'task_update', 'task_claim', 'subtask_done', 'comment_add']);
 const removeActions = new Set(['task_done', 'task_cancel', 'task_release']);
@@ -185,6 +185,7 @@ export function registerRecovery(pi) {
       if (closed(task) || task.key !== key) discard(key);
       else {
         item.line = taskLine(task, rev);
+        item.preview = uncheckedPreview(task);
         item.checked = new Date().toISOString();
       }
     } catch (err) {
@@ -218,7 +219,11 @@ export function registerRecovery(pi) {
       if (remove) continue;
       active.set(key, { entryId, callId });
       const item = candidates.get(key);
-      if (item?.loading) item.changed = true;
+      if (item) {
+        // A confirmed write may have just checked off the cached item.
+        item.preview = '';
+        if (item.loading) item.changed = true;
+      }
     }
   }
 
@@ -310,18 +315,27 @@ export function registerRecovery(pi) {
     if (start === undefined || leaf === undefined || start > leaf) return;
     const budget = Math.min(request.maxChars, 800);
     let checked;
-    let section = '';
-    const lines = [];
+    const heading = date => `Gr8r Studio (last checked ${date}; verify before acting):`;
+    const selected = [];
+    let size = 0;
     for (const [key, item] of [...candidates].reverse()) {
       const pos = positions.get(active.get(key).entryId);
       if (!item.line || pos === undefined || pos < start || pos > leaf) continue;
-      const oldest = !checked || item.checked < checked ? item.checked : checked;
-      const candidate = [`Gr8r Studio (last checked ${oldest}; verify before acting):`, ...lines, item.line].join('\n');
-      if (candidate.length > budget) continue;
-      checked = oldest;
-      lines.push(item.line);
-      section = candidate;
+      const next = size + 1 + item.line.length;
+      if (heading(item.checked).length + next > budget) continue;
+      if (!checked || item.checked < checked) checked = item.checked;
+      selected.push(item);
+      size = next;
     }
-    if (section) request.addSection(section);
+    if (!selected.length) return;
+    // Reserve every fitting task line, including blockers and revision, before adding previews.
+    const lines = [heading(checked)];
+    let spare = budget - size - lines[0].length;
+    for (const { line, preview } of selected) {
+      const extra = preview.length <= spare ? preview : '';
+      lines.push(line + extra);
+      spare -= extra.length;
+    }
+    request.addSection(lines.join('\n'));
   });
 }
