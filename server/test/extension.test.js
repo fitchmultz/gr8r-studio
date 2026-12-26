@@ -222,13 +222,13 @@ test('task receipts show one unchecked result from the returned task without ext
   assert.doesNotMatch(created.text, /Check|Publish|Later/);
   assert.match((await call({ action: 'task_claim', keys })).text, /subtasks 0\/4 · unchecked #1: Build/);
   const marked = await call({ action: 'subtask_done', keys, targets: ['1', 'Publish'] });
-  assert.match(marked.text, /Completed 2 subtasks .*2\/4 done.*unchecked #2: Check rollout 🧪+…$/u);
+  assert.match(marked.text, /Completed 2 subtasks .*2\/4 done\) · rev \d+ · unchecked #2: Check rollout 🧪+…$/u);
   assert.doesNotMatch(marked.text, /Build|Publish|Later|\n|\p{Surrogate}/u);
   assert.ok(marked.text.length < 160);
   const milestone = await call({ action: 'task_update', keys, verified: 'Build and publish passed' });
-  assert.match(milestone.text, /AA-201 \[progress\] Release · subtasks 2\/4 · unchecked #2: Check rollout/);
+  assert.match(milestone.text, /AA-201 \[progress\] Release · subtasks 2\/4 · rev \d+ · unchecked #2: Check rollout/);
   const done = await call({ action: 'task_done', keys });
-  assert.match(done.text, /AA-201 \[done\] Release · subtasks 2\/4 · unchecked #2: Check rollout/);
+  assert.match(done.text, /AA-201 \[done\] Release · subtasks 2\/4 · rev \d+ · unchecked #2: Check rollout/);
   assert.deepEqual(
     requests.mock.calls.map(c => c.arguments[0]),
     ['POST', 'POST', 'GET', 'PATCH', 'PATCH', 'PATCH', 'PATCH'],
@@ -242,6 +242,30 @@ test('task receipts show one unchecked result from the returned task without ext
   assert.deepEqual(Object.keys(marked.details).sort(), ['action', 'count', 'keys', 'rev']);
 });
 
+test('parallel completion receipts show which checklist is newer when the second call commits first', async t => {
+  const { client, call } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  const created = await call({ action: 'task_create', project: 'AA', title: 'Release', subtasks: ['Build', 'Publish', 'Verify'] });
+  const keys = created.details.keys;
+  await call({ action: 'subtask_done', keys, targets: ['1', '2'] });
+
+  // Pi presents results in call order. Hold only the final subtask write until the close commits.
+  const closed = Promise.withResolvers();
+  const request = Gr8rClient.prototype.request;
+  const requests = t.mock.method(Gr8rClient.prototype, 'request', async function (method, path, body) {
+    if (path.includes('/subtasks/')) await closed.promise;
+    return request.call(this, method, path, body);
+  });
+  const [marked, done] = await Promise.all([
+    call({ action: 'subtask_done', keys, targets: ['3'] }),
+    call({ action: 'task_done', keys }).finally(closed.resolve),
+  ]);
+  assert.equal(requests.mock.callCount(), 3);
+  assert.ok(marked.details.rev > done.details.rev);
+  assert.equal(marked.text, `Completed 1 subtask on AA-201 (3/3 done) · rev ${marked.details.rev}.`);
+  assert.equal(done.text, `Updated 1 task.\nAA-201 [done] Release · subtasks 2/3 · rev ${done.details.rev} · unchecked #3: Verify`);
+});
+
 test('batch closures keep unchecked items with their own task and stay quiet for one-offs and completed lists', async t => {
   const { client, call } = await startWorkspace(t);
   await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
@@ -250,10 +274,17 @@ test('batch closures keep unchecked items with their own task and stay quiet for
   assert.doesNotMatch(one.text, /subtasks|unchecked/);
   await create('Ready', ['Check']);
   await create('Deferred', ['Run audit']);
+  await create('Follow-up', ['Notify']);
   const complete = await call({ action: 'subtask_done', keys: ['AA-202'], all: true });
-  assert.match(complete.text, /1\/1 done\)\.$/);
-  const batch = await call({ action: 'task_update', keys: ['AA-201', 'AA-202', 'AA-203'], status: 'done' });
-  assert.match(batch.text, /AA-201 \[done\] One-off\nAA-202 \[done\] Ready\nAA-203 \[done\] Deferred · subtasks 0\/1 · unchecked #1: Run audit/);
+  assert.match(complete.text, /1\/1 done\) · rev \d+\.$/);
+  const batch = await call({ action: 'task_update', keys: ['AA-201', 'AA-202', 'AA-203', 'AA-204'], status: 'done' });
+  assert.deepEqual(batch.text.split('\n'), [
+    'Updated 4 tasks.',
+    'AA-201 [done] One-off',
+    'AA-202 [done] Ready',
+    `AA-203 [done] Deferred · subtasks 0/1 · rev ${batch.details.rev - 1} · unchecked #1: Run audit`,
+    `AA-204 [done] Follow-up · subtasks 0/1 · rev ${batch.details.rev} · unchecked #1: Notify`,
+  ]);
 });
 
 test('search shows the matching comment passage on its own page', async t => {

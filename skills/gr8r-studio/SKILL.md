@@ -18,7 +18,7 @@ Make targeted workspace changes through the `gr8r` Pi tool or CLI. Never overwri
 
 - Reuse the checklist or pass `subtasks` to `task_create` for multiple requested results. Name outcomes, not just phases. Skip this for one-offs.
 - One PR can prove several results. Mark those together with `subtask_done` using IDs or 1-based positions, e.g. `targets: ["2", "4"]`. After each milestone, account for the other requested results.
-- Receipts and rollover evidence can show one unchecked item in list order. Use `task_view` for the full current list. The tracker shows progress, not permission or priority. Respect the latest request and holds. Link to the checklist from your task note instead of copying it.
+- Receipts and rollover evidence can show one unchecked item in list order. For parallel changes to the same task, the higher `rev` is newer even if it appears first. Use `task_view` for the full current list. The tracker shows progress, not permission or priority. Respect the latest request and holds. Link to the checklist from your task note instead of copying it.
 
 ## Connectivity & Auth
 

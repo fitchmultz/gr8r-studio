@@ -58,8 +58,9 @@ function taskLine(t, title = short(t.title)) {
   return `${t.key} [${t.status}] ${title}${taskArchiveNote(t)}${t.blocked ? ` (blocked by ${short(t.openDepKeys.join(', '))})` : ''}`;
 }
 
-function progress(task) {
-  return task.subtaskDoneCount < task.subtaskCount ? ` · subtasks ${task.subtaskDoneCount}/${task.subtaskCount}${uncheckedPreview(task)}` : '';
+function progress(task, rev) {
+  const revision = rev === undefined ? '' : ` · rev ${rev}`;
+  return task.subtaskDoneCount < task.subtaskCount ? ` · subtasks ${task.subtaskDoneCount}/${task.subtaskCount}${revision}${uncheckedPreview(task)}` : '';
 }
 
 function taskSearchLine(t, hit) {
@@ -181,7 +182,7 @@ async function executeAction(p, client, record) {
       for await (const { rev, task, spawned, unblocked } of client.patchTasks(keys(), body)) {
         record(rev, task.key);
         count++;
-        rows.push(row(taskLine(task) + progress(task)));
+        rows.push(row(taskLine(task) + progress(task, rev)));
         if (spawned) rows.push(row(`Spawned next occurrence ${taskLine(spawned)}`));
         for (const t of unblocked || []) rows.push(row(`Unblocked: ${t.key} (${short(t.title)})`));
       }
@@ -227,9 +228,10 @@ async function executeAction(p, client, record) {
         note: p.note,
         onMarked: ({ rev, task }) => record(rev, task.key),
       });
+      const completed = `Completed ${results.length} subtask${results.length === 1 ? '' : 's'} on ${task.key}`;
       return {
         rev,
-        heading: `Completed ${results.length} subtask${results.length === 1 ? '' : 's'} on ${task.key} (${task.subtaskDoneCount}/${task.subtaskCount} done)${uncheckedPreview(task) || '.'}`,
+        heading: `${completed} (${task.subtaskDoneCount}/${task.subtaskCount} done) · rev ${rev}${uncheckedPreview(task) || '.'}`,
       };
     }
     case 'doc_view': {
