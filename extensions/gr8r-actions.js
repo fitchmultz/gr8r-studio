@@ -261,9 +261,22 @@ async function executeAction(p, client, record) {
   }
 }
 
-export async function runAction(args, manager, signal, record, transports) {
+function sessionClient(manager, transports, signal, override) {
   const sessionId = manager.getSessionId().trim() || undefined;
-  const agent = args.agent ?? resolveSessionAgent({ name: manager.getSessionName(), id: sessionId }) ?? null;
-  const client = new Gr8rClient({ agent, sessionId, signal, transports });
-  return executeAction(args, client, record);
+  const agent = override ?? resolveSessionAgent({ name: manager.getSessionName(), id: sessionId }) ?? null;
+  return new Gr8rClient({ agent, sessionId, signal, transports });
+}
+
+export async function activeTasks(project, manager, transports) {
+  const client = sessionClient(manager, transports);
+  const { tasks } = await client.request('GET', queryPath('/tasks', { project, status: 'open', view: 'summary', sort: 'updated' }));
+  return tasks.filter(t => t.claimedBy || t.status === 'progress').sort((a, b) => Boolean(b.claimedBy) - Boolean(a.claimedBy));
+}
+
+export async function taskDetails(key, manager, transports) {
+  return formatTaskDetail(await sessionClient(manager, transports).request('GET', taskPath(key)));
+}
+
+export async function runAction(args, manager, signal, record, transports) {
+  return executeAction(args, sessionClient(manager, transports, signal, args.agent), record);
 }

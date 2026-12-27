@@ -1,9 +1,8 @@
 import { isClosedStatus, ST } from '../src/core/constants.js';
-import { short, uncheckedPreview } from './gr8r-shared.js';
+import { keyPattern, short, uncheckedPreview } from './gr8r-shared.js';
 
 const activeActions = new Set(['task_create', 'task_update', 'task_claim', 'subtask_done', 'comment_add']);
 const removeActions = new Set(['task_done', 'task_cancel', 'task_release']);
-const keyPattern = /^[A-Z0-9]+-\d+$/;
 const closed = task => Boolean(isClosedStatus(task.status) || task.archived || task.projectArchived || task.deleted);
 const mutationEntry = 'gr8r-recovery:mutation';
 

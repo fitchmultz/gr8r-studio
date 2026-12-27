@@ -41,7 +41,9 @@ To try the same workflow in Pi, start it from that shell with the local extensio
 pi -e ./extensions/gr8r.js --skill ./skills/gr8r-studio/SKILL.md
 ```
 
-Ask Pi: “Use Gr8r to list tasks that are unblocked and unclaimed.” The [Gr8r skill](skills/gr8r-studio/SKILL.md) covers claiming work, posting updates and linking pull requests.
+Type `/gr8r` to browse claimed and in-progress tasks without a model turn. Use `/gr8r GS` to filter by project or `/gr8r GS-106` to open a task directly. Scroll with the arrow or page keys. Press Esc, Enter or `q` to go back.
+
+You can also ask Pi: “Use Gr8r to list tasks that are unblocked and unclaimed.” The [Gr8r skill](skills/gr8r-studio/SKILL.md) covers claiming work, posting updates and linking pull requests.
 
 ## Working on Gr8r Studio
 
