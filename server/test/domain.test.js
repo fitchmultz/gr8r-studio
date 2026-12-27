@@ -60,6 +60,25 @@ import {
 
 const FIXED_NOW = Date.UTC(2026, 10, 14, 18, 0, 0);
 
+test('search limits only tasks by default and every collection with an explicit limit', () => {
+  const { data } = createDefaultState(FIXED_NOW);
+  for (let i = 0; i < 31; i++) {
+    const title = `Needle ${i}`;
+    const project = createProject(data, { name: title, key: `ND${i}` });
+    const task = createTask(data, { project: project.id, title });
+    data.members.push({ id: `person${i}`, name: title });
+    data.files.push({ id: `file${i}`, name: title, project: project.id });
+    data.docs.push({ id: `doc${i}`, title, project: project.id });
+    data.comments.push({ id: `comment${i}`, text: title, task: task.id });
+  }
+  const defaults = searchWorkspace(data, 'needle');
+  const limited = searchWorkspace(data, 'needle', { limit: 1 });
+  for (const key of ['tasks', 'people', 'projects', 'docs', 'files', 'comments']) {
+    assert.equal(defaults[key].length, key === 'tasks' ? 30 : 31, key);
+    assert.deepEqual(limited[key], defaults[key].slice(0, 1), key);
+  }
+});
+
 test('Boise changes calendar day at midnight Mountain time in winter and summer', () => {
   for (const [midnight, due] of [
     ['2026-01-02T07:00Z', '2026-01-01'],

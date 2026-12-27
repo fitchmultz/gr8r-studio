@@ -108,6 +108,7 @@ function addRows(delta, table, changes) {
 }
 
 export class SqliteWorkspaceStore {
+  inboxRev = 0;
   #pages = new WeakMap();
   #unread = new WeakMap();
 
@@ -158,6 +159,7 @@ export class SqliteWorkspaceStore {
         .map(r => [r.key, JSON.parse(r.json)]),
     );
     const rev = meta.get('rev') ?? 0;
+    this.inboxRev = meta.get('inboxRev') ?? rev;
     if (!meta.has('collections')) return { rev, state: null };
     const fields = prefix => Object.fromEntries([...meta].filter(([k]) => k.startsWith(prefix)).map(([k, v]) => [k.slice(prefix.length), v]));
     const data = fields('data.');
@@ -233,6 +235,8 @@ export class SqliteWorkspaceStore {
           (delta.metaDeleted ??= []).push(key);
         }
       put.run('rev', JSON.stringify(rev));
+      const inboxChanged = delta.upserts.notifs || delta.deletes.notifs || delta.positions?.notifs;
+      if (inboxChanged) put.run('inboxRev', JSON.stringify(rev));
       if (state && previous.state && feeds.some(k => delta.upserts[k] || delta.deletes[k] || delta.positions?.[k])) {
         this.#feedDelta(delta, previous.state.data, state.data);
       }
@@ -243,6 +247,7 @@ export class SqliteWorkspaceStore {
       );
       db.prepare('DELETE FROM rev_log WHERE rev < ?').run(rev - REV_LOG_WINDOW);
       db.exec('COMMIT');
+      if (inboxChanged) this.inboxRev = rev;
       return { rev, state };
     } catch (err) {
       db.exec('ROLLBACK');

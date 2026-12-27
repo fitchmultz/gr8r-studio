@@ -321,6 +321,33 @@ test('session shutdown closes Pi keep-alive connections without closing other cl
   assert.equal(other.destroyed, false);
 });
 
+test('Pi inbox pages reach notifications past the first server page', async t => {
+  const { client, call } = await startWorkspace(t);
+  const notifs = Array.from({ length: 201 }, (_, i) => ({ id: `n${i}`, at: i, read: false, text: `Item ${i}` }));
+  await client.request('POST', '/sync', { baseRev: 0, state: { data: { tasks: [], notifs } } });
+  const page = await call({ action: 'inbox', offset: 199, limit: 1 });
+  assert.match(page.text, /200-200 of 201/);
+  assert.equal(page.structuredContent.nextOffset, 200);
+  const last = await call({ action: 'inbox', offset: page.structuredContent.nextOffset });
+  assert.match(last.text, /201-201 of 201/);
+  assert.match(last.text, /Item 0/);
+  assert.equal(last.structuredContent.nextOffset, undefined);
+});
+
+test('Pi inbox forwards a default limit of 25 to the server and keeps explicit limits', async t => {
+  const { call } = await startWorkspace(t);
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  await call({ action: 'inbox' });
+  await call({ action: 'inbox', offset: 10, limit: 5 });
+  assert.deepEqual(
+    requests.mock.calls.map(c => c.arguments.slice(0, 2)),
+    [
+      ['GET', '/inbox?limit=25'],
+      ['GET', '/inbox?offset=10&limit=5'],
+    ],
+  );
+});
+
 test('native gr8r runs workspace actions against the server and attributes changes to the current Pi session', async t => {
   const { client, ctx, call, invoke } = await startWorkspace(t);
   assert.match((await call({ action: 'status' })).text, /connected/);

@@ -223,7 +223,7 @@ function parseJsonBody(raw) {
   }
 }
 
-export async function handleDomainApi({ req, res, url, getStore, changesSince, commitState, readBody, send, hasBlob, hasAttachableBlob = hasBlob }) {
+export async function handleDomainApi({ req, res, url, getStore, inboxRev, changesSince, commitState, readBody, send, hasBlob, hasAttachableBlob = hasBlob }) {
   let segments;
   try {
     segments = url.pathname
@@ -397,7 +397,8 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
     if (segments.length === 1 && segments[0] === 'search' && method === 'GET') {
       const { rev, state } = readView();
       const q = url.searchParams.get('q') || '';
-      const limit = url.searchParams.has('limit') ? Math.max(1, Number(url.searchParams.get('limit')) || 30) : null;
+      const requested = Number(url.searchParams.get('limit'));
+      const limit = url.searchParams.has('limit') ? Math.max(1, Math.trunc(Number.isFinite(requested) && requested ? requested : 30)) : null;
       const r = searchWorkspace(state.data, q, { limit });
       return send(res, 200, {
         rev,
@@ -436,16 +437,12 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         const d = state.data;
         const filters = Object.fromEntries(url.searchParams.entries());
         const offset = Math.max(0, Math.trunc(Number(url.searchParams.get('offset')) || 0));
-        const limit = url.searchParams.has('limit')
-          ? Math.min(MAX_FEED_PAGE_SIZE, Math.max(1, Number(url.searchParams.get('limit')) || FEED_PAGE_SIZE))
-          : offset > 0
-            ? FEED_PAGE_SIZE
-            : undefined;
-        const allMatched = [...queryInbox(d, { ...filters, limit: undefined })].sort(compareFeedRows);
-        const sliced = limit !== undefined ? allMatched.slice(offset, offset + limit) : allMatched.slice(offset);
+        const limit = Math.min(MAX_FEED_PAGE_SIZE, Math.max(1, Number(url.searchParams.get('limit')) || FEED_PAGE_SIZE));
+        const allMatched = queryInbox(d, { ...filters, limit: undefined });
+        const sliced = allMatched.slice(offset, offset + limit);
         const list = sliced.map(n => formatNotifForApi(d, n));
         const unreadCount = (d.notifs || []).filter(n => !n.read).length;
-        return send(res, 200, { rev, total: allMatched.length, unreadCount, notifications: list });
+        return send(res, 200, { rev, inboxRev, total: allMatched.length, unreadCount, notifications: list });
       }
       if (segments.length === 1 && method === 'POST') {
         const result = await mutate((data, body) => {

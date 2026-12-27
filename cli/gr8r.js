@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { writeFileAtomic } from '../server/atomic-file.js';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
+import { readAllInboxPages } from '../src/core/inbox-pages.js';
 import { Gr8rTransports } from './transports.js';
 
 const DEFAULT_URL = 'https://m1-mbp.tail854973.ts.net:8443';
@@ -1908,8 +1909,11 @@ export async function runCli(argv, io = {}) {
     if (opts.task) params.set('task', opts.task);
     if (opts.type) params.set('type', opts.type);
     if (opts.limit) params.set('limit', opts.limit);
-    const qs = params.toString();
-    const res = await client.request('GET', `/inbox${qs ? '?' + qs : ''}`);
+    const readPage = offset => {
+      params.set('offset', offset);
+      return client.request('GET', `/inbox${params.size ? '?' + params : ''}`);
+    };
+    const res = opts.limit ? await readPage(0) : await readAllInboxPages(readPage);
     if (opts.json) return outJson(res);
     stdout(`Inbox (${res.unreadCount} unread) [rev ${res.rev}]`);
     if (!res.notifications.length) {

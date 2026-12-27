@@ -1,4 +1,5 @@
 import { D, S, getRev } from '../core/store.js';
+import { readAllInboxPages } from '../core/inbox-pages.js';
 import { workspaceApi, workspaceHeaders } from './workspace-api.js';
 import { render } from '../shell/render.js';
 import { createNeedsInboxController } from './mission-control.js';
@@ -9,9 +10,13 @@ const controller = createNeedsInboxController({
   getRoute: () => S.ui.route,
   isEnabled: () => Boolean(workspaceApi),
   fetchOlder: async () => {
-    const r = await fetch(workspaceApi + '/inbox?type=blocker,mention&unread=true', { headers: await workspaceHeaders() });
-    if (!r.ok) throw new Error('Cannot load older inbox items.');
-    return (await r.json()).notifications;
+    const headers = await workspaceHeaders();
+    const page = await readAllInboxPages(async offset => {
+      const r = await fetch(`${workspaceApi}/inbox?type=blocker,mention&unread=true&offset=${offset}`, { headers });
+      if (!r.ok) throw new Error('Cannot load older inbox items.');
+      return r.json();
+    });
+    return page.notifications;
   },
   patchRead: async id => {
     const r = await fetch(workspaceApi + '/inbox/' + encodeURIComponent(id), {

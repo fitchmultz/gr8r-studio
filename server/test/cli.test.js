@@ -631,6 +631,19 @@ async function startCliWorkspace(t) {
   return { dir, env, run, json: async (argv, options) => JSON.parse((await run([...argv, '--json'], options)).stdout) };
 }
 
+test('CLI follows inbox pages by default and respects an explicit limit', async t => {
+  const { env, json } = await startCliWorkspace(t);
+  const notifs = Array.from({ length: 405 }, (_, i) => ({ id: `n${i}`, at: i, read: false }));
+  const client = new Gr8rClient({ env });
+  await client.request('POST', '/sync', { baseRev: 0, state: { data: { tasks: [], notifs } } });
+  const all = await json(['inbox', '--unread']);
+  assert.deepEqual(
+    all.notifications.map(n => n.id),
+    notifs.reverse().map(n => n.id),
+  );
+  assert.equal((await json(['inbox', '--limit', '1'])).notifications.length, 1);
+});
+
 test('the CLI shows an archived project on task creation and inspection', async t => {
   const { json, run } = await startCliWorkspace(t);
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
