@@ -165,7 +165,7 @@ function requestTokenIfNeeded({ fromUserSave = false } = {}) {
   }
 }
 
-let pushing = false;
+let pushPromise;
 let pushT = 0;
 let eventAbort = null;
 let eventRetryT = 0;
@@ -221,171 +221,133 @@ async function authedFetch(path, opts = {}, { fromUserSave = false } = {}) {
   return r;
 }
 
-async function push() {
-  if (!syncOn || pushing) return;
-  pushing = true;
-  try {
-    while (getPendingSave()) {
-      const blob = getPendingSave();
-      const base = getSyncedBase();
-      if (base) {
-        const patch = diffWorkspacePatch(base, blob);
-        if (isWorkspacePatchEmpty(patch)) {
-          stampRev(getRev(), blob);
-          continue;
-        }
-        let r;
-        try {
-          r = await authedFetch(
-            '/workspace?lite=1',
-            {
-              method: 'PATCH',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ baseRev: getRev(), patch }),
-            },
-            { fromUserSave: true },
-          );
-        } catch {
-          return;
-        }
-        if (!r) return;
-        if (r.status === 409) {
-          const j = await r.json();
-          if (!j.state) {
-            /* the server lost its data: fall back to full /sync at rev 0 to re-seed it */
-            clearSyncedBase();
-            continue;
-          }
-          rebasePendingSave(j.rev, j.state, base);
-          render();
-          continue;
-        }
-        if (!r.ok) {
-          if (r.status === 401) warnAuth();
-          return;
-        }
-        authWarned = false;
-        const j = await r.json();
-        if (j.droppedFiles?.length) {
-          toast(`Skipped expired attachment upload (${j.droppedFiles.join(', ')}) — please re-attach`);
-        }
-        if (j.deltas) {
-          rebasePendingSave(j.rev, applyDeltas(base, j.deltas), blob);
-          render();
-        } else if (j.merged && j.state) {
-          if (getPendingSave() === blob) {
-            adopt(j.rev, j.state);
-          } else {
-            rebasePendingSave(j.rev, j.state, blob);
-            render();
-          }
-        } else {
-          stampRev(j.rev, blob);
-        }
+function setSyncError(message) {
+  if (S.ui.syncError === message) return;
+  S.ui.syncError = message;
+  render();
+}
+
+async function syncRequest(path, opts) {
+  const r = await authedFetch(path, opts, { fromUserSave: !!opts });
+  if (!r) throw new Error(awaitingManualToken ? 'Sign in to sync.' : 'Cannot reach the workspace.');
+  if (r.status === 401) warnAuth();
+  const j = await r.json().catch(() => null);
+  if (opts && r.status === 409 && j?.state !== undefined) return { ...j, conflict: true };
+  if (!r.ok) throw new Error(`HTTP ${r.status}${j?.error ? ': ' + j.error : ''}`);
+  if (!Number.isSafeInteger(j?.rev)) throw new Error('Invalid workspace response.');
+  authWarned = false;
+  return j;
+}
+
+function push() {
+  clearTimeout(pushT);
+  return (pushPromise ??= pushPending()
+    .catch(err => {
+      // Do not adopt remote data over an unacknowledged local snapshot.
+      setSyncError(`Your changes are waiting to upload. ${err.message}`);
+    })
+    .finally(() => {
+      pushPromise = null;
+      if (!getPendingSave() && (pullPromise || S.ui.syncError || eventRev > getRev())) {
+        refreshAfterPush = true;
+        pull();
+      }
+    }));
+}
+
+async function pushPending() {
+  while (getPendingSave()) {
+    const blob = getPendingSave();
+    const base = getSyncedBase();
+    const patch = base && diffWorkspacePatch(base, blob);
+    if (patch && isWorkspacePatchEmpty(patch)) {
+      stampRev(getRev(), blob);
+      continue;
+    }
+    const { data, prefs, views, collapsed } = blob;
+    const j = await syncRequest(base ? '/workspace?lite=1' : '/sync', {
+      method: base ? 'PATCH' : 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ baseRev: getRev(), ...(base ? { patch } : { state: { data, prefs, views, collapsed } }) }),
+    });
+    if (j.conflict) {
+      if (!j.state) {
+        /* The server lost its data: fall back to full /sync at rev 0 to re-seed it. */
+        if (!base && getRev() === 0) throw new Error('The server could not initialize the workspace.');
+        clearSyncedBase();
         continue;
       }
-
-      let r;
-      try {
-        r = await authedFetch(
-          '/sync',
-          {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ baseRev: getRev(), state: { data: blob.data, prefs: blob.prefs, views: blob.views, collapsed: blob.collapsed } }),
-          },
-          { fromUserSave: true },
-        );
-      } catch {
-        /* The store retains the pending snapshot, including across reloads. */
-        return;
+      const acked = base ?? getEditBase();
+      if (acked) {
+        rebasePendingSave(j.rev, j.state, acked);
+        render();
+        continue;
       }
-      if (!r) {
-        /* no token yet: the next pull or save re-fetches the config first */
-        return;
-      }
-      if (r.status === 409) {
-        const j = await r.json();
-        if (!j.state) {
-          /* the server lost its data: retry this blob at revision 0 to re-seed it */
-          clearSyncedBase();
-          continue;
-        }
-        const acked = base ?? getEditBase();
-        if (acked) {
-          rebasePendingSave(j.rev, j.state, acked);
-          render();
-          continue;
-        }
-        adopt(j.rev, j.state);
-        toast('Loaded a newer version from your other device', { kind: 'info' });
-        return;
-      }
-      if (!r.ok) {
-        if (r.status === 401) warnAuth();
-        return;
-      }
-      authWarned = false;
-      const j = await r.json();
-      if (j.droppedFiles?.length) {
-        toast(`Skipped expired attachment upload (${j.droppedFiles.join(', ')}) — please re-attach`);
-      }
-      if (j.merged && j.state) {
-        if (getPendingSave() === blob) {
-          adopt(j.rev, j.state);
-        } else {
-          rebasePendingSave(j.rev, j.state, blob);
-          render();
-        }
-      } else {
-        stampRev(j.rev, blob);
-      }
+      adopt(j.rev, j.state);
+      toast('Loaded a newer version from your other device', { kind: 'info' });
+      return;
     }
-  } finally {
-    pushing = false;
-    if (!getPendingSave() && eventRev > getRev()) pull();
+    if (j.droppedFiles?.length) {
+      toast(`Skipped expired attachment upload (${j.droppedFiles.join(', ')}) — please re-attach`);
+    }
+    if (j.deltas) {
+      rebasePendingSave(j.rev, applyDeltas(base, j.deltas), blob);
+      render();
+    } else if (j.merged && j.state) {
+      if (getPendingSave() === blob) {
+        adopt(j.rev, j.state);
+      } else {
+        rebasePendingSave(j.rev, j.state, blob);
+        render();
+      }
+    } else {
+      stampRev(j.rev, blob);
+    }
   }
 }
 
 let pullPromise;
+let refreshAfterPush = false;
 let initialPull = true;
 function pull() {
-  return (pullPromise ??= pullOnce().finally(() => {
+  return (pullPromise ??= refreshWorkspace());
+}
+async function refreshWorkspace() {
+  try {
+    // An upload can finish while a read of the previous revision is in flight.
+    // Keep the shared promise pending until we have read after that upload.
+    let ok;
+    do {
+      ok = await pullOnce();
+    } while (refreshAfterPush && !getPendingSave());
+    if (ok) setSyncError('');
+    return ok;
+  } finally {
     pullPromise = null;
-  }));
+  }
 }
 async function pullOnce() {
-  if (!syncOn || pushing) return;
+  if (!syncOn) return false;
   try {
-    if (getPendingSave()) {
+    if (pushPromise || getPendingSave()) {
       await push();
-      if (getPendingSave()) return;
+      if (getPendingSave()) return false;
     }
+    refreshAfterPush = false;
     const since = getRev();
-    const stale = () => !!getPendingSave() || pushing || getRev() !== since;
+    const stale = () => !!getPendingSave() || !!pushPromise || getRev() !== since;
     if (!initialPull) {
-      const changes = await authedFetch('/changes?since=' + since);
-      if (!changes?.ok) {
-        if (changes?.status === 401) warnAuth();
-        return;
-      }
-      const j = await changes.json();
-      if (stale() || j.noop) return;
+      const j = await syncRequest('/changes?since=' + since);
+      if (stale()) return false;
+      if (j.noop) return true;
       if (j.deltas && j.since === since && getSyncedBase()) {
         adoptDeltas(j.rev, j.deltas);
         render();
-        return;
+        return true;
       }
     }
-    const r = await authedFetch('/state?lite=1');
-    if (!r) return;
-    if (!r.ok) {
-      if (r.status === 401) warnAuth();
-      return;
-    }
-    authWarned = false;
-    const j = await r.json();
-    if (stale()) return;
+    const j = await syncRequest('/state?lite=1');
+    if (stale()) return false;
     initialPull = false;
     if (j.state) adopt(j.rev, j.state);
     else {
@@ -397,8 +359,10 @@ async function pullOnce() {
       }
       render();
     }
-  } catch {
-    /* offline: the next interval retries (and re-fetches the config if needed) */
+    return true;
+  } catch (err) {
+    setSyncError(`Cannot refresh the workspace. ${err.message}`);
+    return false;
   } finally {
     if (S.ui.loading) {
       S.ui.loading = false;
@@ -477,6 +441,23 @@ async function connectEvents() {
       }
     }
   }
+}
+
+let retryPromise;
+export function syncNow() {
+  return (retryPromise ??= retrySync().finally(() => {
+    retryPromise = null;
+  }));
+}
+
+async function retrySync() {
+  if (!syncOn) return false;
+  // A pull started before an edit can finish stale even when its upload succeeds.
+  if (pushPromise || pullPromise) await Promise.allSettled([pushPromise, pullPromise]);
+  if (awaitingManualToken || authWarned) promptShown = false;
+  const ok = await pull();
+  if (!ok && (awaitingManualToken || authWarned)) openTokenModal();
+  return ok && !getPendingSave();
 }
 
 export function initSync() {

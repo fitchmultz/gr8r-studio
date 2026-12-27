@@ -51,7 +51,7 @@ import {
   updateProject as domainUpdateProject,
   updateSubtask as domainUpdateSubtask,
 } from '../core/domain.js';
-import { isSyncEnabled, loadMoreFeed, markAllInboxReadRemote, uploadBlobToServer } from '../core/sync.js';
+import { isSyncEnabled, loadMoreFeed, markAllInboxReadRemote, syncNow, uploadBlobToServer } from '../core/sync.js';
 import { dismissOlder } from '../features/needs-inbox.js';
 import { hiddenMissionProjectIds, toggleHiddenMissionProject } from '../features/mission-control.js';
 import { specSource } from '../components/spec-reader.js';
@@ -509,7 +509,7 @@ A.toggleDone = el => {
   const wasClosed = isClosedStatus(t.status);
   S.ui.pop = null;
   updateTask(t.id, { status: wasClosed ? (t.prevStatus && !isClosedStatus(t.prevStatus) ? t.prevStatus : 'todo') : 'done' });
-  if (!wasClosed && !S.ui.offline) toast(`Completed “${t.title}”`, { action: 'Undo', onAction: () => updateTask(t.id, { status: t.prevStatus || 'todo' }) });
+  if (!wasClosed) toast(`Completed “${t.title}”`, { action: 'Undo', onAction: () => updateTask(t.id, { status: t.prevStatus || 'todo' }) });
 };
 A.cancelTask = el => {
   const t = task(el.dataset.id);
@@ -517,7 +517,7 @@ A.cancelTask = el => {
   const prev = t.status;
   S.ui.pop = null;
   updateTask(t.id, { status: 'canceled' });
-  if (!S.ui.offline) toast(`Canceled “${t.title}”`, { action: 'Undo', onAction: () => updateTask(t.id, { status: prev }) });
+  toast(`Canceled “${t.title}”`, { action: 'Undo', onAction: () => updateTask(t.id, { status: prev }) });
 };
 A.releaseTaskClaim = el => {
   const t = task(el.dataset.id);
@@ -638,16 +638,17 @@ A.editTask = el => {
 };
 A.newTask = el => {
   const d = el?.dataset || {};
-  const pid =
-    d.project ||
-    curProjectId() ||
-    projectFromKey(S.ui.composer?.ctx) ||
-    (S.ui.drawer && task(S.ui.drawer)?.project) ||
-    visibleProjects().find(p => canSee(p) && p.status !== 'complete')?.id;
+  const pid = d.project || curProjectId() || projectFromKey(S.ui.composer?.ctx) || (S.ui.drawer && task(S.ui.drawer)?.project);
+  const project = pid ? proj(pid) : visibleProjects().find(p => canSee(p) && p.status !== 'complete');
+  if (!project || !canSee(project)) {
+    if (pid) return toast('This project is no longer available.', { kind: 'info' });
+    toast('Create a project before adding a task.', { kind: 'info', action: 'Create project', onAction: A.newProject });
+    return;
+  }
   S.ui.form = {
     title: '',
     desc: '',
-    project: canSee(proj(pid)) ? pid : 'p1',
+    project: project.id,
     parent: d.parent || null,
     status: 'todo',
     assignee: d.assignee || D().me,
@@ -931,10 +932,6 @@ A.previewFile = el => {
 };
 export function handleFiles(files, ctx) {
   if (!files || !files.length) return;
-  if (S.ui.offline) {
-    toast("Upload failed — you're offline.", { kind: 'err', action: 'Try again', onAction: () => {} });
-    return;
-  }
   S.ui.uploads = S.ui.uploads || [];
   [...files].forEach(file => {
     const up = { id: uid('u'), name: file.name, size: fsize(file.size), project: ctx.project, task: ctx.task, pct: 0 };
@@ -1873,19 +1870,17 @@ A.shortcuts = () => {
   openModal({ type: 'shortcuts' });
 };
 
-A.toggleOffline = () => {
-  S.ui.offline = !S.ui.offline;
-  S.ui.pop = null;
+A.retryOnline = async () => {
+  if (S.ui.retryingSync) return;
+  S.ui.retryingSync = true;
   render();
-  toast(S.ui.offline ? 'Offline mode on — edits will fail to save' : 'Back online', { kind: S.ui.offline ? 'err' : 'ok' });
-};
-A.retryOnline = el => {
-  el.classList.add('is-loading');
-  setTimeout(() => {
-    S.ui.offline = false;
+  try {
+    if (await syncNow()) toast('Workspace synced.');
+    else toast(S.ui.syncError || 'Sync has not finished yet.', { kind: 'err' });
+  } finally {
+    S.ui.retryingSync = false;
     render();
-    toast('Reconnected. All changes are synced.');
-  }, 700);
+  }
 };
 A.demoToast = el => {
   const v = el.dataset.v;
