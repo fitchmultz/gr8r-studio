@@ -609,10 +609,10 @@ test('embedded server shutdown bounds the drain of an unfinished POST', { timeou
 });
 
 async function startStandaloneServer(t) {
-  const dir = sqliteDir(t);
-  const dataFile = path.join(dir, 'state.sqlite');
+  const distDir = sqliteDir(t);
+  const dataFile = path.join(sqliteDir(t), 'state.sqlite');
   const child = spawn(process.execPath, [fileURLToPath(new URL('../server.js', import.meta.url))], {
-    env: { ...process.env, GR8R_TOKEN: 'secret', HOST: '127.0.0.1', PORT: '0', GR8R_DATA: dataFile, DIST: dir },
+    env: { ...process.env, GR8R_TOKEN: 'secret', HOST: '127.0.0.1', PORT: '0', GR8R_DATA: dataFile, DIST: distDir },
   });
   const exited = once(child, 'exit');
   t.after(async () => {
@@ -622,7 +622,7 @@ async function startStandaloneServer(t) {
   const [ready] = await once(child.stdout, 'data');
   const [, port] = /localhost:(\d+)/.exec(String(ready));
   assert.ok(fs.existsSync(`${dataFile}-wal`));
-  return { child, exited, dataFile, base: `http://127.0.0.1:${port}` };
+  return { child, exited, dataFile, distDir, base: `http://127.0.0.1:${port}` };
 }
 
 for (const signal of ['SIGTERM', 'SIGINT']) {
@@ -743,8 +743,8 @@ test('the CLI requires a token and honors GR8R_DATA, DIST and PORT', async t => 
   const noToken = spawn(process.execPath, [serverPath], { env: { ...process.env, GR8R_TOKEN: '' } });
   assert.equal(await new Promise(done => noToken.on('exit', done)), 1);
 
-  const { base, dataFile } = await startStandaloneServer(t);
-  fs.writeFileSync(path.join(path.dirname(dataFile), 'index.html'), '<!doctype html><title>cli</title>');
+  const { base, dataFile, distDir } = await startStandaloneServer(t);
+  fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><title>cli</title>');
   assert.match(await (await fetch(base + '/')).text(), /cli/);
   const push = await fetch(base + '/api/sync', {
     method: 'POST',
