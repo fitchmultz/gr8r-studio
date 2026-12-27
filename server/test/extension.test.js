@@ -334,6 +334,20 @@ test('Pi inbox pages reach notifications past the first server page', async t =>
   assert.equal(last.structuredContent.nextOffset, undefined);
 });
 
+test('Pi inbox forwards a default limit of 25 to the server and keeps explicit limits', async t => {
+  const { call } = await startWorkspace(t);
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  await call({ action: 'inbox' });
+  await call({ action: 'inbox', offset: 10, limit: 5 });
+  assert.deepEqual(
+    requests.mock.calls.map(c => c.arguments.slice(0, 2)),
+    [
+      ['GET', '/inbox?limit=25'],
+      ['GET', '/inbox?offset=10&limit=5'],
+    ],
+  );
+});
+
 test('native gr8r runs workspace actions against the server and attributes changes to the current Pi session', async t => {
   const { client, ctx, call, invoke } = await startWorkspace(t);
   assert.match((await call({ action: 'status' })).text, /connected/);

@@ -287,7 +287,8 @@ export default function gr8rExtension(pi) {
           if (unexpected) throw new Error(`${unexpected} does not apply to ${action}; omit it or choose another action.`);
         }
         const { runAction } = await import('./gr8r-actions.js');
-        const result = await runAction(args, ctx.sessionManager, signal, record, transports);
+        const actionArgs = action === 'inbox' ? { ...args, limit: args.limit ?? PAGE_SIZE } : args;
+        const result = await runAction(actionArgs, ctx.sessionManager, signal, record, transports);
         const { heading, rows = [], paged, linePage, total = rows.length, rowsOffset = 0 } = result;
         const offset = paged ? Math.min(args.offset ?? 0, total) : 0;
         const start = Math.max(0, offset - rowsOffset);
