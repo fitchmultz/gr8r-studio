@@ -405,10 +405,11 @@ export class Gr8rClient {
     const batchSize = 6;
     const controller = new AbortController();
     const signal = this.signal ? AbortSignal.any([this.signal, controller.signal]) : controller.signal;
+    const fetchView = async ref => this.request('GET', `/tasks/${encodeURIComponent(ref)}`, undefined, signal);
     try {
       for (let i = 0; i < refs.length; i += batchSize) {
         const batch = refs.slice(i, i + batchSize).map(ref => {
-          const view = this.request('GET', `/tasks/${encodeURIComponent(ref)}`, undefined, signal);
+          const view = fetchView(ref);
           // Observe early rejections until their turn in the ordered loop.
           view.catch(() => {});
           return view;

@@ -79,7 +79,7 @@ test('task views overlap, retain argument order and stop at the first error with
   });
   using client = new Gr8rClient({ ...options, token: 'test' });
   assert.deepEqual(await client.taskViews(['a', 'b']), [{ rev: 1 }, { rev: 2 }]);
-  await assert.rejects(client.taskViews(['first', 'second', 'hang']), { status: 404, message: 'first' });
+  await assert.rejects(client.taskViews(['first', 'second', 'hang', '\ud800']), { status: 404, message: 'first' });
   await disconnected.promise;
 });
 

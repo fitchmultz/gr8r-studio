@@ -619,11 +619,18 @@ async function startStandaloneServer(t, requestedPort = 0) {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     await exited;
   });
-  const [ready] = await once(child.stdout, 'data');
+  const [ready, signal] = await Promise.race([once(child.stdout, 'data', { signal: AbortSignal.timeout(5000) }), exited]);
+  if (!Buffer.isBuffer(ready)) throw new Error(`Server exited before readiness: ${signal ?? ready}`);
   const [, port] = /localhost:(\d+)/.exec(String(ready));
   assert.ok(fs.existsSync(`${dataFile}-wal`));
   return { child, exited, dataFile, distDir, base: `http://127.0.0.1:${port}` };
 }
+
+test('standalone server startup rejects when the requested port is occupied', { timeout: 5000 }, async t => {
+  await using probe = net.createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  await assert.rejects(startStandaloneServer(t, probe.address().port), /exited before readiness/);
+});
 
 for (const signal of ['SIGTERM', 'SIGINT']) {
   test(`standalone server ends SSE and closes SQLite on ${signal}`, { timeout: 5000, skip: process.platform === 'win32' }, async t => {
