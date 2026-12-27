@@ -16,6 +16,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { applyWorkspacePatch, createDefaultState, createProject, deleteTasks, diffWorkspacePatch, applyTaskPatch, createTask } from '../../src/core/domain.js';
 import { SqliteWorkspaceStore, WORKSPACE_TABLES, liteState } from '../store-sqlite.js';
 import { editWorkspace } from '../workspace-draft.js';
+import { readAllInboxPages } from '../../src/core/inbox-pages.js';
 import {
   S,
   adoptDeltas,
@@ -212,7 +213,17 @@ test('lite state, ETags, gzip, paged activity and contiguous changes preserve fu
       filteredAct.activity.map(r => r.id),
       ['a5', 'a7'],
     );
+    const first = await json('/inbox');
+    assert.equal(first.notifications.length, 200);
+    assert.equal(first.total, 550);
+    assert.equal(first.unreadCount, 350);
+    assert.deepEqual(first, await json('/inbox?offset=0&limit=200'));
+    const second = await json('/inbox?offset=200');
     const inboxPage = await json('/inbox?offset=400&limit=200');
+    assert.deepEqual(
+      [first, second, inboxPage].flatMap(page => page.notifications.map(n => n.id)),
+      full.data.notifs.map(n => n.id),
+    );
     assert.equal(inboxPage.total, 550);
     assert.equal(inboxPage.unreadCount, 350);
     assert.equal(inboxPage.notifications.length, 150);
@@ -248,6 +259,64 @@ test('lite state, ETags, gzip, paged activity and contiguous changes preserve fu
   } finally {
     await srv.close();
   }
+});
+
+test('search limit applies to every collection after matching', async t => {
+  const { base } = await withServer(t);
+  const full = createDefaultState();
+  const d = full.data;
+  for (const i of [1, 2]) {
+    const title = `Needle ${i}`;
+    const p = createProject(d, { name: title, key: `ND${i}` });
+    const task = createTask(d, { project: p.id, title });
+    d.members.push({ id: `person${i}`, name: title });
+    d.files.push({ id: `file${i}`, name: title, project: p.id });
+    d.docs.push({ id: `doc${i}`, title, project: p.id });
+    d.comments.push({ id: `comment${i}`, text: title, task: task.id });
+  }
+  assert.equal((await fetch(base + '/api/sync', { method: 'POST', headers: auth, body: JSON.stringify({ baseRev: 0, state: full }) })).status, 200);
+  for (const limit of [2, 1]) {
+    const matches = await (await fetch(base + `/api/search?q=needle&limit=${limit}`, { headers: auth })).json();
+    const keys = ['tasks', 'people', 'projects', 'docs', 'files', 'comments'];
+    assert.deepEqual(
+      keys.map(k => matches[k].length),
+      keys.map(() => limit),
+    );
+  }
+});
+
+test('inbox pages stay stable across unrelated task edits but detect notification changes', async t => {
+  const { base } = await withServer(t);
+  const api = async (path, method = 'GET', body) => {
+    const response = await fetch(base + '/api' + path, { method, headers: auth, body: JSON.stringify(body) });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const full = createDefaultState();
+  full.data.notifs = Array.from({ length: 15 }, (_, i) => ({ id: `n${i}`, at: 15 - i, read: false }));
+  let { rev } = await api('/sync', 'POST', { baseRev: 0, state: full });
+  const offsets = [];
+  const all = await readAllInboxPages(async offset => {
+    offsets.push(offset);
+    if (offset) {
+      const id = full.data.tasks[0].id;
+      const patch = { tasks: { updated: { [id]: { fields: { set: { title: `Edit ${rev}` } } } } } };
+      const edited = await api('/workspace', 'PATCH', { baseRev: rev, patch });
+      assert.ok(edited.rev > rev);
+      rev = edited.rev;
+    }
+    return api(`/inbox?limit=1&offset=${offset}`);
+  });
+  assert.deepEqual(
+    offsets,
+    full.data.notifs.map((_, i) => i),
+  );
+  assert.deepEqual(
+    all.notifications.map(n => n.id),
+    full.data.notifs.map(n => n.id),
+  );
+  await api('/inbox/n0', 'PATCH', { read: true });
+  assert.notEqual((await api('/inbox')).inboxRev, all.inboxRev);
 });
 
 test('blob GET and HEAD share size and ETag; conditional GET skips the body', async t => {

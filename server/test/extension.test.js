@@ -321,6 +321,19 @@ test('session shutdown closes Pi keep-alive connections without closing other cl
   assert.equal(other.destroyed, false);
 });
 
+test('Pi inbox pages reach notifications past the first server page', async t => {
+  const { client, call } = await startWorkspace(t);
+  const notifs = Array.from({ length: 201 }, (_, i) => ({ id: `n${i}`, at: i, read: false, text: `Item ${i}` }));
+  await client.request('POST', '/sync', { baseRev: 0, state: { data: { tasks: [], notifs } } });
+  const page = await call({ action: 'inbox', offset: 199, limit: 1 });
+  assert.match(page.text, /200-200 of 201/);
+  assert.equal(page.structuredContent.nextOffset, 200);
+  const last = await call({ action: 'inbox', offset: page.structuredContent.nextOffset });
+  assert.match(last.text, /201-201 of 201/);
+  assert.match(last.text, /Item 0/);
+  assert.equal(last.structuredContent.nextOffset, undefined);
+});
+
 test('native gr8r runs workspace actions against the server and attributes changes to the current Pi session', async t => {
   const { client, ctx, call, invoke } = await startWorkspace(t);
   assert.match((await call({ action: 'status' })).text, /connected/);

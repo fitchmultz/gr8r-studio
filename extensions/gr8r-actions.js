@@ -119,17 +119,14 @@ async function executeAction(p, client, record) {
       );
     }
     case 'inbox': {
-      const { rev, unreadCount, notifications } = await get(queryPath('/inbox', pick(p, ['project', 'unread', 'type'])));
-      return list(
-        rev,
-        `Inbox (${unreadCount} unread)`,
-        notifications.map(n =>
-          row(
-            `${n.id} [${n.read ? 'read' : 'unread'}] ${n.taskKey || n.projectKey || 'Workspace'}: ${short(n.text)}${n.snippet ? ` — ${short(n.snippet)}` : ''}`,
-            n.taskKey,
-          ),
+      const { rev, unreadCount, notifications, total } = await get(queryPath('/inbox', pick(p, ['project', 'unread', 'type', 'offset', 'limit'])));
+      const rows = notifications.map(n =>
+        row(
+          `${n.id} [${n.read ? 'read' : 'unread'}] ${n.taskKey || n.projectKey || 'Workspace'}: ${short(n.text)}${n.snippet ? ` — ${short(n.snippet)}` : ''}`,
+          n.taskKey,
         ),
       );
+      return { ...list(rev, `Inbox (${unreadCount} unread)`, rows), total, rowsOffset: p.offset ?? 0 };
     }
     case 'search': {
       const query = requireText('query', p.query);

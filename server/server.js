@@ -697,6 +697,7 @@ export function startServer({
       res,
       url,
       getStore: () => store,
+      inboxRev: sqliteStore.inboxRev,
       changesSince: since => sqliteStore.changes(since, store.rev),
       commitState,
       readBody,

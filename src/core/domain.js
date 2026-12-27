@@ -2690,17 +2690,25 @@ function originalRange(text, index, length) {
 
 export function searchWorkspace(data, query, opts = {}) {
   const actor = opts.actor ?? data.me;
-  const taskLimit = opts.limit === null ? Infinity : (opts.limit ?? 30);
   const search = searchMatcher(query);
   if (!search) return { tasks: [], projects: [], people: [], files: [], docs: [], comments: [] };
   const has = search.text;
+  function matches(rows, predicate, defaultLimit = Infinity) {
+    const limit = opts.limit === null ? Infinity : (opts.limit ?? defaultLimit);
+    const found = [];
+    for (const row of rows || []) {
+      if (found.length >= limit) break;
+      if (predicate(row)) found.push(row);
+    }
+    return found;
+  }
   return {
-    tasks: allTasksOf(data, actor).filter(search.task).slice(0, taskLimit),
-    projects: visibleProjectsOf(data, actor).filter(p => has(p.name) || has(p.key) || has(p.desc)),
-    people: (data.members || []).filter(m => has(m.name) || has(m.email) || has(m.title)),
-    files: (data.files || []).filter(f => has(f.name) && canSeeProject(data, findProject(data, f.project), actor)),
-    docs: (data.docs || []).filter(doc => (has(doc.title) || has(doc.slug) || has(doc.body)) && canSeeProject(data, findProject(data, doc.project), actor)),
-    comments: (data.comments || []).filter(c => {
+    tasks: matches(allTasksOf(data, actor), search.task, 30),
+    projects: matches(visibleProjectsOf(data, actor), p => has(p.name) || has(p.key) || has(p.desc)),
+    people: matches(data.members, m => has(m.name) || has(m.email) || has(m.title)),
+    files: matches(data.files, f => has(f.name) && canSeeProject(data, findProject(data, f.project), actor)),
+    docs: matches(data.docs, doc => (has(doc.title) || has(doc.slug) || has(doc.body)) && canSeeProject(data, findProject(data, doc.project), actor)),
+    comments: matches(data.comments, c => {
       if (!has(c.text)) return false;
       const t = findTask(data, c.task);
       return !!t && canSeeProject(data, findProject(data, t.project), actor);

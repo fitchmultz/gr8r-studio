@@ -288,10 +288,10 @@ export default function gr8rExtension(pi) {
         }
         const { runAction } = await import('./gr8r-actions.js');
         const result = await runAction(args, ctx.sessionManager, signal, record, transports);
-        const { heading, rows = [], paged, linePage } = result;
-        const offset = paged ? Math.min(args.offset ?? 0, rows.length) : 0;
-        const end = paged ? Math.min(offset + (args.limit ?? (linePage ? DEFAULT_MAX_LINES - 2 : PAGE_SIZE)), rows.length) : rows.length;
-        const candidate = rows.slice(offset, end);
+        const { heading, rows = [], paged, linePage, total = rows.length, rowsOffset = 0 } = result;
+        const offset = paged ? Math.min(args.offset ?? 0, total) : 0;
+        const start = Math.max(0, offset - rowsOffset);
+        const candidate = paged ? rows.slice(start, start + (args.limit ?? (linePage ? DEFAULT_MAX_LINES - 2 : PAGE_SIZE))) : rows;
         const cut = candidate.length
           ? truncateHead(candidate.map(item => item.text).join('\n'), {
               maxLines: DEFAULT_MAX_LINES - 2,
@@ -302,9 +302,9 @@ export default function gr8rExtension(pi) {
         const shown = cut.truncated ? candidate.slice(0, cut.outputLines) : candidate;
         const next = offset + shown.length;
         const truncated = cut.truncated;
-        const page = !paged ? '' : shown.length ? ` [${offset + 1}-${next} of ${rows.length}]` : ` [End of ${rows.length}]`;
+        const page = !paged ? '' : shown.length ? ` [${offset + 1}-${next} of ${total}]` : ` [End of ${total}]`;
         const output = [heading + page, ...(cut.content ? [cut.content] : [])];
-        if (next < rows.length) {
+        if (next < total) {
           let saved = '';
           if (truncated) {
             signal?.throwIfAborted();
@@ -312,7 +312,7 @@ export default function gr8rExtension(pi) {
             tempDirs.add(dir);
             const file = join(dir, 'result.txt');
             await writeFile(file, `${heading}\n${result.fullText ?? rows.map(item => item.text).join('\n')}`, { mode: 0o600, signal });
-            saved = `Full output: ${file}.`;
+            saved = `${total > rows.length ? 'Page' : 'Full output'}: ${file}.`;
           }
           const followup = `gr8r(${JSON.stringify({ ...args, offset: next })})`;
           const continuation = !paged ? '' : Buffer.byteLength(followup) <= 1500 ? `Continue with ${followup}.` : `Repeat this gr8r call with offset ${next}.`;
@@ -321,13 +321,13 @@ export default function gr8rExtension(pi) {
         if (result.rev !== undefined) details.rev = result.rev;
         if (paged) {
           details.keys = result.keys ?? [...new Set(shown.map(item => item.key).filter(Boolean))];
-          details.count = result.count ?? rows.length;
+          details.count = result.count ?? total;
         }
         const text = output.join('\n');
         const structuredContent = {
           ...details,
           text,
-          ...(paged && next < rows.length ? { nextOffset: next } : {}),
+          ...(paged && next < total ? { nextOffset: next } : {}),
         };
         return { content: [{ type: 'text', text }], details, structuredContent };
       } catch (err) {
