@@ -1,5 +1,5 @@
 /* =====================================================================
-   QUIRE — core: utils, icons, seed data, store, render loop, events
+   Gr8r Studio: core utilities
    ===================================================================== */
 import { WD, dOff as offsetDate, diffD, formatDateWith, parse, todayDate } from './dates.js';
 import { S, TODAY } from './store.js';

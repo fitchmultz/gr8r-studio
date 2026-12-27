@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringEnum } from '@earendil-works/pi-ai';
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from '@earendil-works/pi-coding-agent';
+import { Gr8rTransports } from '../cli/transports.js';
 import { branchEntries, registerRecovery } from './gr8r-recovery.js';
 import { short, TASK_BODY_FIELDS } from './gr8r-shared.js';
 
@@ -129,12 +130,17 @@ function discovery(pi) {
 
 export default function gr8rExtension(pi) {
   const tempDirs = new Set();
+  const transports = new Gr8rTransports();
   pi.on('session_shutdown', async () => {
-    await Promise.all([...tempDirs].map(dir => rm(dir, { recursive: true, force: true })));
-    tempDirs.clear();
+    try {
+      transports.destroy();
+      await Promise.allSettled([...tempDirs].map(dir => rm(dir, { recursive: true, force: true })));
+    } finally {
+      tempDirs.clear();
+    }
   });
   discovery(pi);
-  registerRecovery(pi);
+  registerRecovery(pi, transports);
   pi.registerTool({
     name: 'gr8r',
     label: 'Gr8r',
@@ -164,7 +170,7 @@ export default function gr8rExtension(pi) {
           if (unexpected) throw new Error(`${unexpected} does not apply to ${action}; omit it or choose another action.`);
         }
         const { runAction } = await import('./gr8r-actions.js');
-        const result = await runAction(args, ctx.sessionManager, signal, record);
+        const result = await runAction(args, ctx.sessionManager, signal, record, transports);
         const { heading, rows = [], paged, linePage } = result;
         const offset = paged ? Math.min(args.offset ?? 0, rows.length) : 0;
         const end = paged ? Math.min(offset + (args.limit ?? (linePage ? DEFAULT_MAX_LINES - 2 : PAGE_SIZE)), rows.length) : rows.length;

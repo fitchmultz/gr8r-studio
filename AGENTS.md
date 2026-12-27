@@ -4,6 +4,8 @@
 
 This fork extends `gr8rstudio/gr8r-studio` with a self-hosted workspace, task claims, GitHub PR syncing, the `gr8r` CLI and a Pi tool. The browser can run standalone; CLI and Pi operations require a server.
 
+Follow the [agent baseline](https://fitchhub.com/standards/agent-baseline.md) for fork-owned additions. Preserve the upstream architecture and JavaScript toolchain.
+
 ## Architecture and code map
 
 - Browser: `src/main.js` boots the app. Follow `src/actions/events.js` → handlers in `src/actions/` → `src/core/store.js`. See `src/pages/home.js`, `inbox.js` and `shipped.js` for work queues and outcomes.

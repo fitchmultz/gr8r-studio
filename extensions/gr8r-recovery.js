@@ -161,7 +161,7 @@ function taskLine(task, rev) {
   return [...parts, `rev ${rev}`].join(' · ');
 }
 
-export function registerRecovery(pi) {
+export function registerRecovery(pi, transports) {
   let sessionId;
   let sessionManager;
   let controller;
@@ -179,7 +179,7 @@ export function registerRecovery(pi) {
       const { Gr8rClient } = await import('../cli/gr8r.js');
       if (signal.aborted || candidates.get(key) !== item) return;
       item.changed = false;
-      const client = new Gr8rClient({ signal, sessionId, agent: null });
+      const client = new Gr8rClient({ signal, sessionId, agent: null, transports });
       const { task, rev } = await client.request('GET', `/tasks/${encodeURIComponent(key)}`);
       if (signal.aborted || candidates.get(key) !== item || item.changed) return;
       if (closed(task) || task.key !== key) discard(key);
