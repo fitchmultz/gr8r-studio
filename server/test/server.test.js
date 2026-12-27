@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -520,6 +521,30 @@ test('rejects a malformed state and preserves existing rows and revision across 
     await srv.close();
   }
 });
+
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  test(`standalone server ends SSE and closes SQLite on ${signal}`, { timeout: 5000, skip: process.platform === 'win32' }, async t => {
+    const dir = sqliteDir(t);
+    const dataFile = path.join(dir, 'state.sqlite');
+    const child = spawn(process.execPath, [fileURLToPath(new URL('../server.js', import.meta.url))], {
+      env: { ...process.env, GR8R_TOKEN: 'secret', HOST: '127.0.0.1', PORT: '0', GR8R_DATA: dataFile, DIST: dir },
+    });
+    const exited = once(child, 'exit');
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await exited;
+    });
+    const [ready] = await once(child.stdout, 'data');
+    const [, port] = /localhost:(\d+)/.exec(String(ready));
+    const events = await fetch(`http://127.0.0.1:${port}/api/events`, { headers: auth });
+    assert.equal(events.status, 200);
+    assert.ok(fs.existsSync(`${dataFile}-wal`));
+    child.kill(signal);
+    assert.deepEqual(await exited, [0, null]);
+    assert.match(await events.text(), /^event: rev/);
+    assert.ok(!fs.existsSync(`${dataFile}-wal`));
+  });
+}
 
 test('late GET /api/events during shutdown returns 503 and lets close() complete', { timeout: 5000 }, async t => {
   const dir = sqliteDir(t);
