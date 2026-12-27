@@ -351,6 +351,31 @@ test('file download rejects unsafe remote names unless an explicit destination i
   assert.equal(fs.readFileSync('chosen.txt', 'utf8'), 'contents');
 });
 
+test('file download stages privately, preserves regular file permissions and respects umask for new files', { skip: process.platform === 'win32' }, async t => {
+  const { download } = await downloadFixture(t);
+  const mask = process.umask(0o027);
+  t.after(() => process.umask(mask));
+  fs.writeFileSync('private.txt', 'original', { mode: 0o600 });
+  fs.writeFileSync('shared.txt', 'original');
+  fs.chmodSync('shared.txt', 0o664);
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (fd, data) => {
+    assert.equal(fs.fstatSync(fd).mode & 0o777, 0o600);
+    write(fd, data);
+  });
+  for (const [file, mode] of [
+    ['private.txt', 0o600],
+    ['shared.txt', 0o664],
+    ['new.txt', 0o640],
+  ]) {
+    await download('remote.txt', '--output', file);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'contents');
+    assert.equal(fs.statSync(file).mode & 0o777, mode);
+  }
+  await download('default.txt');
+  assert.equal(fs.statSync('default.txt').mode & 0o777, 0o640);
+});
+
 test('file download never overwrites by default and replaces explicit destinations atomically', async t => {
   const { download } = await downloadFixture(t);
   await download('report.txt');

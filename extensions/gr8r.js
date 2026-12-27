@@ -132,12 +132,15 @@ export default function gr8rExtension(pi) {
   const tempDirs = new Set();
   const transports = new Gr8rTransports();
   pi.on('session_shutdown', async () => {
+    let removals;
     try {
       transports.destroy();
-      await Promise.allSettled([...tempDirs].map(dir => rm(dir, { recursive: true, force: true })));
+      removals = await Promise.allSettled([...tempDirs].map(dir => rm(dir, { recursive: true, force: true })));
     } finally {
       tempDirs.clear();
     }
+    const errors = removals.filter(result => result.status === 'rejected').map(result => result.reason);
+    if (errors.length) throw new AggregateError(errors, 'Failed to remove temporary Gr8r output');
   });
   discovery(pi);
   registerRecovery(pi, transports);

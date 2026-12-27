@@ -642,13 +642,18 @@ test('native gr8r caps large tool replies and provides the full text and a conti
   // A failed removal must not skip another output or leave stale paths for a later shutdown.
   const second = /Full output: (.+?result\.txt)\./.exec((await call(args)).text)[1];
   const originalRm = rm;
+  const failure = new Error('busy');
   const remove = t.mock.method(fs, 'rm', async (dir, opts) => {
-    if (join(dir, 'result.txt') === saved) throw new Error('busy');
+    if (join(dir, 'result.txt') === saved) throw failure;
     return originalRm(dir, opts);
   });
   syncBuiltinESMExports();
   try {
-    await emit('session_shutdown');
+    await assert.rejects(emit('session_shutdown'), err => {
+      assert.ok(err instanceof AggregateError);
+      assert.deepEqual(err.errors, [failure]);
+      return true;
+    });
     await assert.rejects(readFile(second), { code: 'ENOENT' });
     await emit('session_shutdown');
     assert.equal(remove.mock.callCount(), 2);

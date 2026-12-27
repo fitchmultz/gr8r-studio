@@ -2014,7 +2014,9 @@ export async function runCli(argv, io = {}) {
         return 0;
       }
       try {
-        writeFileAtomic(outPath, buf, { replace: !!opts.output });
+        const existing = opts.output ? fs.lstatSync(outPath, { throwIfNoEntry: false }) : undefined;
+        const finalMode = existing?.isFile() ? existing.mode & 0o777 : 0o666 & ~process.umask();
+        writeFileAtomic(outPath, buf, { mode: 0o600, finalMode, replace: !!opts.output });
       } catch (err) {
         if (err.code === 'EEXIST') throw new Error(`File already exists: ${outPath}. Use --output PATH to choose a destination or replace it.`, { cause: err });
         throw err;
