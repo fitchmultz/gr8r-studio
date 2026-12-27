@@ -18,7 +18,7 @@ function writeExclusive(file, data, { mode, finalMode, preserveGid }) {
     try {
       fs.writeFileSync(fd, data);
       if (finalMode !== undefined) {
-        if (preserveGid !== undefined && !preserveGroup(fd, preserveGid)) finalMode &= ~0o070;
+        if (preserveGid !== undefined && !preserveGroup(fd, preserveGid)) finalMode &= 0o700;
         fs.fchmodSync(fd, finalMode);
       }
     } finally {

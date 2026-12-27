@@ -377,11 +377,10 @@ test('file download stages privately, preserves regular file permissions and res
 });
 
 for (const outcome of ['denied', 'ignored']) {
-  test(`file download clears group permissions when restoring the original group is ${outcome}`, { skip: process.platform === 'win32' }, async t => {
+  test(`file download keeps only owner permissions when restoring the original group is ${outcome}`, { skip: process.platform === 'win32' }, async t => {
     const { download } = await downloadFixture(t);
     const file = 'restricted.txt';
     fs.writeFileSync(file, 'original');
-    fs.chmodSync(file, 0o640);
     const gid = fs.statSync(file).gid + 1;
     const lstat = fs.lstatSync;
     t.mock.method(fs, 'lstatSync', (name, opts) => {
@@ -392,9 +391,12 @@ for (const outcome of ['denied', 'ignored']) {
     const chown = t.mock.method(fs, 'fchownSync', () => {
       if (outcome === 'denied') throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
     });
-    await download('remote.txt', '--output', file);
-    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-    assert.deepEqual(chown.mock.calls[0].arguments.slice(1), [-1, gid]);
+    for (const mode of [0o640, 0o604]) {
+      fs.chmodSync(file, mode);
+      await download('remote.txt', '--output', file);
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+      assert.deepEqual(chown.mock.calls.at(-1).arguments.slice(1), [-1, gid]);
+    }
   });
 }
 
