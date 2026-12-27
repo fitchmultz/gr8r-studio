@@ -760,7 +760,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error('gr8r-server: GR8R_TOKEN is required (the sync bearer token).');
     process.exit(1);
   }
-  const { port, dataFile, distDir } = await startServer({
+  // Remember signals during startup and close only once, even if more arrive during the drain.
+  const { promise: shutdown, resolve: stop } = Promise.withResolvers();
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+  const { server, port, dataFile, distDir, close } = await startServer({
     port: +(process.env.PORT || 4180),
     host: process.env.HOST || '127.0.0.1',
     token: process.env.GR8R_TOKEN,
@@ -768,4 +772,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     distDir: process.env.DIST,
   });
   console.log(`gr8r-server: http://localhost:${port} (state in ${dataFile}, app in ${distDir})`);
+  await shutdown;
+  const draining = close();
+  // Leave time for SQLite to close before Docker's default 10-second stop deadline.
+  const forceClose = setTimeout(() => server.closeAllConnections(), 5000);
+  await draining;
+  clearTimeout(forceClose);
+  process.off('SIGTERM', stop);
+  process.off('SIGINT', stop);
 }
