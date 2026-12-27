@@ -138,13 +138,18 @@ async function startWorkspace(t, appendEntry) {
   return { client, ctx, call, invoke, tool, command, emit, events, server: server.server };
 }
 
-test('Pi cards identify the action and target, then expand the complete result without changing model output', async t => {
+async function cardRenderer(tool) {
   const { initTheme, ToolExecutionComponent } = await import('@earendil-works/pi-coding-agent');
   const { stripTerminalSequences } = await import('@earendil-works/pi-tui');
   initTheme('dark');
-  const { client, invoke, tool } = await startWorkspace(t);
   const card = args => new ToolExecutionComponent(tool.name, 'call', args, { outputPad: 0 }, tool, { requestRender() {} }, process.cwd());
   const render = (component, width = 96) => stripTerminalSequences(component.render(width).join('\n')).trim().replace(/ +\n/g, '\n');
+  return { card, render };
+}
+
+test('Pi cards identify the action and target, then expand the complete result without changing model output', async t => {
+  const { client, invoke, tool } = await startWorkspace(t);
+  const { card, render } = await cardRenderer(tool);
   const keys = ['AA-201'];
   assert.equal(render(card({ action: 'task_view', keys: 'AA-201' })), 'gr8r task_view AA-201');
   assert.equal(render(card({ action: 'subtask_done', keys, targets: ['step'] })), 'gr8r subtask_done AA-201 step');
@@ -174,6 +179,31 @@ test('Pi cards identify the action and target, then expand the complete result w
   const failure = card(batch);
   failure.updateResult(await invoke(batch));
   assert.match(render(failure), /Stopped at AA-999.*\n1 change\(s\) applied: AA-201/);
+});
+
+test('expanded Pi cards show the distinct sanitized mutation text hidden by compact receipts', async t => {
+  const { client, invoke, tool } = await startWorkspace(t);
+  const { card, render } = await cardRenderer(tool);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  await client.request('POST', '/tasks', { project: 'AA', title: 'Release' });
+  const comment = { action: 'comment_add', keys: ['AA-201'] };
+  for (const [args, expected] of [
+    [{ ...comment, text: 'First comment' }, 'First comment'],
+    [{ ...comment, text: 'Second\u0007comment\nNext line' }, 'Second comment\nNext line'],
+    [{ action: 'task_update', keys: comment.keys, description: 'Updated description' }, 'Updated description'],
+    [{ action: 'doc_upsert', project: 'AA', title: 'Guide', body: 'Document contents' }, 'Document contents'],
+  ]) {
+    const view = card(args);
+    const result = await invoke(args);
+    view.updateResult(result);
+    const collapsed = render(view);
+    assert.doesNotMatch(collapsed, /First|Second|Next line|Updated description|Document contents/);
+    assert.match(collapsed, /to expand/);
+    view.setExpanded(true);
+    const expanded = render(view);
+    assert.ok(expanded.includes(expected), expanded);
+    assert.ok(expanded.includes(result.structuredContent.text));
+  }
 });
 
 test('/gr8r lists active claims and in-progress tasks, scopes by project and opens tasks without a model turn', async t => {

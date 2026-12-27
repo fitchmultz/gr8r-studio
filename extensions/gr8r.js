@@ -11,6 +11,7 @@ import { keyPattern, short, TASK_BODY_FIELDS } from './gr8r-shared.js';
 const PAGE_SIZE = 25;
 const taskFields = [...TASK_BODY_FIELDS, 'description'];
 const receiptFields = ['commit', 'pr', 'verified'];
+const mutationLabels = { text: 'Comment', comment: 'Comment', body: 'Document body', description: 'Description', appendDescription: 'Appended description' };
 const paging = ['offset', 'limit'];
 const actionFields = {
   status: [],
@@ -141,7 +142,11 @@ function renderResult(result, { expanded, isPartial }, theme, context) {
       .join('\n'),
   );
   const color = isError ? 'error' : 'toolOutput';
-  if (expanded) return new Text(theme.fg(color, output), 0, 0);
+  const payload = Object.entries(mutationLabels).filter(([field]) => typeof context.args?.[field] === 'string');
+  if (expanded) {
+    const sections = payload.map(([field, label]) => `${theme.fg('muted', `${label}:`)}\n${cleanText(context.args[field]) || '(empty)'}`);
+    return new Text([theme.fg(color, output), ...sections].join('\n\n'), 0, 0);
+  }
 
   const success = !isError && Object.hasOwn(actionFields, result.details?.action);
   const summary = success ? resultSummary(output, result.details, context.args) : output;
@@ -155,7 +160,7 @@ function renderResult(result, { expanded, isPartial }, theme, context) {
     render(width) {
       if (cached?.width === width) return cached.lines;
       const { visualLines, skippedCount } = truncateToVisualLines(text, success ? 2 : 10, width, 0, 'start');
-      const lines = skippedCount || summary !== output ? [...visualLines, ...hint.render(width)] : visualLines;
+      const lines = skippedCount || summary !== output || payload.length ? [...visualLines, ...hint.render(width)] : visualLines;
       cached = { width, lines };
       return lines;
     },
