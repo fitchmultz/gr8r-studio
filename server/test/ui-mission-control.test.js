@@ -23,8 +23,14 @@ import {
   isValidUnderlyingRoute,
   navigatePageRoute,
   parseRouteHash,
+  shouldReplayShellTransition,
   syncRouteHistory,
 } from '../../src/shell/router.js';
+
+test('route and tab transitions replay on identical pages without replaying the shell for overlays', () => {
+  for (const flag of ['route', 'tab', 'tabs']) assert.equal(shouldReplayShellTransition({ [flag]: true }), true);
+  assert.equal(shouldReplayShellTransition({ drawer: true, pop: true, modal: 1 }), false);
+});
 
 function workspace() {
   const data = seed();

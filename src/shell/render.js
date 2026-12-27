@@ -17,6 +17,7 @@ import {
   buildRouteHash as buildHash,
   dismissDrawerInHistory as dismissDrawer,
   navigatePageRoute,
+  shouldReplayShellTransition,
   syncRouteHistory,
 } from './router.js';
 
@@ -145,7 +146,7 @@ export function render() {
   if (shellObserver.takeRecords().length) invalidateShell();
   shellObserver.disconnect();
   const html = renderShell();
-  const replaceShell = html !== shellHtml;
+  const replaceShell = html !== shellHtml || shouldReplayShellTransition(fx);
   if (replaceShell) {
     app.innerHTML = html;
     shellHtml = html;
