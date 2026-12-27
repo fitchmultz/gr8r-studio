@@ -248,7 +248,7 @@ function push() {
     })
     .finally(() => {
       pushPromise = null;
-      if (!getPendingSave()) {
+      if (!getPendingSave() && (pullPromise || S.ui.syncError || eventRev > getRev())) {
         refreshAfterPush = true;
         pull();
       }

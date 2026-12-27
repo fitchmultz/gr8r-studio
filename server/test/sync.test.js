@@ -100,7 +100,7 @@ test('sync retry shares a pending initial upload and keeps its snapshot after a 
   assert.equal(getPendingSave(), pending);
 });
 
-function startOverlappingSync(t, syncError = '') {
+function setupSyncTest(t) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   globalThis.addEventListener = document.addEventListener = () => {};
   t.after(() => {
@@ -108,6 +108,10 @@ function startOverlappingSync(t, syncError = '') {
     delete globalThis.addEventListener;
     delete document.addEventListener;
   });
+}
+
+function startOverlappingSync(t, syncError = '') {
+  setupSyncTest(t);
   const state = createDefaultState();
   adoptSyncedState(8, state);
   S.ui.syncError = syncError;
@@ -142,6 +146,65 @@ test('successful background upload refreshes after an older pull finishes and cl
   assert.equal(requests[2], requests[0] === '/api/state?lite=1' ? '/api/state?lite=1' : '/api/changes?since=9');
   assert.equal(S.ui.syncError, '');
   assert.equal(S.data.tasks[0].title, 'Edited during pull');
+});
+
+test('healthy background save does not trigger an extra pull request', async t => {
+  setupSyncTest(t);
+  const state = createDefaultState();
+  adoptSyncedState(8, state);
+  S.ui.syncError = '';
+  const upload = Promise.withResolvers();
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (path, opts) => {
+    if (path === '/api/events') return new Response(null, { status: 204 });
+    requests.push(path);
+    if (opts.method === 'PATCH') return upload.promise;
+    if (path.startsWith('/api/changes')) return Response.json({ rev: getRev(), noop: true });
+    return Response.json({ rev: getRev(), state });
+  });
+  initSync();
+  await new Promise(resolve => setImmediate(resolve));
+  requests.length = 0;
+  S.data.tasks[0].title = 'Healthy background save';
+  save();
+  t.mock.timers.tick(300);
+  assert.deepEqual(requests, ['/api/workspace?lite=1']);
+  upload.resolve(Response.json({ rev: 9 }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, ['/api/workspace?lite=1']);
+  assert.equal(getPendingSave(), null);
+  assert.equal(getRev(), 9);
+  assert.equal(S.ui.syncError, '');
+});
+
+test('successful background save after a sync error triggers a follow-up pull and clears the error', async t => {
+  setupSyncTest(t);
+  const state = createDefaultState();
+  adoptSyncedState(8, state);
+  S.ui.syncError = '';
+  const upload = Promise.withResolvers();
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (path, opts) => {
+    if (path === '/api/events') return new Response(null, { status: 204 });
+    requests.push(path);
+    if (opts.method === 'PATCH') return upload.promise;
+    if (path === '/api/changes?since=9') return Response.json({ rev: 9, noop: true });
+    if (path.startsWith('/api/changes')) return Response.json({ rev: getRev(), noop: true });
+    return Response.json({ rev: getRev(), state });
+  });
+  initSync();
+  await new Promise(resolve => setImmediate(resolve));
+  requests.length = 0;
+  S.ui.syncError = 'Upload failed';
+  S.data.tasks[0].title = 'Edited after failure';
+  save();
+  t.mock.timers.tick(300);
+  upload.resolve(Response.json({ rev: 9 }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, ['/api/workspace?lite=1', '/api/changes?since=9']);
+  assert.equal(S.ui.syncError, '');
+  assert.equal(getPendingSave(), null);
+  assert.equal(getRev(), 9);
 });
 
 test('sync retry waits for a stale background pull and active upload before checking the new revision', async t => {
