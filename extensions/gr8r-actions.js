@@ -149,8 +149,7 @@ async function executeAction(p, client, record) {
     }
     case 'task_view': {
       const byId = new Map();
-      for (const ref of keys()) {
-        const view = await get(taskPath(ref));
+      for (const view of await client.taskViews(keys())) {
         byId.set(view.task.id, view);
       }
       const views = [...byId.values()];

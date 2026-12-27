@@ -315,20 +315,16 @@ const allTasksOf = (data, actor = data.me) => data.tasks.filter(t => !t.archived
 export const commentsOfTask = (data, tid) => data.comments.filter(c => c.task === tid);
 export const childrenOfTask = (data, tid) => data.tasks.filter(t => !t.archived && t.parent === tid);
 export const isTaskOverdue = (t, today = todayDate()) => !!(t.due && !isClosedStatus(t.status) && diffD(parse(t.due), today) < 0);
-export const openDepsOfTask = (data, t) => (t.deps || []).map(id => findTask(data, id)).filter(d => d && !d.archived && !isClosedStatus(d.status));
+const isOpenDependency = d => d && !d.archived && !isClosedStatus(d.status);
+export const openDepsOfTask = (data, t, tasks) => (t.deps || []).map(id => (tasks ? tasks.get(id) : findTask(data, id))).filter(isOpenDependency);
 export const isTaskBlocked = (data, t) => openDepsOfTask(data, t).length > 0;
 export const isClaimActive = (task, now = Date.now()) => {
   if (!task?.claimedBy) return false;
   const expiresAt = task.claimExpiresAt ?? (typeof task.claimedAt === 'number' ? task.claimedAt + DEFAULT_CLAIM_TTL_MS : 0);
   return expiresAt ? expiresAt > now : true;
 };
-export const isTaskReady = (data, t, now = Date.now()) =>
-  !!t &&
-  !t.archived &&
-  !findProject(data, t.project)?.archived &&
-  (t.status === 'backlog' || t.status === 'todo') &&
-  !isClaimActive(t, now) &&
-  !isTaskBlocked(data, t);
+const readyToClaim = (t, project, now) => !!t && !t.archived && !project?.archived && (t.status === 'backlog' || t.status === 'todo') && !isClaimActive(t, now);
+export const isTaskReady = (data, t, now = Date.now()) => readyToClaim(t, t && findProject(data, t.project), now) && !isTaskBlocked(data, t);
 
 export function projectProgress(data, pid) {
   const active = tasksOfProject(data, pid).filter(t => t.status !== 'canceled');
@@ -619,11 +615,11 @@ function resolveDepIds(data, projectId, deps, creating) {
   }
   return out;
 }
-function activeProjectDeps(data, projectId, deps = [], selfId = null) {
+function activeProjectDeps(data, projectId, deps = [], selfId = null, tasks) {
   const out = [];
   for (const id of deps) {
     if (selfId && id === selfId) continue;
-    const dep = findTask(data, id);
+    const dep = tasks ? tasks.get(id) : findTask(data, id);
     if (dep && !dep.archived && dep.project === projectId && !out.includes(dep.id)) {
       out.push(dep.id);
     }
@@ -662,7 +658,7 @@ function assertAcyclicDeps(data, task) {
 }
 
 function dropDependencyCycles(tasks, previousDeps) {
-  const graph = new Map(tasks.map(t => [t.id, { ...t, deps: [] }]));
+  const graph = new Map(tasks.map(({ id, key, project, archived }) => [id, { id, key, project, archived, deps: [] }]));
   // Keep existing edges ahead of edges from the incoming patch.
   for (const existing of [true, false]) {
     for (const t of tasks) {
@@ -682,16 +678,17 @@ function dropDependencyCycles(tasks, previousDeps) {
   return changed;
 }
 
-export function isDescendantTask(data, candidateId, ancestorId) {
+export function isDescendantTask(data, candidateId, ancestorId, tasks) {
   if (!candidateId || !ancestorId) return false;
   if (candidateId === ancestorId) return true;
   const seen = new Set([ancestorId]);
-  let cur = findTask(data, candidateId);
+  const get = id => (tasks ? tasks.get(id) : findTask(data, id));
+  let cur = get(candidateId);
   while (cur && cur.parent) {
     if (cur.parent === ancestorId) return true;
     if (seen.has(cur.id)) break;
     seen.add(cur.id);
-    cur = findTask(data, cur.parent);
+    cur = get(cur.parent);
   }
   return false;
 }
@@ -710,11 +707,11 @@ function resolveParentId(data, projectId, selfId, rawParent) {
   return pTask.id;
 }
 
-function activeProjectParent(data, projectId, rawParentId, selfId = null) {
+function activeProjectParent(data, projectId, rawParentId, selfId = null, tasks) {
   if (!rawParentId) return null;
-  const pTask = findTask(data, rawParentId);
+  const pTask = tasks ? tasks.get(rawParentId) : findTask(data, rawParentId);
   if (!pTask || pTask.archived || (projectId && pTask.project !== projectId)) return null;
-  if (selfId && isDescendantTask(data, pTask.id, selfId)) return null;
+  if (selfId && isDescendantTask(data, pTask.id, selfId, tasks)) return null;
   return pTask.id;
 }
 
@@ -2024,7 +2021,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
         spawned = createTask(
           data,
           {
-            ...structuredClone(t),
+            ...t,
             id: undefined,
             key: undefined,
             status: 'todo',
@@ -2034,7 +2031,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
             deps: activeProjectDeps(data, t.project, t.deps, t.id),
             parent: activeProjectParent(data, t.project, t.parent, null),
             subtasks: t.subtasks.map(s => ({
-              ...structuredClone(s),
+              ...s,
               id: uid('s'),
               done: false,
               assignee: validMemberId(data, s.assignee),
@@ -2219,7 +2216,7 @@ export function deleteTasks(data, idsOrRefs) {
   const removed = data.tasks.filter(t => set.has(t.id));
   data.tasks = data.tasks.filter(t => !set.has(t.id));
   data.tasks.forEach(t => {
-    t.deps = (t.deps || []).filter(d => !set.has(d));
+    if (!t.deps || t.deps.some(d => set.has(d))) t.deps = (t.deps || []).filter(d => !set.has(d));
     if (t.parent && set.has(t.parent)) t.parent = null;
     if (t.discoveredFrom && set.has(t.discoveredFrom)) t.discoveredFrom = null;
   });
@@ -2408,14 +2405,52 @@ export function toggleReaction(data, commentId, emoji, actor = data.me) {
 }
 
 /* ---------- queries & search ---------- */
-export function formatTaskForApi(data, t, now = Date.now()) {
-  const p = findProject(data, t.project);
-  const parentTask = t.parent ? findTask(data, t.parent) : null;
-  const source = t.discoveredFrom ? findTask(data, t.discoveredFrom) : null;
-  const discoveredFrom = canSeeProject(data, findProject(data, source?.project)) ? source : null;
-  const children = childrenOfTask(data, t.id);
+export function indexById(rows) {
+  const index = new Map();
+  for (const row of rows ?? []) if (!index.has(row.id)) index.set(row.id, row);
+  return index;
+}
+
+// Build reverse links once per list response, in workspace order. Never cache
+// across edits: visibility, claims and links can all change between requests.
+export function taskFormatter(data) {
+  const blocks = new Map();
+  for (const task of data.tasks) {
+    if (task.archived) continue;
+    for (const id of new Set(task.deps || [])) {
+      if (!blocks.has(id)) blocks.set(id, []);
+      blocks.get(id).push(task.key);
+    }
+  }
+  const index = {
+    projects: indexById(data.projects),
+    members: indexById(data.members),
+    tasks: indexById(data.tasks),
+    children: Map.groupBy(
+      data.tasks.filter(t => !t.archived && t.parent),
+      t => t.parent,
+    ),
+    spawned: Map.groupBy(
+      data.tasks.filter(t => t.discoveredFrom),
+      t => t.discoveredFrom,
+    ),
+    comments: Map.groupBy(data.comments ?? [], c => c.task),
+    blocks,
+  };
+  return t => formatTaskForApi(data, t, Date.now(), index);
+}
+
+export function formatTaskForApi(data, t, now = Date.now(), index) {
+  const project = id => (index ? index.projects.get(id) : findProject(data, id));
+  const task = id => (index ? index.tasks.get(id) : findTask(data, id));
+  const p = project(t.project);
+  const parentTask = t.parent ? task(t.parent) : null;
+  const source = t.discoveredFrom ? task(t.discoveredFrom) : null;
+  const discoveredFrom = canSeeProject(data, project(source?.project)) ? source : null;
+  const children = index ? (index.children.get(t.id) ?? []) : childrenOfTask(data, t.id);
   const activeChildren = children.filter(c => c.status !== 'canceled');
-  const openDeps = openDepsOfTask(data, t);
+  const deps = (t.deps || []).map(task);
+  const openDeps = deps.filter(isOpenDependency);
   const description = taskDescription(t);
   const activeClaim = isClaimActive(t, now);
   return {
@@ -2432,25 +2467,27 @@ export function formatTaskForApi(data, t, now = Date.now()) {
     claimExpiresAt: activeClaim ? (t.claimExpiresAt ?? null) : null,
     claimExpired: Boolean(t.claimedBy && !activeClaim),
     blocked: openDeps.length > 0,
-    ready: isTaskReady(data, t, now),
+    ready: readyToClaim(t, p, now) && !openDeps.length,
     openDepKeys: openDeps.map(d => d.key),
     projectKey: p?.key || null,
     projectName: p?.name || null,
     projectArchived: Boolean(p?.archived),
-    assigneeName: findMember(data, t.assignee)?.name || null,
-    depKeys: (t.deps || []).map(id => findTask(data, id)?.key).filter(Boolean),
-    blocksKeys: (data.tasks || []).filter(other => !other.archived && (other.deps || []).includes(t.id)).map(other => other.key),
+    assigneeName: (index ? index.members.get(t.assignee) : findMember(data, t.assignee))?.name || null,
+    depKeys: deps.map(d => d?.key).filter(Boolean),
+    blocksKeys: index
+      ? (index.blocks.get(t.id) ?? [])
+      : data.tasks.filter(other => !other.archived && (other.deps || []).includes(t.id)).map(other => other.key),
     description,
     descMarkdown: description,
     discoveredFrom: discoveredFrom?.id ?? null,
     discoveredFromKey: discoveredFrom?.key ?? null,
-    spawnedTasks: data.tasks
-      .filter(other => other.discoveredFrom === t.id && canSeeProject(data, findProject(data, other.project)))
+    spawnedTasks: (index ? (index.spawned.get(t.id) ?? []) : data.tasks.filter(other => other.discoveredFrom === t.id))
+      .filter(other => canSeeProject(data, project(other.project)))
       .map(({ id, key, title, status }) => ({ id, key, title, status })),
     receipt: t.receipt ?? null,
     subtaskDoneCount: (t.subtasks || []).filter(s => s.done).length,
     subtaskCount: (t.subtasks || []).length,
-    commentCount: commentsOfTask(data, t.id).length,
+    commentCount: index ? (index.comments.get(t.id)?.length ?? 0) : commentsOfTask(data, t.id).length,
   };
 }
 
@@ -2538,7 +2575,8 @@ export function queryTasks(data, filters = {}, opts = {}) {
   }
   const readyFlag = filters.ready === true || (typeof filters.ready === 'string' && ['1', 'true', 'yes'].includes(filters.ready.trim().toLowerCase()));
   if (readyFlag) {
-    out = out.filter(t => isTaskReady(data, t, now));
+    const tasks = indexById(data.tasks);
+    out = out.filter(t => readyToClaim(t, findProject(data, t.project), now) && !openDepsOfTask(data, t, tasks).length);
   }
   if (filters.claimed !== undefined && filters.claimed !== '') {
     const raw = String(filters.claimed).trim();
@@ -2971,11 +3009,12 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
 
   // Pre-rescue tasks, files, and savedViews moved out of a project before deleteProject cascades.
   if (deletedProjIds.size) {
+    const beforeTasks = indexById(d.tasks);
     if (isPlainObject(patch.tasks?.updated)) {
       for (const [tid, tDiff] of Object.entries(patch.tasks.updated)) {
         if (UNSAFE_KEYS.has(tid) || deletedTaskIds.has(tid)) continue;
         const nextPid = tDiff?.fields?.set?.project;
-        const t = findTask(d, tid);
+        const t = beforeTasks.get(tid);
         if (t && deletedProjIds.has(t.project) && willHaveProject(nextPid)) {
           t.project = nextPid;
         }
@@ -2995,7 +3034,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
     if (Array.isArray(d.files)) {
       for (const f of d.files) {
         if (f?.task && deletedProjIds.has(f.project)) {
-          const parentTask = findTask(d, f.task);
+          const parentTask = beforeTasks.get(f.task);
           if (parentTask && !deletedProjIds.has(parentTask.project)) {
             f.project = parentTask.project;
           }
@@ -3005,7 +3044,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
     if (Array.isArray(d.notifs)) {
       for (const n of d.notifs) {
         if (n?.task && deletedProjIds.has(n.project)) {
-          const parentTask = findTask(d, n.task);
+          const parentTask = beforeTasks.get(n.task);
           if (parentTask && !deletedProjIds.has(parentTask.project)) {
             n.project = parentTask.project;
           }
@@ -3073,28 +3112,47 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
     );
   }
 
+  // Index after cascading deletions. Keep the task index in sync with creates
+  // so later comments, files and notifications see exactly the surviving rows.
+  const projects = indexById(d.projects);
+  const members = indexById(d.members);
+  const tasks = indexById(d.tasks);
+
   // 3. Tasks & nested subtasks
   if (patch.tasks !== undefined) {
     if (!isPlainObject(patch.tasks)) throw new DomainError('Invalid tasks patch', 400);
     if (Array.isArray(patch.tasks.deleted) && patch.tasks.deleted.length) {
-      const existingIds = patch.tasks.deleted.filter(id => !!findTask(d, id));
-      if (existingIds.length) deleteTasks(d, existingIds);
+      const existingIds = patch.tasks.deleted.filter(id => tasks.has(id));
+      if (existingIds.length) {
+        deleteTasks(
+          d,
+          existingIds.map(id => tasks.get(id)),
+        );
+        for (const id of existingIds) tasks.delete(id);
+      }
     }
-    const previousDeps = new Map(d.tasks.map(t => [t.id, new Set(t.deps || [])]));
+    const previousDeps = new Map();
+    const keyCounts = new Map();
+    const countKey = (key, delta) => keyCounts.set(key, (keyCounts.get(key) ?? 0) + delta);
+    for (const t of d.tasks) {
+      previousDeps.set(t.id, new Set(t.deps || []));
+      countKey(t.key, 1);
+    }
     if (isPlainObject(patch.tasks.updated)) {
       for (const [tid, tDiff] of Object.entries(patch.tasks.updated)) {
         if (UNSAFE_KEYS.has(tid) || !isPlainObject(tDiff)) continue;
-        const t = findTask(d, tid);
+        const t = tasks.get(tid);
         if (!t) {
           rekeyed = true;
           continue;
         }
         if (tDiff.fields) {
           if (!isPlainObject(tDiff.fields)) throw new DomainError('Invalid task fields patch', 400);
+          countKey(t.key, -1);
           const previousClaim = t.claimedBy;
           const previousPrs = t.prs;
           const nextProjId = tDiff.fields.set?.project;
-          if (nextProjId !== undefined && !findProject(d, nextProjId)) {
+          if (nextProjId !== undefined && !projects.has(nextProjId)) {
             rekeyed = true;
             const clonedFields = structuredClone(tDiff.fields);
             if (isPlainObject(clonedFields.set)) {
@@ -3122,14 +3180,15 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
           const descChanged = tDiff.fields.set?.desc !== undefined || deletedFields.includes('desc');
           const mdChanged = tDiff.fields.set?.descMd !== undefined || deletedFields.includes('descMd');
           if ((descChanged || mdChanged) && reconcileTaskDescription(t, descChanged && tDiff.fields.set?.descMd === undefined)) reconciled = true;
-          const p = findProject(d, t.project);
-          if (p && (!t.key || typeof t.key !== 'string' || !t.key.startsWith(p.key + '-') || d.tasks.some(other => other.id !== t.id && other.key === t.key))) {
+          const p = projects.get(t.project);
+          if (p && (!t.key || typeof t.key !== 'string' || !t.key.startsWith(p.key + '-') || keyCounts.get(t.key))) {
             t.key = nextTaskKey(d, p);
             rekeyed = true;
           } else if (p && typeof t.key === 'string' && t.key.startsWith(p.key + '-')) {
             const num = Number(t.key.slice(p.key.length + 1));
             if (Number.isInteger(num) && num > (p.seq || 200)) p.seq = num;
           }
+          countKey(t.key, 1);
         }
         if (tDiff.subtasks) {
           t.subtasks = applyGenericKeyedList(t.subtasks || [], tDiff.subtasks, {
@@ -3143,15 +3202,15 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
     }
     if (Array.isArray(patch.tasks.created)) {
       for (const raw of patch.tasks.created) {
-        if (!isPlainObject(raw) || typeof raw.id !== 'string' || !raw.id || findTask(d, raw.id)) continue;
-        const p = findProject(d, raw.project);
+        if (!isPlainObject(raw) || typeof raw.id !== 'string' || !raw.id || tasks.has(raw.id)) continue;
+        const p = projects.get(raw.project);
         if (!p) {
           rekeyed = true;
           continue;
         }
         const t = structuredClone(raw);
         t.subtasks = Array.isArray(t.subtasks) ? t.subtasks : [];
-        if (!t.key || typeof t.key !== 'string' || !t.key.startsWith(p.key + '-') || d.tasks.some(other => other.key === t.key)) {
+        if (!t.key || typeof t.key !== 'string' || !t.key.startsWith(p.key + '-') || keyCounts.get(t.key)) {
           t.key = nextTaskKey(d, p);
           rekeyed = true;
         } else if (typeof t.key === 'string' && t.key.startsWith(p.key + '-')) {
@@ -3161,20 +3220,23 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
         if (reconcileTaskDescription(t)) reconciled = true;
         touchProject(d, t.project, t.updated ?? t.created ?? now);
         d.tasks.push(t);
+        tasks.set(t.id, t);
+        countKey(t.key, 1);
       }
     }
     if (Array.isArray(patch.tasks.order)) d.tasks = reorderByIds(d.tasks, patch.tasks.order);
     for (const t of d.tasks) {
       const rawDeps = Array.isArray(t.deps) ? t.deps : [];
-      const nextDeps = activeProjectDeps(d, t.project, rawDeps, t.id);
-      if (!deepEqual(rawDeps, nextDeps)) rekeyed = true;
-      t.deps = nextDeps;
+      const nextDeps = activeProjectDeps(d, t.project, rawDeps, t.id, tasks);
+      if (rawDeps.length !== nextDeps.length) rekeyed = true;
+      if (rawDeps.length !== nextDeps.length || !Array.isArray(t.deps)) t.deps = nextDeps;
       const rawParent = t.parent || null;
-      const nextParent = activeProjectParent(d, t.project, rawParent, t.id);
+      const nextParent = activeProjectParent(d, t.project, rawParent, t.id, tasks);
       if (rawParent !== nextParent) rekeyed = true;
       t.parent = nextParent;
       if (t.discoveredFrom != null) {
-        const source = resolveTask(d, t.discoveredFrom.id ?? t.discoveredFrom)?.id ?? null;
+        const ref = t.discoveredFrom.id ?? t.discoveredFrom;
+        const source = (tasks.get(ref) ?? resolveTask(d, ref))?.id ?? null;
         if (source !== t.discoveredFrom) rekeyed = true;
         t.discoveredFrom = source;
       }
@@ -3184,12 +3246,12 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
 
   // Ensure member references across surviving tasks/projects remain valid if a member was concurrently removed.
   for (const t of d.tasks) {
-    if (t.assignee && !findMember(d, t.assignee)) {
+    if (t.assignee && !members.has(t.assignee)) {
       t.assignee = null;
       rekeyed = true;
     }
     for (const s of t.subtasks || []) {
-      if (s.assignee && !findMember(d, s.assignee)) {
+      if (s.assignee && !members.has(s.assignee)) {
         s.assignee = null;
         rekeyed = true;
       }
@@ -3197,13 +3259,13 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   }
   for (const p of d.projects) {
     if (Array.isArray(p.members)) {
-      const cleanMembers = p.members.filter(id => !!findMember(d, id));
+      const cleanMembers = p.members.filter(id => members.has(id));
       if (cleanMembers.length !== p.members.length) {
         p.members = cleanMembers;
         rekeyed = true;
       }
     }
-    if (p.lead && !findMember(d, p.lead)) {
+    if (p.lead && !members.has(p.lead)) {
       p.lead = d.me;
       if (d.me && Array.isArray(p.members) && !p.members.includes(d.me)) p.members.push(d.me);
       rekeyed = true;
@@ -3228,7 +3290,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
         }
         if (cDiff.fields) {
           applyPlainFields(c, cDiff.fields);
-          const task = findTask(d, c.task);
+          const task = tasks.get(c.task);
           if (task) {
             if (attachMentionedPullRequests(task, c.text)) rekeyed = true;
             touchProject(d, task.project, cDiff.fields.set?.editedAt ?? now);
@@ -3241,7 +3303,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       const existing = new Set((d.comments || []).map(c => c.id));
       for (const raw of patch.comments.created) {
         if (!isPlainObject(raw) || typeof raw.id !== 'string' || !raw.id || existing.has(raw.id)) continue;
-        const task = findTask(d, raw.task);
+        const task = tasks.get(raw.task);
         if (!task) {
           rekeyed = true;
           continue;
@@ -3261,7 +3323,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
     if (key === 'labels') ensureLabels(d);
     if (key === 'teams') ensureTeams(d);
     d[key] = applyGenericKeyedList(d[key], patch[key], {
-      filterCreated: raw => (!raw.project || !!findProject(d, raw.project)) && (!raw.task || !!findTask(d, raw.task)),
+      filterCreated: raw => (!raw.project || projects.has(raw.project)) && (!raw.task || tasks.has(raw.task)),
       onAdjust: () => {
         rekeyed = true;
       },
@@ -3292,12 +3354,12 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
     }
   }
   for (const t of d.tasks) {
-    if ((t.archived || releasesClaim(t.status) || findProject(d, t.project)?.archived) && clearClaim(t)) rekeyed = true;
+    if ((t.archived || releasesClaim(t.status) || projects.get(t.project)?.archived) && clearClaim(t)) rekeyed = true;
   }
   if (Array.isArray(d.files)) {
     const keptFiles = [];
     for (const f of d.files) {
-      if (!f || (f.project && !findProject(d, f.project)) || (f.task && !findTask(d, f.task))) {
+      if (!f || (f.project && !projects.has(f.project)) || (f.task && !tasks.has(f.task))) {
         rekeyed = true;
         continue;
       }
@@ -3306,13 +3368,13 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
         rekeyed = true;
       }
       if (f.task) {
-        const pt = findTask(d, f.task);
+        const pt = tasks.get(f.task);
         if (pt && f.project !== pt.project) {
           f.project = pt.project;
           rekeyed = true;
         }
       }
-      if (f.by && !findMember(d, f.by)) {
+      if (f.by && !members.has(f.by)) {
         f.by = d.me;
         rekeyed = true;
       }
@@ -3324,15 +3386,15 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
     const keptDocs = [];
     const createdDocIds = new Set(Array.isArray(patch.docs?.created) ? patch.docs.created.map(doc => doc?.id) : []);
     for (const doc of d.docs) {
-      if (!doc || !findProject(d, doc.project)) {
+      if (!doc || !projects.has(doc.project)) {
         rekeyed = true;
         continue;
       }
-      if (doc.by && !findMember(d, doc.by)) {
+      if (doc.by && !members.has(doc.by)) {
         doc.by = d.me;
         rekeyed = true;
       }
-      if (doc.updatedBy && !findMember(d, doc.updatedBy)) {
+      if (doc.updatedBy && !members.has(doc.updatedBy)) {
         doc.updatedBy = d.me;
         rekeyed = true;
       }
@@ -3374,18 +3436,18 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   if (Array.isArray(d.notifs)) {
     const kept = [];
     for (const n of d.notifs) {
-      if (!n || (n.task && !findTask(d, n.task)) || (n.project && !findProject(d, n.project))) {
+      if (!n || (n.task && !tasks.has(n.task)) || (n.project && !projects.has(n.project))) {
         rekeyed = true;
         continue;
       }
       if (n.task) {
-        const pt = findTask(d, n.task);
+        const pt = tasks.get(n.task);
         if (pt && n.project !== pt.project) {
           n.project = pt.project;
           rekeyed = true;
         }
       }
-      if (n.by && !findMember(d, n.by)) {
+      if (n.by && !members.has(n.by)) {
         n.by = null;
         rekeyed = true;
       }
@@ -3429,7 +3491,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   if (patch.ws) d.ws = applyObjectMap(d.ws, patch.ws);
   if (patch.notifPrefs) d.notifPrefs = applyObjectMap(d.notifPrefs, patch.notifPrefs);
   if (patch.me !== undefined) {
-    if (findMember(d, patch.me)) d.me = patch.me;
+    if (members.has(patch.me)) d.me = patch.me;
     else rekeyed = true;
   }
   if (Array.isArray(patch.recentSearches)) d.recentSearches = structuredClone(patch.recentSearches);

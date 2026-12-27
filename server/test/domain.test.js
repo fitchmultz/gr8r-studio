@@ -33,6 +33,7 @@ import {
   formatDocForApi,
   formatProjectForApi,
   formatTaskForApi,
+  taskFormatter,
   isClaimActive,
   isTaskBlocked,
   isTaskOverdue,
@@ -2165,5 +2166,25 @@ test('htmlToMarkdown preserves literal block-marker paragraphs and sortProjects 
   assert.deepEqual(
     sorted.map(p => p.id),
     [pNew.id, pOld.id],
+  );
+});
+
+test('indexed task responses match single-task formatting, including archived links and private projects', () => {
+  const { data } = createDefaultState();
+  const [parent, child, archived] = data.tasks;
+  child.parent = parent.id;
+  child.deps = [parent.id, 'missing', parent.id];
+  child.discoveredFrom = parent.id;
+  archived.archived = true;
+  archived.parent = parent.id;
+  archived.deps = [parent.id];
+  archived.discoveredFrom = parent.id;
+  data.comments.push({ id: 'one', task: parent.id }, { id: 'two', task: child.id });
+  data.projects.push({ id: 'hidden', private: true, members: [] });
+  data.tasks.push({ id: 'other', project: 'hidden', discoveredFrom: parent.id, title: 'Private' });
+  const indexed = taskFormatter(data);
+  assert.deepEqual(
+    data.tasks.map(indexed),
+    data.tasks.map(task => formatTaskForApi(data, task)),
   );
 });

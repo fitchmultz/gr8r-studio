@@ -144,6 +144,9 @@ export function syncRouteHistory(ui, data, { replace = false, pageChanged = fals
   ui.drawerHistoryDepth = depth;
 }
 
+// Consecutive navigations can request the same one-shot CSS animation.
+export const shouldReplayShellTransition = fx => Boolean(fx.route || fx.tab || fx.tabs);
+
 export function navigatePageRoute(ui, data, route, params, { mobile, changed }) {
   ui.route = route;
   ui.params = params;

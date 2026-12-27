@@ -60,6 +60,29 @@ async function startEndpoint(t, handler) {
   return { url: `http://127.0.0.1:${server.address().port}`, env: { GR8R_CONFIG: '/dev/null' }, transports };
 }
 
+test('task views overlap, retain argument order and stop at the first error without waiting for later keys', { timeout: 5000 }, async t => {
+  const pending = new Map();
+  const disconnected = Promise.withResolvers();
+  const options = await startEndpoint(t, (req, res) => {
+    const key = req.url.split('/').at(-1);
+    pending.set(key, res);
+    if (key === 'hang') res.on('close', disconnected.resolve);
+    if (pending.has('a') && pending.has('b')) {
+      pending.get('b').end('{"rev":2}');
+      pending.get('a').end('{"rev":1}');
+      pending.clear();
+    }
+    if (pending.has('first') && pending.has('second') && pending.has('hang')) {
+      pending.get('second').writeHead(404).end('{"error":"second"}');
+      pending.get('first').writeHead(404).end('{"error":"first"}');
+    }
+  });
+  using client = new Gr8rClient({ ...options, token: 'test' });
+  assert.deepEqual(await client.taskViews(['a', 'b']), [{ rev: 1 }, { rev: 2 }]);
+  await assert.rejects(client.taskViews(['first', 'second', 'hang', '\ud800']), { status: 404, message: 'first' });
+  await disconnected.promise;
+});
+
 test('clients share a connection and bootstrap per route, preserving agent and explicit token isolation', async t => {
   const seen = [];
   const sockets = new Set();
@@ -161,6 +184,34 @@ test('concurrent Tailscale callers switch routes together and only cache bootstr
   assert.equal(recovered.transport, direct);
   await get(recovered);
   assert.equal(direct.tokens.get('').token, 'proxy-only');
+});
+
+test('task views share one proxy probe and retry late direct failures on the selected route', { timeout: 5000 }, async t => {
+  const switched = Promise.withResolvers();
+  const proxy = await startEndpoint(t, (req, res) => {
+    switched.resolve();
+    res.end(JSON.stringify({ key: req.url.split('/').at(-1) }));
+  });
+  const options = { ...proxy, url: 'http://workspace.test.ts.net', token: 'explicit' };
+  using client = new Gr8rClient(options);
+  using proxied = new Gr8rClient({ ...options, proxy: 'http://127.0.0.1:1055' });
+  const connect = net.connect;
+  const port = Number(new URL(proxy.url).port);
+  const probes = t.mock.method(net, 'connect', opts => {
+    assert.equal(opts.port, 1055);
+    return connect({ ...opts, port });
+  });
+  t.mock.method(proxied.transport.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
+  let attempts = 0;
+  t.mock.method(client.transport.agent, 'createConnection', (_, callback) => {
+    const fail = () => callback(Object.assign(new Error('no direct route'), { code: 'ENOTFOUND' }));
+    if (++attempts === 3) switched.promise.then(fail);
+    else queueMicrotask(fail);
+  });
+  const views = await Promise.all([client.taskViews(['a', 'b']), client.taskViews(['c'])]);
+  assert.deepEqual(views, [[{ key: 'a' }, { key: 'b' }], [{ key: 'c' }]]);
+  assert.equal(attempts, 3);
+  assert.equal(probes.mock.callCount(), 1);
 });
 
 test('concurrent clients refresh once on rotation, including blobs, and stop after a second rejection', async t => {
