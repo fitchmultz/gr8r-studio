@@ -310,8 +310,8 @@ export const visibleProjectsOf = (data, actor = data.me) =>
     .map(id => findProject(data, id))
     .filter(Boolean)
     .filter(p => !p.archived && canSeeProject(data, p, actor));
-export const tasksOfProject = (data, pid) => data.tasks.filter(t => t.project === pid && !t.archived);
-export const allTasksOf = (data, actor = data.me) => data.tasks.filter(t => !t.archived && canSeeProject(data, findProject(data, t.project), actor));
+const tasksOfProject = (data, pid) => data.tasks.filter(t => t.project === pid && !t.archived);
+const allTasksOf = (data, actor = data.me) => data.tasks.filter(t => !t.archived && canSeeProject(data, findProject(data, t.project), actor));
 export const commentsOfTask = (data, tid) => data.comments.filter(c => c.task === tid);
 export const childrenOfTask = (data, tid) => data.tasks.filter(t => !t.archived && t.parent === tid);
 export const isTaskOverdue = (t, today = todayDate()) => !!(t.due && !isClosedStatus(t.status) && diffD(parse(t.due), today) < 0);
@@ -347,7 +347,7 @@ export function ensureLabels(data) {
 }
 
 const RESERVED_LABEL_IDS = new Set(['none', 'null', 'clear', 'all']);
-export function slugifyLabelId(raw) {
+function slugifyLabelId(raw) {
   return String(raw ?? '')
     .trim()
     .toLowerCase()
@@ -374,7 +374,7 @@ export function resolveLabel(data, ref) {
   return list.find(l => l.id.toLowerCase() === q) || list.find(l => l.name.toLowerCase() === q) || null;
 }
 
-export function requireLabel(data, ref) {
+function requireLabel(data, ref) {
   const lbl = resolveLabel(data, ref);
   if (!lbl) throw new DomainError(`Label not found: ${ref}`, 404);
   return lbl;
@@ -412,7 +412,7 @@ export function updateLabel(data, ref, patch = {}) {
   return lbl;
 }
 
-export function scrubLabelFiltersInList(filters, validLabelIds) {
+function scrubLabelFiltersInList(filters, validLabelIds) {
   if (!Array.isArray(filters)) return { filters, changed: false };
   let changed = false;
   const out = [];
@@ -431,7 +431,7 @@ export function scrubLabelFiltersInList(filters, validLabelIds) {
   return { filters: changed ? out : filters, changed };
 }
 
-export function scrubViewsLabelFilters(viewsMap, validLabelIds) {
+function scrubViewsLabelFilters(viewsMap, validLabelIds) {
   if (!viewsMap || typeof viewsMap !== 'object' || Array.isArray(viewsMap)) return false;
   let changed = false;
   for (const v of Object.values(viewsMap)) {
@@ -555,7 +555,7 @@ export function resolveSubtask(task, ref) {
   return task.subtasks.find(x => x.id === s) || null;
 }
 
-export function requireSubtask(task, ref) {
+function requireSubtask(task, ref) {
   const sub = resolveSubtask(task, ref);
   if (!sub) throw new DomainError(`Subtask not found: ${ref}`, 404);
   return sub;
@@ -791,7 +791,7 @@ function setClaim(task, agent, now, sessionId, expiresAt = now + DEFAULT_CLAIM_T
 }
 
 /* ---------- live inbox & notifications ---------- */
-export const NOTIF_TYPES = ['blocker', 'mention', 'assign', 'comment', 'update'];
+const NOTIF_TYPES = ['blocker', 'mention', 'assign', 'comment', 'update'];
 
 export function mentionsWorkspaceOwner(data, rawText) {
   const np = data.notifPrefs || {};
@@ -991,7 +991,7 @@ export function logActivity(data, verb, task = null, extra = '', opts = {}) {
 }
 
 /* ---------- projects ---------- */
-export function makeProjectKey(data, name, preferredKey) {
+function makeProjectKey(data, name, preferredKey) {
   if (preferredKey) {
     const clean = String(preferredKey)
       .trim()
@@ -1316,7 +1316,7 @@ function normalizedDocSlug(raw) {
   return UNSAFE_OBJECT_IDS.has(base) ? `doc-${base}` : base;
 }
 
-export function slugifyDocSlug(raw) {
+function slugifyDocSlug(raw) {
   return normalizedDocSlug(raw) || 'doc';
 }
 
@@ -1349,7 +1349,7 @@ function resolveDocBodyInput(fields) {
   return undefined;
 }
 
-export function resolveDoc(data, ref, projectRef = null, { slugOnly = false } = {}) {
+function resolveDoc(data, ref, projectRef = null, { slugOnly = false } = {}) {
   if (!ref) return null;
   const docs = data.docs || [];
   const projFilter = projectRef ? requireProject(data, projectRef).id : null;
@@ -1592,7 +1592,7 @@ export function duplicateProject(data, projectOrRef, opts = {}) {
 }
 
 /* ---------- tasks ---------- */
-export function nextTaskKey(data, project) {
+function nextTaskKey(data, project) {
   const prefix = project.key + '-';
   let maxSeq = project.seq || 200;
   for (const t of data.tasks) {
@@ -1628,7 +1628,7 @@ function normalizeTaskPrLinks(raw) {
   return Array.isArray(raw) ? raw.map(normalizeTaskPrLink).filter(Boolean) : [];
 }
 
-export function normalizeTaskPrLink(raw) {
+function normalizeTaskPrLink(raw) {
   if (typeof raw?.repo !== 'string' || !['string', 'number'].includes(typeof raw.number)) return null;
   const repo = raw.repo.trim();
   const number = Number(raw.number);
@@ -3469,7 +3469,7 @@ function parseStackPart(title) {
   return { index, total };
 }
 
-export function normalizeIncomingPullRequest(raw) {
+function normalizeIncomingPullRequest(raw) {
   if (!isPlainObject(raw)) throw new DomainError('Pull request payload must be an object', 400);
   const pr = isPlainObject(raw.pull_request) ? raw.pull_request : raw;
   const repo = String(

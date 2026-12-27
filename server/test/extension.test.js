@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
+import fs from 'node:fs/promises';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { Gr8rClient, runCli } from '../../cli/gr8r.js';
@@ -131,8 +133,21 @@ async function startWorkspace(t, appendEntry) {
     assert.equal(result.isError, undefined, result.content[0].text);
     return { text: result.content[0].text, details: result.details, structuredContent: result.structuredContent };
   };
-  return { client, ctx, call, invoke, tool, emit, events };
+  return { client, ctx, call, invoke, tool, emit, events, server: server.server };
 }
+
+test('session shutdown closes Pi keep-alive connections without closing other clients', { timeout: 2000 }, async t => {
+  const { client, server, call, emit } = await startWorkspace(t);
+  const connected = once(server, 'connection');
+  await call({ action: 'status' });
+  const [socket] = await connected;
+  const closed = once(socket, 'close');
+  await client.request('GET', '/workspace');
+  const [other] = Object.values(client.transport.agent.freeSockets).flat();
+  await emit('session_shutdown');
+  await closed;
+  assert.equal(other.destroyed, false);
+});
 
 test('native gr8r runs workspace actions against the server and attributes changes to the current Pi session', async t => {
   const { client, ctx, call, invoke } = await startWorkspace(t);
@@ -610,7 +625,7 @@ test('native gr8r cancels before sending, aborts an in-flight HTTP request, and 
 });
 
 test('native gr8r caps large tool replies and provides the full text and a continuation', async t => {
-  const { client, call } = await startWorkspace(t);
+  const { client, call, emit } = await startWorkspace(t);
   await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
   const body = '🧪'.repeat(17000);
   await client.request('POST', '/docs', { project: 'AA', title: 'Long line', bodyMarkdown: body });
@@ -623,6 +638,30 @@ test('native gr8r caps large tool replies and provides the full text and a conti
   const offset = Number(/"offset":(\d+)/.exec(result.text)[1]);
   assert.ok(offset > 0);
   assert.match((await call({ ...args, offset })).text, /\[2-3 of 3\]/);
+
+  // A failed removal must not skip another output or leave stale paths for a later shutdown.
+  const second = /Full output: (.+?result\.txt)\./.exec((await call(args)).text)[1];
+  const originalRm = rm;
+  const failure = new Error('busy');
+  const remove = t.mock.method(fs, 'rm', async (dir, opts) => {
+    if (join(dir, 'result.txt') === saved) throw failure;
+    return originalRm(dir, opts);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(emit('session_shutdown'), err => {
+      assert.ok(err instanceof AggregateError);
+      assert.deepEqual(err.errors, [failure]);
+      return true;
+    });
+    await assert.rejects(readFile(second), { code: 'ENOENT' });
+    await emit('session_shutdown');
+    assert.equal(remove.mock.callCount(), 2);
+  } finally {
+    remove.mock.restore();
+    syncBuiltinESMExports();
+    await rm(dirname(saved), { recursive: true, force: true });
+  }
 });
 
 test('ensureDiscovery requests deferred images when inspecting the session branch', async () => {

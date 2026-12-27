@@ -14,7 +14,7 @@ import { startServer } from '../server.js';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { applyWorkspacePatch, createDefaultState, createProject, deleteTasks, diffWorkspacePatch, applyTaskPatch, createTask } from '../../src/core/domain.js';
-import { SqliteWorkspaceStore, liteState } from '../store-sqlite.js';
+import { SqliteWorkspaceStore, WORKSPACE_TABLES, liteState } from '../store-sqlite.js';
 import {
   S,
   adoptDeltas,
@@ -513,6 +513,12 @@ test('rejects a malformed state and preserves existing rows and revision across 
     const badFiles = structuredClone(before.state);
     badFiles.data.files = 'not-an-array';
     assert.equal((await postSync({ baseRev: before.rev, state: badFiles })).status, 400);
+    for (const table of WORKSPACE_TABLES) {
+      for (const row of [null, {}, [], { id: 1 }, { id: '' }, { id: '  ' }]) {
+        const data = { tasks: [], [table]: [row] };
+        assert.equal((await postSync({ baseRev: before.rev, state: { data } })).status, 400, JSON.stringify(data));
+      }
+    }
     assert.deepEqual(await (await fetch(base + '/api/state', { headers: auth })).json(), before);
     await srv.close();
     srv = await startServer({ token: 'secret', dataFile, distDir: tmp });
@@ -520,6 +526,37 @@ test('rejects a malformed state and preserves existing rows and revision across 
   } finally {
     await srv.close();
   }
+});
+
+for (const code of ['ERR_SOCKET_BAD_PORT', 'EADDRINUSE']) {
+  test(`listen failure rejects and closes SQLite on ${code}`, { timeout: 3000 }, async t => {
+    const port = code === 'EADDRINUSE' ? (await withServer(t)).port : -1;
+    const dataFile = path.join(sqliteDir(t), 'state.sqlite');
+    await assert.rejects(startServer({ token: 'secret', port, dataFile }), { code });
+    assert.ok(fs.existsSync(dataFile));
+    assert.ok(!fs.existsSync(`${dataFile}-wal`));
+  });
+}
+
+test('concurrent and repeated close calls share a single SQLite shutdown', async t => {
+  const srv = await startServer({ token: 'secret', dataFile: path.join(sqliteDir(t), 'state.sqlite') });
+  const closing = srv.close();
+  assert.equal(srv.close(), closing);
+  await closing;
+  assert.equal(srv.close(), closing);
+  assert.ok(!fs.existsSync(`${srv.dataFile}-wal`));
+});
+
+test('embedded server shutdown bounds the drain of an unfinished POST', { timeout: 8000 }, async t => {
+  const srv = await startServer({ token: 'secret', dataFile: path.join(sqliteDir(t), 'state.sqlite') });
+  const req = http.request(`http://127.0.0.1:${srv.port}/api/sync`, { method: 'POST', headers: { ...auth, Expect: '100-continue', 'Content-Length': 2 } });
+  t.after(() => req.destroy());
+  const disconnected = once(req, 'error');
+  req.write('{');
+  await once(req, 'continue');
+  await srv.close();
+  assert.equal((await disconnected)[0].code, 'ECONNRESET');
+  assert.ok(!fs.existsSync(`${srv.dataFile}-wal`));
 });
 
 async function startStandaloneServer(t) {
@@ -617,17 +654,23 @@ test('keeps state across a restart', async t => {
 });
 
 test('serves the built app with a hash-routing fallback', async t => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-static-'));
-  fs.mkdirSync(path.join(tmp, 'assets'));
+  const root = sqliteDir(t);
+  const tmp = path.join(root, 'dist');
+  fs.mkdirSync(path.join(tmp, 'assets'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'dist-evil'));
+  fs.writeFileSync(path.join(root, 'dist-evil', 'x.txt'), 'outside');
   fs.writeFileSync(path.join(tmp, 'index.html'), '<!doctype html><title>gr8r</title>');
   fs.writeFileSync(path.join(tmp, 'assets', 'app.js'), 'console.log(1)');
   const { base } = await withServer(t, { distDir: tmp });
   const index = await fetch(base + '/');
+  assert.equal(index.status, 200);
   assert.match(await index.text(), /gr8r/);
   const asset = await fetch(base + '/assets/app.js');
+  assert.equal(asset.status, 200);
   assert.equal(asset.headers.get('content-type'), 'text/javascript; charset=utf-8');
   const fallback = await fetch(base + '/anything/else');
   assert.match(await fallback.text(), /gr8r/);
+  assert.equal((await fetch(base + '/%2e%2e%2fdist-evil/x.txt')).status, 403);
 });
 
 test('a malformed request path gets 400 and the server keeps serving', async t => {
@@ -1339,6 +1382,51 @@ test('POST /api/github/pull-requests and HMAC POST /api/webhooks/github link PRs
   ).json();
   assert.equal(repeatRes.changed, false);
   assert.equal(repeatRes.rev, revAfterOpen);
+});
+
+test('blob MIME validation covers uploads, stored metadata and duplicate uploads', async t => {
+  const { base, tmp } = await withServer(t);
+  const upload = type => fetch(`${base}/api/blobs`, { method: 'POST', headers: { ...auth, 'content-type': type }, body: 'hello' }).then(res => res.json());
+  const { blobId, mime } = await upload('invalid type');
+  const metadata = path.join(tmp, 'blobs', `${blobId}.json`);
+  const read = () => JSON.parse(fs.readFileSync(metadata, 'utf8'));
+  assert.equal(mime, 'application/octet-stream');
+  assert.equal(read().mime, mime);
+  fs.writeFileSync(metadata, JSON.stringify({ ...read(), mime: 'text/plain;\r\ncharset=utf-8' }));
+  const get = await fetch(`${base}/api/blobs/${blobId}`, { headers: auth });
+  assert.equal(get.status, 200);
+  assert.equal(get.headers.get('content-type'), mime);
+  await upload('text/plain; charset=utf-8');
+  assert.equal(read().mime, 'text/plain; charset=utf-8');
+});
+
+for (const file of ['blob', 'metadata']) {
+  test(`a failed ${file} rename leaves no temporary files`, async t => {
+    const { base, tmp } = await withServer(t);
+    const dir = path.join(tmp, 'blobs');
+    const rename = fs.renameSync;
+    t.mock.method(fs, 'renameSync', (src, dest) => {
+      if (dest.endsWith('.json') === (file === 'metadata')) throw new Error('rename failed');
+      rename(src, dest);
+    });
+    const response = await fetch(`${base}/api/blobs`, { method: 'POST', headers: auth, body: 'hello' });
+    assert.equal(response.status, 500);
+    assert.deepEqual(
+      fs.readdirSync(dir).filter(name => name.endsWith('.tmp')),
+      [],
+    );
+  });
+}
+
+test('startup sweeps abandoned blob and metadata temporary files', async t => {
+  const root = sqliteDir(t);
+  const dir = path.join(root, 'blobs');
+  fs.mkdirSync(dir);
+  fs.mkdirSync(path.join(dir, 'keep.tmp'));
+  for (const name of ['blob.tmp', 'blob.json.123.456.tmp', 'keep.json']) fs.writeFileSync(path.join(dir, name), '');
+  const srv = await startServer({ token: 'secret', dataFile: path.join(root, 'state.sqlite') });
+  await srv.close();
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['keep.json', 'keep.tmp']);
 });
 
 test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, and attachment disposition for unsafe types', async t => {

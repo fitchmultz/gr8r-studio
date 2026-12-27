@@ -16,6 +16,7 @@ import { createGzip, createBrotliCompress } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DomainError, formatTaskForApi, syncGitHubPullRequests } from '../src/core/domain.js';
 import { handleDomainApi } from './api.js';
+import { writeFileAtomic } from './atomic-file.js';
 import { blobRefCounts, sanitizeStateBlobs } from './blobs.js';
 import { liteState, SqliteWorkspaceStore, WORKSPACE_TABLES } from './store-sqlite.js';
 
@@ -165,6 +166,16 @@ function responseEncoding(header = '') {
   return ['gzip', 'br'].filter(k => weight(k) > 0).sort((a, b) => weight(b) - weight(a))[0];
 }
 
+function safeMime(value) {
+  if (typeof value !== 'string') return '';
+  const mime = value.trim();
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;[ \t]*charset=[a-z0-9._-]+)?$/i.test(mime) ? mime : '';
+}
+
+function validSyncRow(row) {
+  return row !== null && Object.getPrototypeOf(row) === Object.prototype && typeof row.id === 'string' && row.id.trim() !== '';
+}
+
 function verifyGitHubSignature(rawBuf, sigHeader, secret) {
   if (!secret || typeof sigHeader !== 'string' || !/^sha256=[0-9a-f]{64}$/i.test(sigHeader)) return false;
   const expected = createHmac('sha256', secret).update(rawBuf).digest();
@@ -208,16 +219,18 @@ export function startServer({
   };
   const DATA = dataFile || path.join(HERE, 'data', 'state.sqlite');
   const BLOBS_DIR = path.join(path.dirname(DATA), 'blobs');
-  const DIST = distDir || path.join(HERE, '..', 'dist');
+  const DIST = path.resolve(distDir || path.join(HERE, '..', 'dist'));
   const sqliteStore = new SqliteWorkspaceStore(DATA);
   let store = sqliteStore.read();
   const subscribers = new Set();
   const sweepTimers = new Set();
-  let closing = false;
+  let closing;
 
   const readBlobMeta = blobId => {
     try {
-      return JSON.parse(fs.readFileSync(path.join(BLOBS_DIR, `${blobId}.json`), 'utf8'));
+      const meta = JSON.parse(fs.readFileSync(path.join(BLOBS_DIR, `${blobId}.json`), 'utf8'));
+      meta.mime = safeMime(meta.mime);
+      return meta;
     } catch {
       return null;
     }
@@ -241,9 +254,7 @@ export function startServer({
   const writeBlobMeta = (blobId, meta) => {
     const dest = path.join(BLOBS_DIR, blobId);
     if (!fs.existsSync(dest)) return;
-    const tmp = `${dest}.json.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(meta));
-    fs.renameSync(tmp, `${dest}.json`);
+    writeFileAtomic(`${dest}.json`, JSON.stringify(meta));
   };
   const unlinkBlob = blobId => {
     try {
@@ -267,7 +278,13 @@ export function startServer({
   function sweepPendingBlobs(now = Date.now(), { sweepAllUnreferenced = false, armTimers = false } = {}) {
     if (!fs.existsSync(BLOBS_DIR)) return;
     const refCounts = blobRefCounts(store.state?.data);
-    for (const entry of fs.readdirSync(BLOBS_DIR)) {
+    for (const file of fs.readdirSync(BLOBS_DIR, { withFileTypes: true })) {
+      if (!file.isFile()) continue;
+      const entry = file.name;
+      if (entry.endsWith('.tmp')) {
+        fs.rmSync(path.join(BLOBS_DIR, entry), { force: true });
+        continue;
+      }
       if (!/^[0-9a-f]{64}$/.test(entry) || refCounts.has(entry)) continue;
       const meta = readBlobMeta(entry);
       let liveLeases = Array.isArray(meta?.leases) ? meta.leases.filter(exp => exp > now) : [];
@@ -442,12 +459,7 @@ export function startServer({
       if (!/^[0-9a-f]{64}$/.test(blobId)) return send(res, 400, { error: 'invalid blob id' });
       const blobPath = path.join(BLOBS_DIR, blobId);
       if (!fs.existsSync(blobPath)) return send(res, 404, { error: 'blob not found' });
-      let meta = {};
-      try {
-        meta = JSON.parse(fs.readFileSync(blobPath + '.json', 'utf8'));
-      } catch {
-        /* optional metadata */
-      }
+      const meta = readBlobMeta(blobId) || {};
       if (meta.deletedUntil) {
         const now = Date.now();
         const hasUploadLease = Array.isArray(meta.leases) && meta.leases.some(exp => exp > now);
@@ -455,9 +467,7 @@ export function startServer({
           return send(res, 404, { error: 'blob not found' });
         }
       }
-      const requestedMime = String(url.searchParams.get('mime') || '').trim();
-      const validRequestedMime = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;\s*charset=[a-z0-9._-]+)?$/i.test(requestedMime) ? requestedMime : '';
-      const effectiveMime = validRequestedMime || meta.mime || 'application/octet-stream';
+      const effectiveMime = safeMime(url.searchParams.get('mime')) || meta.mime || 'application/octet-stream';
       const rawMime = String(effectiveMime).split(';')[0].trim().toLowerCase();
       const forceDownload = url.searchParams.get('download') === '1' || !SAFE_INLINE_BLOB_MIMES.has(rawMime);
       const effectiveName =
@@ -548,17 +558,13 @@ export function startServer({
         }
       }
       const name = (rawName || url.searchParams.get('name') || 'attachment.bin').replace(/[/\\]/g, '_').trim();
-      const hdrType = String(req.headers['content-type'] || '').trim();
+      const hdrType = safeMime(req.headers['content-type']);
       const extMime = EXT_BLOB_MIMES[path.extname(name).toLowerCase()];
       const mime = !hdrType || hdrType === 'application/octet-stream' ? extMime || 'application/octet-stream' : hdrType;
       const blobId = createHash('sha256').update(buf).digest('hex');
       fs.mkdirSync(BLOBS_DIR, { recursive: true });
       const dest = path.join(BLOBS_DIR, blobId);
-      if (!fs.existsSync(dest)) {
-        const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
-        fs.writeFileSync(tmp, buf);
-        fs.renameSync(tmp, dest);
-      }
+      if (!fs.existsSync(dest)) writeFileAtomic(dest, buf);
       const now = Date.now();
       const refCounts = blobRefCounts(store.state?.data);
       const prevMeta = readBlobMeta(blobId);
@@ -666,7 +672,10 @@ export function startServer({
         !state.data ||
         typeof state.data !== 'object' ||
         !Array.isArray(state.data.tasks) ||
-        WORKSPACE_TABLES.some(table => state.data[table] !== undefined && !Array.isArray(state.data[table]))
+        WORKSPACE_TABLES.some(table => {
+          const rows = state.data[table];
+          return rows !== undefined && (!Array.isArray(rows) || !rows.every(validSyncRow));
+        })
       ) {
         return send(res, 400, { error: 'invalid state' });
       }
@@ -696,8 +705,8 @@ export function startServer({
   }
 
   function serveStatic(res, url) {
-    let p = path.normalize(path.join(DIST, decodeURIComponent(url.pathname)));
-    if (!p.startsWith(DIST)) return send(res, 403, { error: 'forbidden' });
+    const p = path.join(DIST, decodeURIComponent(url.pathname));
+    if (p !== DIST && !p.startsWith(DIST + path.sep)) return send(res, 403, { error: 'forbidden' });
     if (fs.existsSync(p) && fs.statSync(p).isFile()) {
       return send(res, 200, fs.readFileSync(p), MIME[path.extname(p)] || 'application/octet-stream', {
         'cache-control': url.pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-store',
@@ -730,27 +739,35 @@ export function startServer({
     }
   });
 
-  return new Promise(resolve => {
-    server.listen(port, host, () =>
-      resolve({
-        server,
-        port: server.address().port,
-        dataFile: DATA,
-        distDir: DIST,
-        close: () =>
-          new Promise(done => {
-            closing = true;
-            for (const tm of sweepTimers) clearTimeout(tm);
-            sweepTimers.clear();
-            for (const sub of subscribers) sub.end();
-            subscribers.clear();
-            server.close(() => {
-              sqliteStore.close();
-              done();
-            });
-          }),
-      }),
-    );
+  function dispose() {
+    for (const tm of sweepTimers) clearTimeout(tm);
+    sweepTimers.clear();
+    sqliteStore.close();
+  }
+
+  function close() {
+    closing ??= new Promise(done => {
+      for (const sub of subscribers) sub.end();
+      subscribers.clear();
+      // Leave time for SQLite to close before Docker's default 10-second stop deadline.
+      const forceClose = setTimeout(() => server.closeAllConnections(), 5000);
+      server.close(() => {
+        clearTimeout(forceClose);
+        done();
+      });
+    }).then(dispose);
+    return closing;
+  }
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => {
+      server.off('error', reject);
+      resolve({ server, port: server.address().port, dataFile: DATA, distDir: DIST, close });
+    });
+  }).catch(err => {
+    dispose();
+    throw err;
   });
 }
 
@@ -764,7 +781,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const { promise: shutdown, resolve: stop } = Promise.withResolvers();
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
-  const { server, port, dataFile, distDir, close } = await startServer({
+  const { port, dataFile, distDir, close } = await startServer({
     port: +(process.env.PORT || 4180),
     host: process.env.HOST || '127.0.0.1',
     token: process.env.GR8R_TOKEN,
@@ -773,11 +790,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
   console.log(`gr8r-server: http://localhost:${port} (state in ${dataFile}, app in ${distDir})`);
   await shutdown;
-  const draining = close();
-  // Leave time for SQLite to close before Docker's default 10-second stop deadline.
-  const forceClose = setTimeout(() => server.closeAllConnections(), 5000);
-  await draining;
-  clearTimeout(forceClose);
+  await close();
   process.off('SIGTERM', stop);
   process.off('SIGINT', stop);
 }

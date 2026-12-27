@@ -10,7 +10,9 @@ import { text as readStreamText } from 'node:stream/consumers';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { writeFileAtomic } from '../server/atomic-file.js';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
+import { Gr8rTransports } from './transports.js';
 
 const DEFAULT_URL = 'https://m1-mbp.tail854973.ts.net:8443';
 const TAILSCALE_PROXY = 'http://127.0.0.1:1055';
@@ -26,26 +28,25 @@ let cachedConfig;
 
 export function readUserConfig(env = process.env) {
   const file = configFilePath(env);
-  try {
-    const stat = fs.statSync(file, { throwIfNoEntry: false });
-    if (!stat) return {};
-    const { dev, ino, size, mtimeMs, ctimeMs } = stat;
-    const key = JSON.stringify([file, dev, ino, size, mtimeMs, ctimeMs]);
-    if (cachedConfig?.key !== key) {
-      cachedConfig = { key, config: JSON.parse(fs.readFileSync(file, 'utf8')) };
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  if (!stat || stat.isCharacterDevice()) return {};
+  const { dev, ino, size, mtimeMs, ctimeMs } = stat;
+  const key = JSON.stringify([file, dev, ino, size, mtimeMs, ctimeMs]);
+  if (cachedConfig?.key !== key) {
+    const raw = fs.readFileSync(file, 'utf8');
+    try {
+      cachedConfig = { key, config: JSON.parse(raw) };
+    } catch {
+      throw new Error(`Invalid JSON in configuration file: ${file}`);
     }
-    return { ...cachedConfig.config };
-  } catch {
-    return {};
   }
+  return { ...cachedConfig.config };
 }
 
 export function writeUserConfig(next, env = process.env) {
   const file = configFilePath(env);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  writeFileAtomic(file, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
   return file;
 }
 
@@ -76,26 +77,6 @@ function normalizeProxyUrl(raw) {
   if (/^https?:\/\//i.test(s)) return s;
   const m = /^(?:[a-z0-9]+:\/\/)?([^/]+)$/i.exec(s);
   return m ? `http://${m[1]}` : s;
-}
-
-const transports = new Map();
-
-function transportFor(apiBase, proxy, noProxy) {
-  const key = JSON.stringify([apiBase, proxy, noProxy]);
-  let transport = transports.get(key);
-  if (!transport) {
-    const mod = new URL(apiBase).protocol === 'https:' ? https : http;
-    // Node's Agent unrefs idle sockets and refs them again while a request is active.
-    const agent = new mod.Agent({
-      keepAlive: true,
-      // http.Agent#keepSocketAlive needs a nonzero timeout to honor Keep-Alive: timeout=N (nodejs/node#66734); remove once nodejs/node#66779 ships.
-      timeout: 15_000,
-      proxyEnv: proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: noProxy } : undefined,
-    });
-    transport = { agent, tokens: new Map() };
-    transports.set(key, transport);
-  }
-  return transport;
 }
 
 function rawHttpRequest(targetUrl, { method = 'GET', headers = {}, body, agent, timeoutMs = 20000, signal } = {}) {
@@ -237,13 +218,17 @@ function resolveDefaultAgent(explicitAgent, env) {
 }
 
 export class Gr8rClient {
-  constructor({ url, token, proxy, agent, env = process.env, sessionId = resolveSessionId(env), signal } = {}) {
+  #ownsTransports;
+
+  constructor({ url, token, proxy, agent, env = process.env, sessionId = resolveSessionId(env), signal, transports } = {}) {
     const cfg = readUserConfig(env);
     this.apiBase = normalizeApiBase(url || env.GR8R_URL || cfg.url || DEFAULT_URL);
     this.explicitToken = token || env.GR8R_TOKEN || cfg.token || '';
     this.agent = resolveDefaultAgent(agent, env);
     this.sessionId = sessionId;
     this.signal = signal;
+    this.#ownsTransports = !transports;
+    this.transports = transports ?? new Gr8rTransports();
     const explicitProxy = proxy ?? env.GR8R_PROXY ?? cfg.proxy;
     const ambientProxy = env.HTTPS_PROXY ?? env.HTTP_PROXY ?? env.ALL_PROXY ?? '';
     const rawProxy = explicitProxy !== undefined ? explicitProxy : ambientProxy;
@@ -252,9 +237,19 @@ export class Gr8rClient {
     this.selectTransport(proxyUrl, proxyUrl ? noProxy : '');
   }
 
+  destroy() {
+    if (this.#ownsTransports) this.transports.destroy();
+    this.auth = undefined;
+    this.explicitToken = '';
+  }
+
+  [Symbol.dispose]() {
+    this.destroy();
+  }
+
   selectTransport(proxy, noProxy = '') {
     this.proxy = proxy;
-    this.transport = transportFor(this.apiBase, proxy, noProxy);
+    this.transport = this.transports.get(this.apiBase, proxy, noProxy);
     const { explicitToken } = this;
     const { tokens } = this.transport;
     if (!tokens.has(explicitToken)) tokens.set(explicitToken, { explicitToken, token: explicitToken, generation: 0 });
@@ -262,7 +257,7 @@ export class Gr8rClient {
   }
 
   get token() {
-    return this.auth.token;
+    return this.auth?.token;
   }
 
   async tryProxy(err) {
@@ -1092,6 +1087,14 @@ function parseClaimTtl(raw) {
   return ms;
 }
 
+function downloadName(name) {
+  // Check both separator styles, even when the CLI is running on Unix.
+  if (typeof name !== 'string' || !name.trim() || name === '.' || name === '..' || name.includes('\0') || path.win32.basename(name) !== name) {
+    throw new Error('Unsafe remote filename. Specify a local destination with --output PATH.');
+  }
+  return name;
+}
+
 function parsePullRequestUrl(raw) {
   const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)(?:\/(?:files|commits|checks)\/?)?\/?(?:[?#].*)?$/i.exec(raw);
   if (!match || !Number.isSafeInteger(Number(match[2]))) throw new Error(`Expected a GitHub pull request URL, got "${raw}"`);
@@ -1264,7 +1267,7 @@ export async function runCli(argv, io = {}) {
 
   if (cmd === 'config') {
     if (!sub || sub === 'show') {
-      const client = new Gr8rClient({ url: opts.url, token: opts.token, proxy: opts.proxy, env });
+      using client = new Gr8rClient({ url: opts.url, token: opts.token, proxy: opts.proxy, env });
       let statusInfo;
       try {
         const ws = await client.request('GET', '/workspace');
@@ -1304,7 +1307,7 @@ export async function runCli(argv, io = {}) {
     throw new Error(`Unknown config subcommand: ${sub}`);
   }
 
-  const client = new Gr8rClient({ url: opts.url, token: opts.token, proxy: opts.proxy, agent: opts.agent, env });
+  using client = new Gr8rClient({ url: opts.url, token: opts.token, proxy: opts.proxy, agent: opts.agent, env });
 
   if (cmd === 'status') {
     const ws = await client.request('GET', '/workspace');
@@ -2004,13 +2007,20 @@ export async function runCli(argv, io = {}) {
       const rec = list.files.find(f => f.id === fid);
       if (!rec) throw new Error(`File not found: ${fid}`);
       if (!rec.blobId) throw new Error(`File ${fid} (${rec.name}) has no persisted server blob`);
+      const outPath = opts.output || downloadName(rec.name);
       const buf = await client.downloadBlob(rec.blobId);
-      const outPath = opts.output || rec.name;
-      if (outPath === '-') {
+      if (opts.output === '-') {
         process.stdout.write(buf);
         return 0;
       }
-      fs.writeFileSync(outPath, buf);
+      try {
+        const existing = opts.output ? fs.lstatSync(outPath, { throwIfNoEntry: false }) : undefined;
+        const permissions = existing?.isFile() ? { finalMode: existing.mode & 0o777, preserveGid: existing.gid } : { finalMode: 0o666 & ~process.umask() };
+        writeFileAtomic(outPath, buf, { mode: 0o600, ...permissions, replace: !!opts.output });
+      } catch (err) {
+        if (err.code === 'EEXIST') throw new Error(`File already exists: ${outPath}. Use --output PATH to choose a destination or replace it.`, { cause: err });
+        throw err;
+      }
       if (opts.json) return outJson({ saved: outPath, sizeBytes: buf.length, file: rec });
       stdout(`Downloaded ${rec.name} (${buf.length} B) -> ${outPath}`);
       return 0;
@@ -2130,9 +2140,11 @@ export async function runCli(argv, io = {}) {
     } else if (metadata) {
       if (operands.length) unexpectedOperand(cmd, operands[0]);
       if (!opts.repo || !opts.pr) throw new Error('Usage: gr8r pr-sync --repo owner/name --pr <number> [--title TEXT] [--state open|merged|closed]');
+      const number = Number(opts.pr);
+      if (!/^\d+$/.test(opts.pr) || number <= 0 || !Number.isSafeInteger(number)) throw new Error('--pr must be a positive integer');
       const item = {
         repo: opts.repo,
-        number: Number(opts.pr),
+        number,
         state: opts.merged ? 'merged' : opts.state || 'open',
         merged: !!opts.merged || opts.state === 'merged',
         draft: !!opts.draft,

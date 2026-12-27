@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { Gr8rClient, resolveSessionNameFromFile, runCli } from '../../cli/gr8r.js';
+import { Gr8rClient, resolveSessionNameFromFile, runCli, writeUserConfig } from '../../cli/gr8r.js';
+import { Gr8rTransports } from '../../cli/transports.js';
 import { startServer } from '../server.js';
 
 async function startHttpProxy() {
@@ -50,11 +51,13 @@ async function startHttpProxy() {
 async function startEndpoint(t, handler) {
   const server = http.createServer(handler);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const transports = new Gr8rTransports();
   t.after(() => {
+    transports.destroy();
     server.closeAllConnections();
     return new Promise(resolve => server.close(resolve));
   });
-  return { url: `http://127.0.0.1:${server.address().port}`, env: { GR8R_CONFIG: '/dev/null' } };
+  return { url: `http://127.0.0.1:${server.address().port}`, env: { GR8R_CONFIG: '/dev/null' }, transports };
 }
 
 test('clients share a connection and bootstrap per route, preserving agent and explicit token isolation', async t => {
@@ -68,7 +71,10 @@ test('clients share a connection and bootstrap per route, preserving agent and e
     res.end('{}');
   };
   const options = await startEndpoint(t, handler);
-  const get = overrides => new Gr8rClient({ ...options, ...overrides }).request('GET', '/workspace');
+  const get = async overrides => {
+    using client = new Gr8rClient({ ...options, ...overrides });
+    await client.request('GET', '/workspace');
+  };
   await get({ agent: 'first' });
   await get({ agent: 'second' });
   await get({ token: 'manual' });
@@ -89,6 +95,30 @@ test('clients share a connection and bootstrap per route, preserving agent and e
   ]);
 });
 
+test('default clients dispose their own sockets and bootstrap tokens independently', async t => {
+  let bootstraps = 0;
+  const { url, env } = await startEndpoint(t, (req, res) => {
+    res.end(req.url.endsWith('/config') ? JSON.stringify({ token: `token-${++bootstraps}` }) : '{}');
+  });
+  const first = new Gr8rClient({ url, env });
+  const second = new Gr8rClient({ url, env });
+  await first.request('GET', '/workspace');
+  await second.request('GET', '/workspace');
+  assert.equal(first.token, 'token-1');
+  assert.equal(second.token, 'token-2');
+  const { agent, tokens } = first.transport;
+  const [socket] = Object.values(agent.freeSockets).flat();
+  const [other] = Object.values(second.transport.agent.freeSockets).flat();
+  first.destroy();
+  assert.equal(socket.destroyed, true);
+  assert.equal(tokens.size, 0);
+  assert.equal(other.destroyed, false);
+  await second.request('GET', '/workspace');
+  assert.equal(bootstraps, 2);
+  second[Symbol.dispose]();
+  assert.equal(other.destroyed, true);
+});
+
 test('concurrent Tailscale callers switch routes together and only cache bootstrap on the proxy', async t => {
   const requests = [];
   const proxy = await startEndpoint(t, (req, res) => {
@@ -96,11 +126,12 @@ test('concurrent Tailscale callers switch routes together and only cache bootstr
     res.end(req.url.endsWith('/config') ? '{"token":"proxy-only"}' : '{"ok":true}');
   });
   const url = 'http://workspace.test.ts.net';
-  const client = () => new Gr8rClient({ url, env: proxy.env });
+  const options = { url, env: proxy.env, transports: proxy.transports };
+  const client = () => new Gr8rClient(options);
   const first = client();
   const second = client();
   const direct = first.transport;
-  const proxied = new Gr8rClient({ url, proxy: 'http://127.0.0.1:1055', env: proxy.env }).transport;
+  const proxied = new Gr8rClient({ ...options, proxy: 'http://127.0.0.1:1055' }).transport;
   const connect = net.connect;
   const port = Number(new URL(proxy.url).port);
   const directAttempts = t.mock.method(direct.agent, 'createConnection', (_, callback) => {
@@ -260,6 +291,190 @@ async function invoke(args, { env, stdin = '', readStdin = () => stdin } = {}) {
     stderr: s => err.push(s),
   });
   return { code, stdout: out.join('\n'), stderr: err.join('\n') };
+}
+
+test('corrupt config is reported without overwriting it or exposing its contents', async t => {
+  const { env } = await startCliWorkspace(t);
+  const broken = '{"token":"private"';
+  fs.writeFileSync(env.GR8R_CONFIG, broken);
+  await assert.rejects(invoke(['config', 'set', '--proxy', 'direct'], { env }), err => {
+    assert.match(err.message, /invalid.*JSON/i);
+    assert.ok(err.message.includes(env.GR8R_CONFIG));
+    assert.ok(!err.message.includes('private'));
+    return true;
+  });
+  assert.equal(fs.readFileSync(env.GR8R_CONFIG, 'utf8'), broken);
+});
+
+for (const failure of ['write', 'rename']) {
+  test(`config ${failure} failure removes the temporary file`, t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-config-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'config.json');
+    if (failure === 'rename') fs.mkdirSync(file);
+    else {
+      fs.writeFileSync(file, '{}');
+      const write = fs.writeFileSync;
+      t.mock.method(fs, 'writeFileSync', target => {
+        write(target, 'partial');
+        throw new Error('disk full');
+      });
+    }
+    assert.throws(() => writeUserConfig({ token: 'secret' }, { GR8R_CONFIG: file }));
+    if (failure === 'write') assert.equal(fs.readFileSync(file, 'utf8'), '{}');
+    assert.deepEqual(fs.readdirSync(dir), ['config.json']);
+  });
+}
+
+test('pr-sync rejects invalid --pr numbers before contacting the server', async t => {
+  const requests = [];
+  const { url, env } = await startEndpoint(t, async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push([req.url, JSON.parse(body).pullRequests[0].number]);
+    res.end('{}');
+  });
+  const sync = number => invoke(['--url', url, '--token', 'test', 'pr-sync', '--repo', 'owner/repo', `--pr=${number}`], { env });
+  for (const number of ['0', '000', '-1', '1.5', 'NaN', '1e3', '9007199254740993']) await assert.rejects(sync(number), /--pr.*positive integer/);
+  assert.deepEqual(requests, []);
+  await sync('0042');
+  assert.deepEqual(requests, [['/api/github/pull-requests', 42]]);
+});
+
+test('file download rejects unsafe remote names unless an explicit destination is supplied', async t => {
+  const { dir, download } = await downloadFixture(t);
+  for (const name of ['../escaped.txt', path.join(dir, 'absolute.txt'), 'a/b', 'a\\b', 'C:file', '', '.', '..']) {
+    await assert.rejects(download(name), /filename.*--output/i);
+  }
+  assert.deepEqual(fs.readdirSync(dir), ['downloads']);
+  await download('../escaped.txt', '-o', 'chosen.txt');
+  assert.equal(fs.readFileSync('chosen.txt', 'utf8'), 'contents');
+});
+
+test('file download stages privately, preserves regular file permissions and respects umask for new files', { skip: process.platform === 'win32' }, async t => {
+  const { download } = await downloadFixture(t);
+  const mask = process.umask(0o027);
+  t.after(() => process.umask(mask));
+  fs.writeFileSync('private.txt', 'original', { mode: 0o600 });
+  fs.writeFileSync('shared.txt', 'original');
+  fs.chmodSync('shared.txt', 0o664);
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (fd, data) => {
+    assert.equal(fs.fstatSync(fd).mode & 0o777, 0o600);
+    write(fd, data);
+  });
+  for (const [file, mode] of [
+    ['private.txt', 0o600],
+    ['shared.txt', 0o664],
+    ['new.txt', 0o640],
+  ]) {
+    await download('remote.txt', '--output', file);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'contents');
+    assert.equal(fs.statSync(file).mode & 0o777, mode);
+  }
+  await download('default.txt');
+  assert.equal(fs.statSync('default.txt').mode & 0o777, 0o640);
+});
+
+for (const outcome of ['denied', 'ignored']) {
+  test(`file download keeps only owner permissions when restoring the original group is ${outcome}`, { skip: process.platform === 'win32' }, async t => {
+    const { download } = await downloadFixture(t);
+    const file = 'restricted.txt';
+    fs.writeFileSync(file, 'original');
+    const gid = fs.statSync(file).gid + 1;
+    const lstat = fs.lstatSync;
+    t.mock.method(fs, 'lstatSync', (name, opts) => {
+      const stat = lstat(name, opts);
+      if (name === file) stat.gid = gid;
+      return stat;
+    });
+    const chown = t.mock.method(fs, 'fchownSync', () => {
+      if (outcome === 'denied') throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+    });
+    for (const mode of [0o640, 0o604]) {
+      fs.chmodSync(file, mode);
+      await download('remote.txt', '--output', file);
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+      assert.deepEqual(chown.mock.calls.at(-1).arguments.slice(1), [-1, gid]);
+    }
+  });
+}
+
+test('file download never overwrites by default and replaces explicit destinations atomically', async t => {
+  const { download } = await downloadFixture(t);
+  await download('report.txt');
+  assert.equal(fs.readFileSync('report.txt', 'utf8'), 'contents');
+  fs.writeFileSync('report.txt', 'original');
+  await assert.rejects(download('report.txt'), /exists/i);
+  assert.equal(fs.readFileSync('report.txt', 'utf8'), 'original');
+  fs.symlinkSync('report.txt', 'link.txt');
+  await assert.rejects(download('link.txt'), /exists/i);
+  await download('remote.txt', '-o', 'link.txt');
+  assert.equal(fs.readFileSync('link.txt', 'utf8'), 'contents');
+  assert.equal(fs.readFileSync('report.txt', 'utf8'), 'original');
+  fs.mkdirSync('folder');
+  await assert.rejects(download('remote.txt', '-o', 'folder'));
+  assert.deepEqual(fs.readdirSync('.').sort(), ['folder', 'link.txt', 'report.txt']);
+});
+
+for (const code of ['EPERM', 'ENOTSUP', 'EXDEV']) {
+  test(`file download preserves no-overwrite behavior when hard links fail with ${code}`, async t => {
+    const { download } = await downloadFixture(t);
+    const open = fs.openSync;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === 'report.txt') assert.ok(!fs.readdirSync('.').some(name => name.endsWith('.tmp')));
+      return open(file, ...args);
+    });
+    t.mock.method(fs, 'linkSync', () => {
+      throw Object.assign(new Error(code), { code });
+    });
+    await download('report.txt');
+    assert.equal(fs.readFileSync('report.txt', 'utf8'), 'contents');
+    fs.writeFileSync('report.txt', 'original');
+    await assert.rejects(download('report.txt'), /exists/i);
+    assert.equal(fs.readFileSync('report.txt', 'utf8'), 'original');
+    assert.deepEqual(fs.readdirSync('.'), ['report.txt']);
+  });
+}
+
+for (const operation of ['writeFileSync', 'closeSync']) {
+  test(`file download removes an incomplete file on ${operation} failure without hard links`, async t => {
+    const { download } = await downloadFixture(t);
+    const original = fs[operation];
+    let fd;
+    t.mock.method(fs, 'linkSync', () => {
+      t.mock.method(fs, operation, target => {
+        fd = target;
+        if (operation === 'closeSync') original(target);
+        else original(target, 'partial');
+        throw new Error('disk full');
+      });
+      throw Object.assign(new Error('no hard links'), { code: 'ENOTSUP' });
+    });
+    await assert.rejects(download('report.txt'), /disk full/);
+    assert.throws(() => fs.fstatSync(fd), { code: 'EBADF' });
+    assert.deepEqual(fs.readdirSync('.'), []);
+  });
+}
+
+async function downloadFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-download-'));
+  const cwd = process.cwd();
+  t.after(() => {
+    process.chdir(cwd);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(dir, 'downloads'));
+  process.chdir(path.join(dir, 'downloads'));
+  let name;
+  const { url, env } = await startEndpoint(t, (req, res) => {
+    res.end(req.url === '/api/files' ? JSON.stringify({ files: [{ id: 'file', blobId: 'blob', name }] }) : 'contents');
+  });
+  const download = (remote, ...args) => {
+    name = remote;
+    return invoke(['file', 'download', 'file', ...args], { env: { ...env, GR8R_URL: url, GR8R_TOKEN: 'test' } });
+  };
+  return { dir, download };
 }
 
 test('gr8r help shows command usage, supported flags, vocabulary, and examples', async () => {
