@@ -21,6 +21,12 @@ export const compareFeedRows = (a, b) => (b.at || 0) - (a.at || 0);
 const feedPage = (rows, limit) => rows.toSorted(compareFeedRows).slice(0, limit);
 const unreadCount = rows => rows.reduce((count, row) => count + Number(!row.read), 0);
 
+// SQLite inherits permissions for the WAL from the database. Set the mode
+// at creation without changing access on an existing shared installation.
+function ensurePrivateFile(file) {
+  if (file !== ':memory:' && !fs.existsSync(file)) fs.closeSync(fs.openSync(file, 'a', 0o600));
+}
+
 export function liteState(state) {
   if (!state) return null;
   const { activity = [], notifs = [] } = state.data;
@@ -128,7 +134,8 @@ export class SqliteWorkspaceStore {
   }
 
   constructor(file) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    ensurePrivateFile(file);
     this.db = new DatabaseSync(file);
     try {
       this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
@@ -251,6 +258,7 @@ export class SqliteWorkspaceStore {
   }
 
   async backupTo(file) {
+    ensurePrivateFile(file);
     await backup(this.db, file);
     // Writes can continue during backup. Read the revision from the snapshot itself.
     const snapshot = new DatabaseSync(file, { readOnly: true });

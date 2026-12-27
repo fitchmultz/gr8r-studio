@@ -13,6 +13,8 @@ import { handleDomainApi } from '../api.js';
 import { startServer } from '../server.js';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { buffer } from 'node:stream/consumers';
+import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { applyWorkspacePatch, createDefaultState, createProject, deleteTasks, diffWorkspacePatch, applyTaskPatch, createTask } from '../../src/core/domain.js';
 import { SqliteWorkspaceStore, WORKSPACE_TABLES, liteState } from '../store-sqlite.js';
 import { editWorkspace } from '../workspace-draft.js';
@@ -173,6 +175,79 @@ test('SQLite commits only changed rows, rolls back failed writes, and provides a
   } finally {
     await srv.close();
   }
+});
+
+test('new SQLite files and blob directories are private without replacing existing installs', { skip: process.platform === 'win32' }, async t => {
+  const { base, dataFile, tmp, close } = await withServer(t);
+  const upload = await fetch(base + '/api/blobs', { method: 'POST', headers: auth, body: 'contents' });
+  assert.equal(upload.ok, true);
+  const { blobId } = await upload.json();
+  const blobs = path.join(tmp, 'blobs');
+  const mode = file => fs.statSync(file).mode & 0o777;
+  assert.deepEqual([mode(dataFile), mode(blobs), mode(path.join(blobs, blobId))], [0o600, 0o700, 0o600]);
+  await close();
+  fs.chmodSync(dataFile, 0o640);
+  fs.chmodSync(blobs, 0o750);
+  const reopened = await startServer({ token: 'secret', dataFile });
+  try {
+    assert.equal(fs.readFileSync(path.join(blobs, blobId), 'utf8'), 'contents');
+    assert.deepEqual([mode(dataFile), mode(blobs)], [0o640, 0o750]);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test('blob metadata starts private and retains existing shared permissions on update', { skip: process.platform === 'win32' }, async t => {
+  const { base, tmp } = await withServer(t);
+  const upload = async () => {
+    const response = await fetch(base + '/api/blobs', { method: 'POST', headers: auth, body: 'shared attachment' });
+    assert.equal(response.ok, true);
+    return (await response.json()).blobId;
+  };
+  const id = await upload();
+  const file = path.join(tmp, 'blobs', `${id}.json`);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  fs.chmodSync(file, 0o644);
+  assert.equal(await upload(), id);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).leases.length, 2);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o644);
+});
+
+test('concurrent backup downloads share one snapshot and later requests make a fresh copy', async t => {
+  const { base, server } = await withServer(t);
+  const backup = SqliteWorkspaceStore.prototype.backupTo;
+  const gate = Promise.withResolvers();
+  const observed = t.mock.method(SqliteWorkspaceStore.prototype, 'backupTo', async function (file) {
+    await gate.promise;
+    return backup.call(this, file);
+  });
+  let requests = 0;
+  server.on('request', () => {
+    if (++requests === 2) gate.resolve();
+  });
+  const download = async () => {
+    const r = await fetch(base + '/api/backup/sqlite', { headers: auth });
+    assert.equal(r.status, 200);
+    const bytes = Buffer.from(await r.arrayBuffer());
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), r.headers.get('x-gr8r-sha256'));
+    return bytes;
+  };
+  const [a, b] = await Promise.all([download(), download()]);
+  assert.deepEqual(a, b);
+  assert.equal(observed.mock.callCount(), 1);
+  await fetch(base + '/api/sync', { method: 'POST', headers: auth, body: JSON.stringify({ baseRev: 0, state: createDefaultState() }) });
+  assert.equal(a.equals(await download()), false);
+  assert.equal(observed.mock.callCount(), 2);
+});
+
+test('dynamic Brotli JSON responses use quality 4', async t => {
+  const { base } = await withServer(t);
+  await fetch(base + '/api/sync', { method: 'POST', headers: auth, body: JSON.stringify({ baseRev: 0, state: createDefaultState() }) });
+  const [res] = await once(http.get(base + '/api/state', { headers: { ...auth, 'accept-encoding': 'br' } }), 'response');
+  assert.equal(res.headers['content-encoding'], 'br');
+  const bytes = await buffer(res);
+  const expected = brotliCompressSync(brotliDecompressSync(bytes), { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } });
+  assert.equal(bytes.equals(expected), true);
 });
 
 test('lite state, ETags, gzip, paged activity and contiguous changes preserve full history', async t => {
@@ -1389,16 +1464,23 @@ test('POST /api/github/pull-requests and HMAC POST /api/webhooks/github link PRs
     },
   });
   const sig = 'sha256=' + createHmac('sha256', secret).update(Buffer.from(whBody, 'utf8')).digest('hex');
-  const okWh = await fetch(base + '/api/webhooks/github', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-github-event': 'pull_request', 'x-hub-signature-256': sig },
-    body: whBody,
-  });
+  const deliver = signature =>
+    fetch(base + '/api/webhooks/github', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-github-event': 'pull_request', 'x-github-delivery': 'delivery-1', 'x-hub-signature-256': signature },
+      body: whBody,
+    });
+  const okWh = await deliver(sig);
   assert.equal(okWh.status, 200);
   const whJson = await okWh.json();
   assert.equal(whJson.changed, true);
   assert.equal(whJson.updated[0].status, 'review');
   const revAfterOpen = whJson.rev;
+  assert.equal((await deliver('invalid')).status, 401);
+  const duplicate = await (await deliver(sig)).json();
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(duplicate.changed, false);
+  assert.equal(duplicate.rev, revAfterOpen);
 
   // Re-sending identical PR via POST /api/github/pull-requests is idempotent and does not bump rev.
   const repeatRes = await (
