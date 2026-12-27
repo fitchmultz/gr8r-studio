@@ -219,6 +219,7 @@ function resolveDefaultAgent(explicitAgent, env) {
 
 export class Gr8rClient {
   #ownsTransports;
+  #proxyProbe;
 
   constructor({ url, token, proxy, agent, env = process.env, sessionId = resolveSessionId(env), signal, transports } = {}) {
     const cfg = readUserConfig(env);
@@ -260,13 +261,20 @@ export class Gr8rClient {
     return this.auth?.token;
   }
 
-  async tryProxy(err, signal = this.signal) {
-    if (signal?.aborted || err.outcomeUnknown || this.proxy || !PROXY_RETRY_CODES.has(err.code)) return false;
+  async tryProxy(err, signal = this.signal, usedProxy = this.proxy) {
+    if (signal?.aborted || err.outcomeUnknown || usedProxy || !PROXY_RETRY_CODES.has(err.code)) return false;
+    // A sibling may already have switched while this direct request was in flight.
+    if (this.proxy) return true;
     if (!new URL(this.apiBase).hostname.endsWith('.ts.net')) return false;
     const direct = this.transport;
     const p = new URL(TAILSCALE_PROXY);
-    const reachable = await probeTcpPort(p.hostname, +p.port, signal);
+    // The probe belongs to the client, not whichever batch failed first.
+    this.#proxyProbe ??= probeTcpPort(p.hostname, +p.port, this.signal).finally(() => {
+      this.#proxyProbe = undefined;
+    });
+    const reachable = await this.#proxyProbe;
     signal?.throwIfAborted();
+    if (this.proxy) return true;
     if (!reachable) return false;
     direct.tokens.delete(this.explicitToken);
     this.selectTransport(TAILSCALE_PROXY);
@@ -292,7 +300,7 @@ export class Gr8rClient {
   }
 
   async ensureToken(signal = this.signal) {
-    const { auth } = this;
+    const { auth, proxy } = this;
     signal?.throwIfAborted();
     if (auth.token) return auth.token;
 
@@ -318,7 +326,7 @@ export class Gr8rClient {
       return await Promise.race([pending.promise, cancelled.promise]);
     } catch (err) {
       // Each waiter switches routes before joining the proxy's own bootstrap.
-      if (await this.tryProxy(err, signal)) return this.ensureToken(signal);
+      if (await this.tryProxy(err, signal, proxy)) return this.ensureToken(signal);
       throw err;
     } finally {
       signal?.removeEventListener('abort', abort);
@@ -336,6 +344,7 @@ export class Gr8rClient {
     const writes = opts.method !== 'GET';
     const send = async token => {
       signal?.throwIfAborted();
+      const usedProxy = this.proxy;
       try {
         return await this.sendRaw(
           apiPath,
@@ -350,7 +359,7 @@ export class Gr8rClient {
           signal,
         );
       } catch (err) {
-        if (await this.tryProxy(err, signal)) return this.authorizedRequest(apiPath, opts, signal);
+        if (await this.tryProxy(err, signal, usedProxy)) return this.authorizedRequest(apiPath, opts, signal);
         if (!writes) throw err;
         throw Object.assign(new Error(err?.message ?? String(err), { cause: err }), { outcomeUnknown: true });
       }

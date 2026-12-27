@@ -186,6 +186,34 @@ test('concurrent Tailscale callers switch routes together and only cache bootstr
   assert.equal(direct.tokens.get('').token, 'proxy-only');
 });
 
+test('task views share one proxy probe and retry late direct failures on the selected route', { timeout: 5000 }, async t => {
+  const switched = Promise.withResolvers();
+  const proxy = await startEndpoint(t, (req, res) => {
+    switched.resolve();
+    res.end(JSON.stringify({ key: req.url.split('/').at(-1) }));
+  });
+  const options = { ...proxy, url: 'http://workspace.test.ts.net', token: 'explicit' };
+  using client = new Gr8rClient(options);
+  using proxied = new Gr8rClient({ ...options, proxy: 'http://127.0.0.1:1055' });
+  const connect = net.connect;
+  const port = Number(new URL(proxy.url).port);
+  const probes = t.mock.method(net, 'connect', opts => {
+    assert.equal(opts.port, 1055);
+    return connect({ ...opts, port });
+  });
+  t.mock.method(proxied.transport.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
+  let attempts = 0;
+  t.mock.method(client.transport.agent, 'createConnection', (_, callback) => {
+    const fail = () => callback(Object.assign(new Error('no direct route'), { code: 'ENOTFOUND' }));
+    if (++attempts === 3) switched.promise.then(fail);
+    else queueMicrotask(fail);
+  });
+  const views = await Promise.all([client.taskViews(['a', 'b']), client.taskViews(['c'])]);
+  assert.deepEqual(views, [[{ key: 'a' }, { key: 'b' }], [{ key: 'c' }]]);
+  assert.equal(attempts, 3);
+  assert.equal(probes.mock.callCount(), 1);
+});
+
 test('concurrent clients refresh once on rotation, including blobs, and stop after a second rejection', async t => {
   let token = 'first';
   let status = 401;
