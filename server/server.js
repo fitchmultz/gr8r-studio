@@ -764,7 +764,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const { promise: shutdown, resolve: stop } = Promise.withResolvers();
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
-  const { port, dataFile, distDir, close } = await startServer({
+  const { server, port, dataFile, distDir, close } = await startServer({
     port: +(process.env.PORT || 4180),
     host: process.env.HOST || '127.0.0.1',
     token: process.env.GR8R_TOKEN,
@@ -773,7 +773,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
   console.log(`gr8r-server: http://localhost:${port} (state in ${dataFile}, app in ${distDir})`);
   await shutdown;
-  await close();
+  const draining = close();
+  // Leave time for SQLite to close before Docker's default 10-second stop deadline.
+  const forceClose = setTimeout(() => server.closeAllConnections(), 5000);
+  await draining;
+  clearTimeout(forceClose);
   process.off('SIGTERM', stop);
   process.off('SIGINT', stop);
 }
