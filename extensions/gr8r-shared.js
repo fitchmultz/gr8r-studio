@@ -1,4 +1,5 @@
 export const PREVIEW_LENGTH = 160;
+export const keyPattern = /^[A-Z0-9]+-\d+$/;
 export const TASK_BODY_FIELDS = ['title', 'project', 'status', 'priority', 'assignee', 'parent', 'due', 'labels', 'deps', 'discoveredFrom', 'needsOwner'];
 
 export const singleLine = value =>

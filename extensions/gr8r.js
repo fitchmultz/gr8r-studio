@@ -2,14 +2,16 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringEnum } from '@earendil-works/pi-ai';
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from '@earendil-works/pi-coding-agent';
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead, truncateToVisualLines } from '@earendil-works/pi-coding-agent';
+import { replaceControlCharacters, stripTerminalSequences, Text, TruncatedText } from '@earendil-works/pi-tui';
 import { Gr8rTransports } from '../cli/transports.js';
 import { branchEntries, registerRecovery } from './gr8r-recovery.js';
-import { short, TASK_BODY_FIELDS } from './gr8r-shared.js';
+import { keyPattern, short, TASK_BODY_FIELDS } from './gr8r-shared.js';
 
 const PAGE_SIZE = 25;
 const taskFields = [...TASK_BODY_FIELDS, 'description'];
 const receiptFields = ['commit', 'pr', 'verified'];
+const mutationLabels = { text: 'Comment', comment: 'Comment', body: 'Document body', description: 'Description', appendDescription: 'Appended description' };
 const paging = ['offset', 'limit'];
 const actionFields = {
   status: [],
@@ -97,6 +99,112 @@ const outputSchema = {
   },
 };
 
+const cleanLine = text => replaceControlCharacters(stripTerminalSequences(text));
+const cleanText = text => text.split('\n').map(cleanLine).join('\n');
+const list = values => (Array.isArray(values) ? values.join(', ') : values);
+
+function renderCall(args, theme) {
+  const label = args.title || args.query;
+  const target = [
+    args.action,
+    list(args.keys),
+    args.project && `[${args.project}]`,
+    args.doc,
+    args.commentId,
+    args.all ? 'all' : list(args.targets),
+    label && `"${short(label)}"`,
+    args.status,
+    args.priority,
+    args.assignee,
+    args.force && 'force',
+    args.ready && 'ready',
+    args.unread && 'unread',
+    args.offset && `offset ${args.offset}`,
+  ];
+  const title = theme.fg('toolTitle', theme.bold('gr8r'));
+  return new TruncatedText(`${title} ${theme.fg('accent', short(cleanLine(target.filter(Boolean).join(' '))))}`);
+}
+
+function resultSummary(output, { action, count }, args) {
+  const [heading, first] = output.split('\n', 2);
+  if (action === 'task_view' && count > 1) return `${count} tasks`;
+  if (count === 1 && first && !args.offset && ['task_view', 'task_update', 'task_done', 'task_cancel'].includes(action)) return short(first);
+  return heading;
+}
+
+function renderResult(result, { expanded, isPartial }, theme, context) {
+  const { isError } = context;
+  if (!isError && isPartial) return new Text(theme.fg('warning', 'Running Gr8r…'), 0, 0);
+  const output = cleanText(
+    result.content
+      .filter(part => part.type === 'text')
+      .map(part => part.text)
+      .join('\n'),
+  );
+  const color = isError ? 'error' : 'toolOutput';
+  const payload = Object.entries(mutationLabels).filter(([field]) => typeof context.args?.[field] === 'string');
+  if (expanded) {
+    const sections = payload.map(([field, label]) => `${theme.fg('muted', `${label}:`)}\n${cleanText(context.args[field]) || '(empty)'}`);
+    return new Text([theme.fg(color, output), ...sections].join('\n\n'), 0, 0);
+  }
+
+  const success = !isError && Object.hasOwn(actionFields, result.details?.action);
+  const summary = success ? resultSummary(output, result.details, context.args) : output;
+  const text = (success ? theme.fg('success', '✓ ') : '') + theme.fg(color, summary);
+  const hint = new TruncatedText(theme.fg('muted', `(${context.keyHint('app.tools.expand', 'to expand')})`));
+  let cached;
+  return {
+    invalidate() {
+      cached = undefined;
+    },
+    render(width) {
+      if (cached?.width === width) return cached.lines;
+      const { visualLines, skippedCount } = truncateToVisualLines(text, success ? 2 : 10, width, 0, 'start');
+      const lines = skippedCount || summary !== output || payload.length ? [...visualLines, ...hint.render(width)] : visualLines;
+      cached = { width, lines };
+      return lines;
+    },
+  };
+}
+
+async function quickView(args, ctx, transports) {
+  const report = (text, type = 'info') => {
+    if (ctx.hasUI) ctx.ui.notify(text, type);
+    else if (type === 'info') console.log(text);
+    else console.error(text);
+  };
+  const reportError = err => report(cleanLine(short(err.message ?? err)), 'error');
+  const ref = args.trim();
+  if (/\s/.test(ref)) return report('Usage: /gr8r [project|key]', 'warning');
+  try {
+    const { activeTasks, taskDetails } = await import('./gr8r-actions.js');
+    const { chooseTask, showTask } = await import('./gr8r-view.js');
+    const key = ref.toUpperCase();
+    const read = async id => cleanText(await taskDetails(id, ctx.sessionManager, transports));
+    if (keyPattern.test(key)) {
+      const text = await read(key);
+      if (ctx.hasUI) await showTask(ctx, text, false);
+      else report(text);
+      return;
+    }
+    const tasks = await activeTasks(ref || undefined, ctx.sessionManager, transports);
+    const scope = ref ? `${cleanLine(key)} · ` : '';
+    if (!tasks.length) return report(`${scope}No claimed or in-progress tasks`);
+    const title = `${scope}Claimed or in progress (${tasks.length})`;
+    const options = tasks.map(t => cleanLine(`${t.key} [${t.status}${t.claimedBy ? ` · ${short(t.claimedBy, 24)}` : ''}] ${short(t.title)}`));
+    if (!ctx.hasUI) return report([title, ...options].join('\n'));
+    let selected;
+    while (true) {
+      selected = await chooseTask(ctx, title, options, selected);
+      if (!selected) return;
+      const text = await read(tasks[options.indexOf(selected)].id).catch(reportError);
+      if (text) await showTask(ctx, text, true);
+    }
+  } catch (err) {
+    reportError(err);
+  }
+}
+
 function discovery(pi) {
   let warned = false;
   const ensureDiscovery = (_event, ctx) => {
@@ -144,6 +252,10 @@ export default function gr8rExtension(pi) {
   });
   discovery(pi);
   registerRecovery(pi, transports);
+  pi.registerCommand('gr8r', {
+    description: 'View claimed or in-progress tasks by project or open a task by key',
+    handler: (args, ctx) => quickView(args, ctx, transports),
+  });
   pi.registerTool({
     name: 'gr8r',
     label: 'Gr8r',
@@ -158,6 +270,8 @@ export default function gr8rExtension(pi) {
     ],
     parameters,
     outputSchema,
+    renderCall,
+    renderResult,
     async execute(_toolCallId, args, signal, _onUpdate, ctx) {
       const { action } = args;
       const details = { action, keys: [], count: 0 };

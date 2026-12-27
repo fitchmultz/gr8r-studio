@@ -17,6 +17,7 @@ const execFileAsync = promisify(execFile);
 
 function register(search = {}, appendEntry) {
   const tools = [];
+  const commands = new Map();
   const events = new EventEmitter();
   const hooks = new Map();
   const emit = async (name, ...args) => {
@@ -27,6 +28,7 @@ function register(search = {}, appendEntry) {
   gr8rExtension({
     appendEntry,
     registerTool: tool => tools.push(tool),
+    registerCommand: (name, command) => commands.set(name, command),
     events,
     on: (name, handler) => hooks.set(name, [...(hooks.get(name) ?? []), handler]),
     getAllTools: () => [...tools, { name: 'tool_search', reachesTools: () => 'all', ...search }],
@@ -36,7 +38,7 @@ function register(search = {}, appendEntry) {
     },
   });
   assert.equal(tools.length, 1);
-  return { tool: tools[0], events, emit, active: () => active, warnings, notify: message => warnings.push(message) };
+  return { tool: tools[0], command: commands.get('gr8r'), events, emit, active: () => active, warnings, notify: message => warnings.push(message) };
 }
 
 test('Pi registers one deferred gr8r tool and leaves an explicitly removed tool_search off', async () => {
@@ -98,7 +100,7 @@ async function startWorkspace(t, appendEntry) {
   };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
-  const { tool, events, emit } = register({}, appendEntry);
+  const { tool, command, events, emit } = register({}, appendEntry);
   t.after(async () => {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
@@ -133,8 +135,178 @@ async function startWorkspace(t, appendEntry) {
     assert.equal(result.isError, undefined, result.content[0].text);
     return { text: result.content[0].text, details: result.details, structuredContent: result.structuredContent };
   };
-  return { client, ctx, call, invoke, tool, emit, events, server: server.server };
+  return { client, ctx, call, invoke, tool, command, emit, events, server: server.server };
 }
+
+async function cardRenderer(tool) {
+  const { initTheme, ToolExecutionComponent } = await import('@earendil-works/pi-coding-agent');
+  const { stripTerminalSequences } = await import('@earendil-works/pi-tui');
+  initTheme('dark');
+  const card = args => new ToolExecutionComponent(tool.name, 'call', args, { outputPad: 0 }, tool, { requestRender() {} }, process.cwd());
+  const render = (component, width = 96) => stripTerminalSequences(component.render(width).join('\n')).trim().replace(/ +\n/g, '\n');
+  return { card, render };
+}
+
+test('Pi cards identify the action and target, then expand the complete result without changing model output', async t => {
+  const { client, invoke, tool } = await startWorkspace(t);
+  const { card, render } = await cardRenderer(tool);
+  const keys = ['AA-201'];
+  assert.equal(render(card({ action: 'task_view', keys: 'AA-201' })), 'gr8r task_view AA-201');
+  assert.equal(render(card({ action: 'subtask_done', keys, targets: ['step'] })), 'gr8r subtask_done AA-201 step');
+  assert.equal(render(card({ action: 'task_create', project: 'AA', title: 'Plan\nrelease', description: 'Body' })), 'gr8r task_create [AA] "Plan release"');
+  assert.equal(render(card({ action: 'task_update', keys: ['AA-201', 'AA-202'], status: 'review' })), 'gr8r task_update AA-201, AA-202 review');
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  await client.request('POST', '/tasks', { project: 'AA', title: 'Release', descMarkdown: 'Longer details' });
+  const args = { action: 'task_view', keys };
+  const view = card(args);
+  const result = await invoke(args);
+  view.updateResult(result);
+  const collapsed = render(view);
+  assert.match(collapsed, /^gr8r task_view AA-201\n✓ AA-201 Release/);
+  assert.match(collapsed, /to expand/);
+  assert.doesNotMatch(collapsed, /Longer details/);
+  view.setExpanded(true);
+  assert.ok(render(view, 180).endsWith(result.structuredContent.text));
+  assert.match(render(view), /Longer details/);
+  const create = { action: 'task_create', project: 'AA', title: `Check ${'🧪'.repeat(60)}` };
+  const created = card(create);
+  created.updateResult(await invoke(create));
+  const narrow = render(created, 36);
+  assert.match(narrow, /✓ Created AA-202.*\n.*\n.*to expand/u);
+  assert.equal(narrow.split('\n').length, 4);
+  assert.doesNotMatch(render(created, 200), /to expand/);
+  const batch = { action: 'task_done', keys: ['AA-201', 'AA-999'] };
+  const failure = card(batch);
+  failure.updateResult(await invoke(batch));
+  assert.match(render(failure), /Stopped at AA-999.*\n1 change\(s\) applied: AA-201/);
+});
+
+test('expanded Pi cards show the distinct sanitized mutation text hidden by compact receipts', async t => {
+  const { client, invoke, tool } = await startWorkspace(t);
+  const { card, render } = await cardRenderer(tool);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  await client.request('POST', '/tasks', { project: 'AA', title: 'Release' });
+  const comment = { action: 'comment_add', keys: ['AA-201'] };
+  for (const [args, expected] of [
+    [{ ...comment, text: 'First comment' }, 'First comment'],
+    [{ ...comment, text: 'Second\u0007comment\nNext line' }, 'Second comment\nNext line'],
+    [{ action: 'task_update', keys: comment.keys, description: 'Updated description' }, 'Updated description'],
+    [{ action: 'doc_upsert', project: 'AA', title: 'Guide', body: 'Document contents' }, 'Document contents'],
+  ]) {
+    const view = card(args);
+    const result = await invoke(args);
+    view.updateResult(result);
+    const collapsed = render(view);
+    assert.doesNotMatch(collapsed, /First|Second|Next line|Updated description|Document contents/);
+    assert.match(collapsed, /to expand/);
+    view.setExpanded(true);
+    const expanded = render(view);
+    assert.ok(expanded.includes(expected), expanded);
+    assert.ok(expanded.includes(result.structuredContent.text));
+  }
+});
+
+test('/gr8r lists active claims and in-progress tasks, scopes by project and opens tasks without a model turn', async t => {
+  const { client, call, command, ctx } = await startWorkspace(t);
+  for (const key of ['AA', 'BB', 'CC']) await client.request('POST', '/projects', { name: key, key });
+  await call({ action: 'task_create', project: 'AA', title: 'Idle' });
+  await call({ action: 'task_create', project: 'AA', title: 'Reserved', description: 'Next steps' });
+  await call({ action: 'task_claim', keys: ['AA-202'], status: 'todo' });
+  await call({ action: 'task_create', project: 'BB', title: 'Working', status: 'progress' });
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  const { initTheme } = await import('@earendil-works/pi-coding-agent');
+  const { getKeybindings, stripTerminalSequences } = await import('@earendil-works/pi-tui');
+  initTheme('dark');
+  const screens = [];
+  const keys = [];
+  const tui = { terminal: { rows: 20 }, requestRender() {} };
+  const theme = { bold: s => s, fg: (_, s) => s, bg: (_, s) => s };
+  const custom = factory => {
+    const done = t.mock.fn();
+    const panel = factory(tui, theme, getKeybindings(), done);
+    do {
+      screens.push(stripTerminalSequences(panel.render(100).join('\n')));
+      assert.ok(keys.length, 'Unexpected screen');
+      panel.handleInput(keys.shift());
+    } while (!done.mock.callCount());
+    return done.mock.calls[0].arguments[0];
+  };
+  const notify = t.mock.fn();
+  const run = arg => command.handler(arg, { ...ctx, mode: 'tui', hasUI: true, ui: { custom, notify } });
+  keys.push('\x1b');
+  await run('');
+  assert.doesNotMatch(screens[0], /Idle/);
+  assert.match(screens[0], /→ AA-202.*pi:Slice worker.*Reserved/);
+  assert.match(screens[0], /BB-201.*Working/);
+  assert.equal(notify.mock.callCount(), 0);
+  assert.equal(requests.mock.callCount(), 1);
+  keys.push('\r', 'q', '\x1b');
+  await run(' aa ');
+  assert.doesNotMatch(screens[1], /BB-201|Idle/);
+  assert.match(screens[2], /AA-202.*Reserved[\s\S]*Next steps[\s\S]*back/);
+  assert.equal(screens[3], screens[1]);
+  keys.push('\r');
+  await run('bb-201');
+  assert.match(screens[4], /BB-201.*Working[\s\S]*close/);
+  assert.equal(notify.mock.callCount(), 0);
+  await run('AA-999');
+  assert.match(notify.mock.calls[0].arguments[0], /Task not found.*AA-999/);
+  assert.equal(notify.mock.calls[0].arguments[1], 'error');
+  await run('CC');
+  assert.match(notify.mock.calls[1].arguments[0], /No claimed or in-progress tasks/);
+  await run('AA BB');
+  assert.deepEqual(notify.mock.calls[2].arguments, ['Usage: /gr8r [project|key]', 'warning']);
+  assert.deepEqual(
+    requests.mock.calls.map(c => c.arguments[0]),
+    ['GET', 'GET', 'GET', 'GET', 'GET', 'GET'],
+  );
+});
+
+test('/gr8r returns to the list if a task disappears after selection', async t => {
+  const { client, call, command, ctx } = await startWorkspace(t);
+  await client.request('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  await call({ action: 'task_create', project: 'AA', title: 'Removed', status: 'progress' });
+  const notify = t.mock.fn();
+  const select = t.mock.fn();
+  select.mock.mockImplementationOnce(async (_, options) => {
+    await client.request('DELETE', '/tasks/AA-201');
+    return options[0];
+  });
+  await command.handler('AA', { ...ctx, mode: 'rpc', hasUI: true, ui: { select, notify } });
+  assert.match(notify.mock.calls[0].arguments[0], /Task not found/);
+  assert.equal(notify.mock.calls[0].arguments[1], 'error');
+  assert.equal(select.mock.callCount(), 2);
+  assert.deepEqual(select.mock.calls[1].arguments, select.mock.calls[0].arguments);
+});
+
+test('task viewer scrolls by line, page and wheel, clamping at the edges and on resize', async t => {
+  const { showTask } = await import('../../extensions/gr8r-view.js');
+  const { getKeybindings } = await import('@earendil-works/pi-tui');
+  const done = t.mock.fn();
+  const tui = { terminal: { rows: 8 }, requestRender() {} };
+  const theme = { bold: s => s, fg: (_, s) => s, bg: (_, s) => s };
+  const ctx = { mode: 'tui', ui: { custom: factory => factory(tui, theme, getKeybindings(), done) } };
+  const text = Array.from({ length: 16 }, (_, i) => `Line ${i + 1}`).join('\n');
+  const view = showTask(ctx, text, false);
+  const top = () => view.render(70)[0].trim();
+  assert.equal(top(), 'Line 1');
+  for (const [input, line] of [
+    ['\x1b[B', 2],
+    ['\x1b[6~', 7],
+    ['\x1b[A', 6],
+    ['\x1b[5~', 1],
+  ]) {
+    view.handleInput(input);
+    assert.equal(top(), `Line ${line}`);
+  }
+  view.handleMouse({ type: 'wheel', wheelDelta: 30 });
+  assert.equal(top(), 'Line 12');
+  assert.deepEqual(view.handleMouse({ type: 'wheel', wheelDelta: 1 }), { handled: true, render: false });
+  tui.terminal.rows = 12;
+  assert.equal(top(), 'Line 8');
+  view.handleInput('\x1b');
+  assert.equal(done.mock.callCount(), 1);
+});
 
 test('session shutdown closes Pi keep-alive connections without closing other clients', { timeout: 2000 }, async t => {
   const { client, server, call, emit } = await startWorkspace(t);
