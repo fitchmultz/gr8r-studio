@@ -12,7 +12,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { pipeline, Readable } from 'node:stream';
-import { createGzip, createBrotliCompress } from 'node:zlib';
+import { constants, createGzip, createBrotliCompress } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DomainError, taskFormatter, syncGitHubPullRequests } from '../src/core/domain.js';
 import { handleDomainApi } from './api.js';
@@ -28,6 +28,8 @@ const MAX_BODY = 10 * 1024 * 1024;
 const MAX_BLOB_BYTES = 50 * 1024 * 1024;
 const PENDING_BLOB_TTL_MS = 5 * 60 * 1000;
 const DELETE_GRACE_TTL_MS = 30 * 1000;
+const DELIVERY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_DELIVERIES = 2048;
 const SAFE_INLINE_BLOB_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf', 'text/plain']);
 const EXT_BLOB_MIMES = {
   '.png': 'image/png',
@@ -224,8 +226,23 @@ export function startServer({
   const sqliteStore = new SqliteWorkspaceStore(DATA);
   let store = sqliteStore.read();
   const subscribers = new Set();
+  const deliveries = new Map();
   const sweepTimers = new Set();
   let closing;
+  let activeBackup;
+
+  async function prepareBackup(file) {
+    const rev = await sqliteStore.backupTo(file);
+    const hash = createHash('sha256');
+    for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+    return {
+      'content-type': 'application/vnd.sqlite3',
+      'content-length': fs.statSync(file).size,
+      'cache-control': 'no-store',
+      'x-gr8r-rev': String(rev),
+      'x-gr8r-sha256': hash.digest('hex'),
+    };
+  }
 
   const readBlobMeta = blobId => {
     try {
@@ -255,7 +272,10 @@ export function startServer({
   const writeBlobMeta = (blobId, meta) => {
     const dest = path.join(BLOBS_DIR, blobId);
     if (!fs.existsSync(dest)) return;
-    writeFileAtomic(`${dest}.json`, JSON.stringify(meta));
+    const file = `${dest}.json`;
+    const existing = fs.lstatSync(file, { throwIfNoEntry: false });
+    const permissions = existing?.isFile() ? { finalMode: existing.mode & 0o777, preserveGid: existing.gid } : {};
+    writeFileAtomic(file, JSON.stringify(meta), { mode: 0o600, ...permissions });
   };
   const unlinkBlob = blobId => {
     try {
@@ -370,7 +390,8 @@ export function startServer({
       extra = { ...extra, vary: [extra.vary, 'Accept-Encoding'].filter(Boolean).join(', ') };
       if (encoding) {
         res.writeHead(code, { 'content-type': type, ...extra, 'content-encoding': encoding });
-        pipeline(Readable.from([buf]), encoding === 'br' ? createBrotliCompress() : createGzip(), res, () => {});
+        const compressor = encoding === 'br' ? createBrotliCompress({ params: { [constants.BROTLI_PARAM_QUALITY]: 4 } }) : createGzip();
+        pipeline(Readable.from([buf]), compressor, res, () => {});
         return;
       }
     }
@@ -511,6 +532,10 @@ export function startServer({
       const event = String(req.headers['x-github-event'] || '').trim();
       if (event === 'ping') return send(res, 200, { ok: true, event: 'ping' });
       if (event !== 'pull_request') return send(res, 202, { accepted: false, event });
+      const delivery = req.headers['x-github-delivery']?.trim();
+      if (delivery && deliveries.get(delivery) > Date.now()) {
+        return send(res, 200, { ok: true, duplicate: true, changed: false, rev: store.rev, updated: [] });
+      }
       let payload;
       try {
         payload = JSON.parse(rawBuf.toString('utf8'));
@@ -522,6 +547,12 @@ export function startServer({
         const { state, result } = editWorkspace(store.state, draft => syncGitHubPullRequests(draft.data, [payload]));
         const { changed, updatedTasks } = result;
         const rev = changed ? commitState(state).rev : store.rev;
+        // Remember only successfully processed deliveries so GitHub can retry failures.
+        if (delivery) {
+          deliveries.delete(delivery);
+          deliveries.set(delivery, Date.now() + DELIVERY_TTL_MS);
+          if (deliveries.size > MAX_DELIVERIES) deliveries.delete(deliveries.keys().next().value);
+        }
         return send(res, 200, {
           ok: true,
           changed,
@@ -564,9 +595,9 @@ export function startServer({
       const extMime = EXT_BLOB_MIMES[path.extname(name).toLowerCase()];
       const mime = !hdrType || hdrType === 'application/octet-stream' ? extMime || 'application/octet-stream' : hdrType;
       const blobId = createHash('sha256').update(buf).digest('hex');
-      fs.mkdirSync(BLOBS_DIR, { recursive: true });
+      fs.mkdirSync(BLOBS_DIR, { recursive: true, mode: 0o700 });
       const dest = path.join(BLOBS_DIR, blobId);
-      if (!fs.existsSync(dest)) writeFileAtomic(dest, buf);
+      if (!fs.existsSync(dest)) writeFileAtomic(dest, buf, { mode: 0o600 });
       const now = Date.now();
       const refCounts = blobRefCounts(store.state?.data);
       const prevMeta = readBlobMeta(blobId);
@@ -640,23 +671,24 @@ export function startServer({
       });
     }
     if (url.pathname === '/api/backup/sqlite' && req.method === 'GET') {
-      const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gr8r-backup-'));
-      const file = path.join(dir, 'state.sqlite');
+      // Share the snapshot and its digest, but stream independently to each reader.
+      if (activeBackup?.rev !== store.rev) {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-backup-'));
+        const file = path.join(dir, 'state.sqlite');
+        activeBackup = { rev: store.rev, dir, file, headers: prepareBackup(file), readers: 0 };
+      }
+      const snapshot = activeBackup;
+      snapshot.readers++;
       try {
-        const rev = await sqliteStore.backupTo(file);
-        const hash = createHash('sha256');
-        for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+        const headers = await snapshot.headers;
         if (res.destroyed) return;
-        res.writeHead(200, {
-          'content-type': 'application/vnd.sqlite3',
-          'content-length': fs.statSync(file).size,
-          'cache-control': 'no-store',
-          'x-gr8r-rev': String(rev),
-          'x-gr8r-sha256': hash.digest('hex'),
-        });
-        await new Promise(resolve => pipeline(fs.createReadStream(file), res, resolve));
+        res.writeHead(200, headers);
+        await new Promise(resolve => pipeline(fs.createReadStream(snapshot.file), res, resolve));
       } finally {
-        await fs.promises.rm(dir, { recursive: true, force: true });
+        if (--snapshot.readers === 0) {
+          if (activeBackup === snapshot) activeBackup = undefined;
+          await fs.promises.rm(snapshot.dir, { recursive: true, force: true });
+        }
       }
       return;
     }
