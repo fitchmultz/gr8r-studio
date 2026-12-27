@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { applyWorkspacePatch, createDefaultState, createProject, deleteTasks, diffWorkspacePatch, applyTaskPatch, createTask } from '../../src/core/domain.js';
 import { SqliteWorkspaceStore, WORKSPACE_TABLES, liteState } from '../store-sqlite.js';
+import { editWorkspace } from '../workspace-draft.js';
 import {
   S,
   adoptDeltas,
@@ -50,6 +51,54 @@ function sqliteDir(t) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test('failed edits isolate nested data, and successful edits preserve untouched rows and SQLite deltas', t => {
+  const initial = createDefaultState();
+  initial.data.tasks[0].subtasks = [{ id: 's', title: 'Review', done: false }];
+  initial.data.notifs = Array.from({ length: 403 }, (_, i) => ({ id: `n${i}`, at: i % 7, read: i % 2 === 0 }));
+  initial.data.activity = Array.from({ length: 210 }, (_, i) => ({ id: `a${i}`, at: i % 3 }));
+  const before = structuredClone(initial);
+  const edit = ({ data }) => {
+    data.tasks[0].subtasks[0].done = true;
+    data.activity.unshift({ id: 'new', at: 2 });
+    data.notifs.unshift({ id: 'notice', at: 6, read: false });
+    data.notifs[2].read = true;
+    return data.tasks[0];
+  };
+  assert.throws(
+    () =>
+      editWorkspace(initial, draft => {
+        edit(draft);
+        draft.data.tasks.reverse();
+        draft.data.tasks[0].labels.push('test');
+        throw new Error('rollback');
+      }),
+    /rollback/,
+  );
+  assert.deepEqual(initial, before);
+  const { state, result } = editWorkspace(initial, edit);
+  assert.equal(result, state.data.tasks[0]);
+  assert.equal(state.data.projects, initial.data.projects);
+  assert.equal(state.data.tasks[1], initial.data.tasks[1]);
+  assert.equal(state.data.activity[1], initial.data.activity[0]);
+  assert.equal(state.data.notifs[1], initial.data.notifs[0]);
+  const cloned = structuredClone(initial);
+  edit(cloned);
+  assert.deepEqual(structuredClone(state), cloned);
+  const dir = sqliteDir(t);
+  function commit(name, next) {
+    const db = new SqliteWorkspaceStore(path.join(dir, name));
+    try {
+      const prev = db.commit(initial, { rev: 0, state: null });
+      db.commit(next, prev);
+      return { snapshot: db.read(), changes: db.changes(1, 2) };
+    } finally {
+      db.close();
+    }
+  }
+  assert.deepEqual(commit('shared.sqlite', state), commit('clone.sqlite', cloned));
+  assert.deepEqual(initial, before);
+});
 
 test('SQLite commits only changed rows, rolls back failed writes, and provides a restorable online backup', async t => {
   const dir = sqliteDir(t),
@@ -694,29 +743,10 @@ test('the CLI requires a token and honors GR8R_DATA, DIST and PORT', async t => 
   const noToken = spawn(process.execPath, [serverPath], { env: { ...process.env, GR8R_TOKEN: '' } });
   assert.equal(await new Promise(done => noToken.on('exit', done)), 1);
 
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-cli-'));
-  fs.mkdirSync(path.join(tmp, 'dist'));
-  fs.writeFileSync(path.join(tmp, 'dist', 'index.html'), '<!doctype html><title>cli</title>');
-  const dataFile = path.join(tmp, 'data', 'state.sqlite');
-  const child = spawn(process.execPath, [serverPath], {
-    env: { ...process.env, GR8R_TOKEN: 'secret', PORT: '4191', HOST: '127.0.0.1', GR8R_DATA: dataFile, DIST: path.join(tmp, 'dist') },
-  });
-  t.after(() => child.kill());
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('server did not start')), 5000);
-    child.stdout.on('data', d => {
-      if (/gr8r-server:/.test(String(d))) {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
-    child.stderr.on('data', d => {
-      clearTimeout(timer);
-      reject(new Error(String(d)));
-    });
-  });
-  assert.match(await (await fetch('http://127.0.0.1:4191/')).text(), /cli/);
-  const push = await fetch('http://127.0.0.1:4191/api/sync', {
+  const { base, dataFile } = await startStandaloneServer(t);
+  fs.writeFileSync(path.join(path.dirname(dataFile), 'index.html'), '<!doctype html><title>cli</title>');
+  assert.match(await (await fetch(base + '/')).text(), /cli/);
+  const push = await fetch(base + '/api/sync', {
     method: 'POST',
     headers: { ...auth, 'content-type': 'application/json' },
     body: JSON.stringify({ baseRev: 0, state: state('cli') }),
@@ -1382,6 +1412,33 @@ test('POST /api/github/pull-requests and HMAC POST /api/webhooks/github link PRs
   ).json();
   assert.equal(repeatRes.changed, false);
   assert.equal(repeatRes.rev, revAfterOpen);
+});
+
+test('only changed blob reference counts touch metadata, consuming leases and releasing the last reference', async t => {
+  const { base, tmp } = await withServer(t, { blobDeleteGraceMs: 0 });
+  const upload = () => fetch(base + '/api/blobs', { method: 'POST', headers: auth, body: 'hello' }).then(r => r.json());
+  const { blobId } = await upload();
+  await upload();
+  const file = path.join(tmp, 'blobs', blobId);
+  const meta = () => JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
+  const patch = async files => {
+    const r = await fetch(base + '/api/workspace', { method: 'PATCH', headers: auth, body: JSON.stringify({ patch: { files } }) });
+    assert.equal(r.status, 200);
+  };
+  const initial = createDefaultState();
+  initial.data.files = [{ id: 'one', blobId }];
+  assert.equal((await fetch(base + '/api/sync', { method: 'POST', headers: auth, body: JSON.stringify({ baseRev: 0, state: initial }) })).status, 200);
+  assert.equal(meta().pending, false);
+  assert.equal(meta().leases.length, 1);
+  const read = t.mock.method(fs, 'readFileSync');
+  assert.equal((await fetch(base + '/api/tasks/t1', { method: 'PATCH', headers: auth, body: JSON.stringify({ title: 'Edited' }) })).status, 200);
+  assert.equal(read.mock.calls.filter(call => call.arguments[0] === file + '.json').length, 0);
+  await patch({ created: [{ id: 'two', blobId }] });
+  assert.deepEqual(meta().leases, []);
+  await patch({ deleted: ['one'] });
+  assert.ok(fs.existsSync(file));
+  await patch({ deleted: ['two'] });
+  assert.ok(!fs.existsSync(file));
 });
 
 test('blob MIME validation covers uploads, stored metadata and duplicate uploads', async t => {

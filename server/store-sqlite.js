@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
-import { MAX_SUMMARY_CHARS, queryInbox } from '../src/core/domain.js';
+import { MAX_SUMMARY_CHARS } from '../src/core/domain.js';
 
 export const WORKSPACE_TABLES = ['projects', 'tasks', 'comments', 'docs', 'files', 'activity', 'notifs'];
 const tables = WORKSPACE_TABLES;
@@ -18,19 +18,21 @@ const REV_LOG_WINDOW = 4000;
 
 export const compareFeedRows = (a, b) => (b.at || 0) - (a.at || 0);
 
+const feedPage = (rows, limit) => rows.toSorted(compareFeedRows).slice(0, limit);
+const unreadCount = rows => rows.reduce((count, row) => count + Number(!row.read), 0);
+
 export function liteState(state) {
   if (!state) return null;
   const { activity = [], notifs = [] } = state.data;
-  const sortedNotifs = [...queryInbox(state.data)].sort(compareFeedRows);
   return {
     ...state,
     data: {
       ...state.data,
-      activity: [...activity].sort(compareFeedRows).slice(0, LITE_ACTIVITY_LIMIT),
+      activity: feedPage(activity, LITE_ACTIVITY_LIMIT),
       activityTotal: activity.length,
-      notifs: sortedNotifs.slice(0, LITE_NOTIFS_LIMIT),
+      notifs: feedPage(notifs, LITE_NOTIFS_LIMIT),
       notifTotal: notifs.length,
-      unreadInboxCount: sortedNotifs.filter(n => !n.read).length,
+      unreadInboxCount: unreadCount(notifs),
     },
   };
 }
@@ -69,7 +71,8 @@ function metadata(state) {
 // Positions are sent only for insertions and actual reorderings. Prepending one
 // activity event must not update or transmit every older event.
 function diffRows(before, after) {
-  const old = new Map(before.map((row, i) => [row.id, i]));
+  const old = new Map();
+  before.forEach((row, i) => old.set(row.id, i));
   const ids = new Set();
   const upserts = [],
     positions = [];
@@ -84,16 +87,46 @@ function diffRows(before, after) {
       if (index < last) reordered = true;
       last = index;
     }
-    if (index === undefined || JSON.stringify(before[index]) !== JSON.stringify(row)) upserts.push(row);
+    if (index === undefined || (before[index] !== row && JSON.stringify(before[index]) !== JSON.stringify(row))) upserts.push(row);
   });
-  return { upserts, deletes: before.filter(row => !ids.has(row.id)).map(row => row.id), positions: reordered ? after.map((row, i) => [row.id, i]) : positions };
+  return {
+    old,
+    upserts,
+    deletes: before.filter(row => !ids.has(row.id)).map(row => row.id),
+    positions: reordered ? after.map((row, i) => [row.id, i]) : positions,
+  };
 }
 
 function addRows(delta, table, changes) {
-  for (const [kind, values] of Object.entries(changes)) if (values.length) (delta[kind] ??= {})[table] = values;
+  for (const kind of ['upserts', 'deletes', 'positions']) if (changes[kind].length) (delta[kind] ??= {})[table] = changes[kind];
 }
 
 export class SqliteWorkspaceStore {
+  #pages = new WeakMap();
+  #unread = new WeakMap();
+
+  #feedDelta(delta, previous, next) {
+    const counts = { activityTotal: next.activity?.length ?? 0, notifTotal: next.notifs?.length ?? 0 };
+    delta.liteFeeds = { counts };
+    for (const table of feeds) {
+      const before = previous[table] ?? [],
+        after = next[table] ?? [];
+      if (before === after) continue;
+      const limit = table === 'activity' ? LITE_ACTIVITY_LIMIT : LITE_NOTIFS_LIMIT;
+      const old = this.#pages.get(before) ?? feedPage(before, limit);
+      // A stable sort keeps new events ahead of existing ties. No older
+      // row outside the previous prefix can enter it on a pure prepend.
+      const added = after.length - before.length;
+      const prepend = added > 0 && before.every((row, i) => row === after[i + added]);
+      const page = feedPage(prepend ? after.slice(0, added).concat(old) : after, limit);
+      addRows(delta.liteFeeds, table, diffRows(old, page));
+      this.#pages.set(after, page);
+    }
+    const notifs = next.notifs ?? [];
+    counts.unreadInboxCount = this.#unread.get(notifs) ?? unreadCount(notifs);
+    this.#unread.set(notifs, counts.unreadInboxCount);
+  }
+
   constructor(file) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
@@ -131,8 +164,14 @@ export class SqliteWorkspaceStore {
   }
 
   commit(state, previous, { rev = previous.rev + 1, isFullSync = false } = {}) {
-    for (const n of state?.data.notifs || [])
-      if (typeof n.snippet === 'string' && n.snippet.length > MAX_SUMMARY_CHARS) n.snippet = n.snippet.slice(0, MAX_SUMMARY_CHARS);
+    const notifs = state?.data.notifs;
+    if (notifs && notifs !== previous.state?.data.notifs) {
+      for (const [i, n] of notifs.entries()) {
+        if (typeof n.snippet !== 'string' || n.snippet.length <= MAX_SUMMARY_CHARS) continue;
+        if (state.data.notifs === notifs) state = { ...state, data: { ...state.data, notifs: notifs.slice() } };
+        state.data.notifs[i] = { ...n, snippet: n.snippet.slice(0, MAX_SUMMARY_CHARS) };
+      }
+    }
     const delta = { upserts: {}, deletes: {} };
     const db = this.db;
     db.exec('BEGIN IMMEDIATE');
@@ -140,10 +179,11 @@ export class SqliteWorkspaceStore {
       for (const table of tables) {
         const before = previous.state?.data[table] ?? [],
           after = state?.data[table] ?? [];
+        if (before === after) continue;
         const changes = diffRows(before, after);
         addRows(delta, table, changes);
         if (!changes.upserts.length && !changes.deletes.length && !changes.positions.length) continue;
-        const old = new Map(before.map((row, i) => [row.id, i]));
+        const { old } = changes;
         const first = after.findIndex(row => old.has(row.id));
         const shift = first < 0 ? 0 : old.get(after[first].id) - first;
         const start = (db.prepare(`SELECT min(ord) AS n FROM ${table}`).get().n ?? 0) + shift;
@@ -169,7 +209,7 @@ export class SqliteWorkspaceStore {
       const put = db.prepare('INSERT OR REPLACE INTO kv_meta VALUES(?,?)');
       for (const [key, val] of nextMeta) {
         const prev = oldMeta.get(key);
-        if (JSON.stringify(val) !== JSON.stringify(prev)) {
+        if (val !== prev && JSON.stringify(val) !== JSON.stringify(prev)) {
           put.run(key, JSON.stringify(val));
           if (key === 'collections') {
             for (const table of val) if (!prev?.includes(table)) delta.upserts[table] ??= [];
@@ -187,10 +227,7 @@ export class SqliteWorkspaceStore {
         }
       put.run('rev', JSON.stringify(rev));
       if (state && previous.state && feeds.some(k => delta.upserts[k] || delta.deletes[k] || delta.positions?.[k])) {
-        const oldLite = liteState(previous.state).data,
-          lite = liteState(state).data;
-        delta.liteFeeds = { counts: { activityTotal: lite.activityTotal, notifTotal: lite.notifTotal, unreadInboxCount: lite.unreadInboxCount } };
-        for (const table of feeds) addRows(delta.liteFeeds, table, diffRows(oldLite[table], lite[table]));
+        this.#feedDelta(delta, previous.state.data, state.data);
       }
       db.prepare('INSERT OR REPLACE INTO rev_log VALUES(?,?,?)').run(
         rev,

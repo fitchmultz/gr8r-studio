@@ -260,13 +260,13 @@ export class Gr8rClient {
     return this.auth?.token;
   }
 
-  async tryProxy(err) {
-    if (this.signal?.aborted || err.outcomeUnknown || this.proxy || !PROXY_RETRY_CODES.has(err.code)) return false;
+  async tryProxy(err, signal = this.signal) {
+    if (signal?.aborted || err.outcomeUnknown || this.proxy || !PROXY_RETRY_CODES.has(err.code)) return false;
     if (!new URL(this.apiBase).hostname.endsWith('.ts.net')) return false;
     const direct = this.transport;
     const p = new URL(TAILSCALE_PROXY);
-    const reachable = await probeTcpPort(p.hostname, +p.port, this.signal);
-    this.signal?.throwIfAborted();
+    const reachable = await probeTcpPort(p.hostname, +p.port, signal);
+    signal?.throwIfAborted();
     if (!reachable) return false;
     direct.tokens.delete(this.explicitToken);
     this.selectTransport(TAILSCALE_PROXY);
@@ -291,8 +291,8 @@ export class Gr8rClient {
     return res.json.token;
   }
 
-  async ensureToken() {
-    const { auth, signal } = this;
+  async ensureToken(signal = this.signal) {
+    const { auth } = this;
     signal?.throwIfAborted();
     if (auth.token) return auth.token;
 
@@ -318,7 +318,7 @@ export class Gr8rClient {
       return await Promise.race([pending.promise, cancelled.promise]);
     } catch (err) {
       // Each waiter switches routes before joining the proxy's own bootstrap.
-      if (await this.tryProxy(err)) return this.ensureToken();
+      if (await this.tryProxy(err, signal)) return this.ensureToken(signal);
       throw err;
     } finally {
       signal?.removeEventListener('abort', abort);
@@ -332,28 +332,33 @@ export class Gr8rClient {
     }
   }
 
-  async authorizedRequest(apiPath, opts) {
+  async authorizedRequest(apiPath, opts, signal = this.signal) {
     const writes = opts.method !== 'GET';
     const send = async token => {
-      this.signal?.throwIfAborted();
+      signal?.throwIfAborted();
       try {
-        return await this.sendRaw(apiPath, {
-          ...opts,
-          headers: {
-            authorization: `Bearer ${token}`,
-            ...(this.agent ? { 'x-gr8r-agent': encodeURIComponent(this.agent) } : {}),
-            ...opts.headers,
+        return await this.sendRaw(
+          apiPath,
+          {
+            ...opts,
+            headers: {
+              authorization: `Bearer ${token}`,
+              ...(this.agent ? { 'x-gr8r-agent': encodeURIComponent(this.agent) } : {}),
+              ...opts.headers,
+            },
           },
-        });
+          signal,
+        );
       } catch (err) {
-        if (await this.tryProxy(err)) return this.authorizedRequest(apiPath, opts);
+        if (await this.tryProxy(err, signal)) return this.authorizedRequest(apiPath, opts, signal);
         if (!writes) throw err;
         throw Object.assign(new Error(err?.message ?? String(err), { cause: err }), { outcomeUnknown: true });
       }
     };
     let res;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const token = await this.ensureToken();
+      const token = await this.ensureToken(signal);
+      signal?.throwIfAborted();
       const generation = this.auth.generation;
       res = await send(token);
       if (res.status !== 401 && res.status !== 403) break;
@@ -371,13 +376,41 @@ export class Gr8rClient {
     return res;
   }
 
-  async request(method, apiPath, body) {
-    const res = await this.authorizedRequest(apiPath, {
-      method,
-      headers: body !== undefined ? { 'content-type': 'application/json' } : {},
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
+  async request(method, apiPath, body, signal = this.signal) {
+    const res = await this.authorizedRequest(
+      apiPath,
+      {
+        method,
+        headers: body !== undefined ? { 'content-type': 'application/json' } : {},
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      },
+      signal,
+    );
     return res.json;
+  }
+
+  async taskViews(refs) {
+    const views = [];
+    // Limit in-flight reads, but report the first failure in argument order,
+    // even when a later key fails faster. Never start another batch on error.
+    const batchSize = 6;
+    const controller = new AbortController();
+    const signal = this.signal ? AbortSignal.any([this.signal, controller.signal]) : controller.signal;
+    try {
+      for (let i = 0; i < refs.length; i += batchSize) {
+        const batch = refs.slice(i, i + batchSize).map(ref => {
+          const view = this.request('GET', `/tasks/${encodeURIComponent(ref)}`, undefined, signal);
+          // Observe early rejections until their turn in the ordered loop.
+          view.catch(() => {});
+          return view;
+        });
+        for (const view of batch) views.push(await view);
+      }
+    } catch (err) {
+      controller.abort();
+      throw err;
+    }
+    return views;
   }
 
   async *patchTasks(refs, patch) {
@@ -1545,8 +1578,7 @@ export async function runCli(argv, io = {}) {
     if (sub === 'view') {
       const refs = pos.slice(2);
       if (!refs.length) throw new Error('Usage: gr8r task view <key-or-id> [<key-or-id> ...]');
-      const views = [];
-      for (const ref of refs) views.push(await client.request('GET', `/tasks/${encodeURIComponent(ref)}`));
+      const views = await client.taskViews(refs);
       if (opts.json) {
         if (views.length === 1) return outJson(views[0]);
         return outJson({

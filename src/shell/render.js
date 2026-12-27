@@ -93,13 +93,23 @@ export function pageTitle() {
   return `${t} · ${D().ws.name}`;
 }
 /* Anything clickable is keyboard-reachable: non-native [data-a] controls get a role and a tab stop. */
-export function makeFocusable() {
-  for (const el of document.querySelectorAll('[data-a]:not(button):not(a):not(input):not(label):not(select):not(textarea):not([tabindex])')) {
+export function makeFocusable(root = document) {
+  for (const el of root.querySelectorAll('[data-a]:not(button):not(a):not(input):not(label):not(select):not(textarea):not([tabindex])')) {
     if (el.matches('.scrim,.modal-wrap,.drawer-scrim,.side-scrim')) continue;
     el.tabIndex = 0;
     if (!el.hasAttribute('role')) el.setAttribute('role', el.dataset.a === 'go' ? 'link' : 'button');
   }
 }
+
+// Most overlay interactions don't change the underlying page. Compare the
+// rendered markup, not mutable store references. Imperative changes (drag
+// styles, loading buttons) and live form values invalidate the comparison.
+let shellHtml;
+const invalidateShell = () => {
+  shellHtml = undefined;
+};
+let shellObserver;
+
 export function render() {
   applyPrefs();
   const prevOv = render._ov || {};
@@ -125,9 +135,23 @@ export function render() {
     /* not supported here; safe to skip */
   }
   const keep = $$('[data-keep]').map(el => [el.dataset.keep, el.scrollTop, el.scrollLeft]);
-  $('#app').innerHTML = renderShell();
-  $('#layer').innerHTML = renderLayer();
-  makeFocusable();
+  const app = $('#app');
+  const layer = $('#layer');
+  if (!shellObserver) {
+    shellObserver = new MutationObserver(invalidateShell);
+    app.addEventListener('input', invalidateShell, true);
+    app.addEventListener('change', invalidateShell, true);
+  }
+  if (shellObserver.takeRecords().length) invalidateShell();
+  shellObserver.disconnect();
+  const html = renderShell();
+  const replaceShell = html !== shellHtml;
+  if (replaceShell) {
+    app.innerHTML = html;
+    shellHtml = html;
+  }
+  layer.innerHTML = renderLayer();
+  makeFocusable(replaceShell ? document : layer);
   keep.forEach(([k, t, l]) => {
     const el = document.querySelector(`[data-keep="${CSS.escape(k)}"]`);
     if (el) {
@@ -168,6 +192,7 @@ export function render() {
     if (live && !S.ui.loading) live.textContent = title.split(' · ').slice(0, -1).join(', ');
   }
   afterRender();
+  shellObserver.observe(app, { subtree: true, childList: true, attributes: true, characterData: true });
 }
 export function afterRender() {
   selectMenu.close();

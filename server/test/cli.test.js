@@ -60,6 +60,29 @@ async function startEndpoint(t, handler) {
   return { url: `http://127.0.0.1:${server.address().port}`, env: { GR8R_CONFIG: '/dev/null' }, transports };
 }
 
+test('task views overlap, retain argument order and stop at the first error without waiting for later keys', { timeout: 5000 }, async t => {
+  const pending = new Map();
+  const disconnected = Promise.withResolvers();
+  const options = await startEndpoint(t, (req, res) => {
+    const key = req.url.split('/').at(-1);
+    pending.set(key, res);
+    if (key === 'hang') res.on('close', disconnected.resolve);
+    if (pending.has('a') && pending.has('b')) {
+      pending.get('b').end('{"rev":2}');
+      pending.get('a').end('{"rev":1}');
+      pending.clear();
+    }
+    if (pending.has('first') && pending.has('second') && pending.has('hang')) {
+      pending.get('second').writeHead(404).end('{"error":"second"}');
+      pending.get('first').writeHead(404).end('{"error":"first"}');
+    }
+  });
+  using client = new Gr8rClient({ ...options, token: 'test' });
+  assert.deepEqual(await client.taskViews(['a', 'b']), [{ rev: 1 }, { rev: 2 }]);
+  await assert.rejects(client.taskViews(['first', 'second', 'hang']), { status: 404, message: 'first' });
+  await disconnected.promise;
+});
+
 test('clients share a connection and bootstrap per route, preserving agent and explicit token isolation', async t => {
   const seen = [];
   const sockets = new Set();

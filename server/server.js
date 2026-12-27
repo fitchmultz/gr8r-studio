@@ -14,11 +14,12 @@ import path from 'node:path';
 import { pipeline, Readable } from 'node:stream';
 import { createGzip, createBrotliCompress } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { DomainError, formatTaskForApi, syncGitHubPullRequests } from '../src/core/domain.js';
+import { DomainError, taskFormatter, syncGitHubPullRequests } from '../src/core/domain.js';
 import { handleDomainApi } from './api.js';
 import { writeFileAtomic } from './atomic-file.js';
 import { blobRefCounts, sanitizeStateBlobs } from './blobs.js';
 import { liteState, SqliteWorkspaceStore, WORKSPACE_TABLES } from './store-sqlite.js';
+import { editWorkspace } from './workspace-draft.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /* The workspace blob is ~100 KB; 10 MB bounds request memory while leaving room to grow. */
@@ -328,6 +329,7 @@ export function startServer({
     const nextCounts = blobRefCounts(state?.data);
     for (const [bid, nextCount] of nextCounts) {
       const prevCount = prevCounts.get(bid) || 0;
+      if (nextCount === prevCount) continue;
       const meta = readBlobMeta(bid);
       if (meta) {
         const liveLeases = Array.isArray(meta.leases) ? meta.leases.filter(exp => exp > now) : [];
@@ -517,14 +519,14 @@ export function startServer({
       }
       if (!store.state) return send(res, 202, { accepted: false, reason: 'uninitialized', rev: store.rev });
       try {
-        const draft = structuredClone(store.state);
-        const { changed, updatedTasks } = syncGitHubPullRequests(draft.data, [payload]);
-        const rev = changed ? commitState(draft).rev : store.rev;
+        const { state, result } = editWorkspace(store.state, draft => syncGitHubPullRequests(draft.data, [payload]));
+        const { changed, updatedTasks } = result;
+        const rev = changed ? commitState(state).rev : store.rev;
         return send(res, 200, {
           ok: true,
           changed,
           rev,
-          updated: updatedTasks.map(t => formatTaskForApi(draft.data, t)),
+          updated: updatedTasks.map(taskFormatter(state.data)),
         });
       } catch (err) {
         if (err instanceof DomainError) return send(res, err.status || 400, { error: err.message });
@@ -681,9 +683,9 @@ export function startServer({
       }
       if (baseRev !== store.rev) return send(res, 409, store);
       const prevCounts = blobRefCounts(store.state?.data);
-      const nextState = structuredClone(state);
-      const { changed: blobSanitized, droppedFiles } = sanitizeStateBlobs(nextState.data, prevCounts, hasBlob);
-      commitState(nextState, { isFullSync: true });
+      // JSON.parse already gave this request an isolated snapshot.
+      const { changed: blobSanitized, droppedFiles } = sanitizeStateBlobs(state.data, prevCounts, hasBlob);
+      commitState(state, { isFullSync: true });
       return send(res, 200, {
         rev: store.rev,
         ...(blobSanitized ? { merged: true, state: store.state } : {}),

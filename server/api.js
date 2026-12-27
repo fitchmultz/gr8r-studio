@@ -4,6 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
 import { blobRefCounts, normalizeBlobRef, sanitizeStateBlobs } from './blobs.js';
 import { FEED_PAGE_SIZE, MAX_FEED_PAGE_SIZE, compareFeedRows, liteState } from './store-sqlite.js';
+import { editWorkspace } from './workspace-draft.js';
 import {
   DomainError,
   addComment,
@@ -38,6 +39,8 @@ import {
   formatNotifForApi,
   formatProjectForApi,
   formatTaskForApi,
+  indexById,
+  taskFormatter,
   isWorkspacePatchEmpty,
   markAllNotifsRead,
   mentionsWorkspaceOwner,
@@ -162,9 +165,10 @@ function patchTask(req, { data, prefs }, targetBefore, body) {
   const notifsBeforePatch = (data.notifs || []).length;
   const trimmedComment = hasComment ? rawComment.trim() : '';
   const closing = isClosedStatus(patchBody.status) && !isClosedStatus(targetBefore.status);
+  const tasks = closing ? indexById(data.tasks) : null;
   const blockedBefore = closing
     ? queryTasks(data, { status: 'open' }).filter(t => {
-        const deps = openDepsOfTask(data, t);
+        const deps = openDepsOfTask(data, t, tasks);
         return deps.length === 1 && deps[0].id === targetBefore.id;
       })
     : [];
@@ -195,7 +199,7 @@ function patchTask(req, { data, prefs }, targetBefore, body) {
       )
     : undefined;
   const unblocked = blockedBefore
-    .filter(t => !t.archived && !isClosedStatus(t.status) && !openDepsOfTask(data, t).length)
+    .filter(t => !t.archived && !isClosedStatus(t.status) && !openDepsOfTask(data, t, tasks).length)
     .map(({ key, title }) => ({ key, title }));
   return {
     task: formatTaskForApi(data, out.task),
@@ -251,14 +255,13 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
     return cur;
   };
   const commitMutation = (cur, body, fn) => {
-    const draft = cur.state ? structuredClone(cur.state) : createDefaultState();
-    const out = fn(draft.data, body, draft);
+    const { state, result: out } = editWorkspace(cur.state ?? createDefaultState(), draft => fn(draft.data, body, draft));
     if (out?.__unchanged && cur.state) {
       const rest = { ...out };
       delete rest.__unchanged;
       return { rev: cur.rev, ...rest };
     }
-    const committed = commitState(draft);
+    const committed = commitState(state);
     return { rev: committed.rev, ...out };
   };
   const mutate = async fn => {
@@ -345,13 +348,15 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         const merged = baseRev !== cur.rev;
         return send(res, 200, { rev: cur.rev, merged, ...(merged ? { state: cur.state } : {}) });
       }
-      const draft = structuredClone(cur.state);
       const prevCounts = blobRefCounts(cur.state?.data);
-      const { rekeyed, reconciled } = applyWorkspacePatch(draft, body.patch);
-      const { changed: blobSanitized, droppedFiles } = sanitizeStateBlobs(draft.data, prevCounts, hasBlob);
+      const { state, result } = editWorkspace(cur.state, draft => {
+        const { rekeyed, reconciled } = applyWorkspacePatch(draft, body.patch);
+        return { rekeyed, reconciled, ...sanitizeStateBlobs(draft.data, prevCounts, hasBlob) };
+      });
+      const { rekeyed, reconciled, changed: blobSanitized, droppedFiles } = result;
       const lite = url.searchParams.get('lite') === '1';
       const merged = baseRev !== cur.rev || rekeyed || blobSanitized || (!lite && Boolean(reconciled));
-      const committed = commitState(draft);
+      const committed = commitState(state);
       const deltas = lite && !merged ? changesSince(baseRev)?.deltas : undefined;
       return send(res, 200, {
         rev: committed.rev,
@@ -373,16 +378,18 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
       if (!cur.state) {
         return send(res, 409, { error: 'uninitialized', rev: cur.rev });
       }
-      const draft = structuredClone(cur.state);
-      const { changed, updatedTasks } = syncGitHubPullRequests(draft.data, rawList, {
-        by: resolveActor(draft.data, body.by),
-        agent: resolveRequestAgent(req, body),
-      });
-      const rev = changed ? commitState(draft).rev : cur.rev;
+      const { state, result } = editWorkspace(cur.state, draft =>
+        syncGitHubPullRequests(draft.data, rawList, {
+          by: resolveActor(draft.data, body.by),
+          agent: resolveRequestAgent(req, body),
+        }),
+      );
+      const { changed, updatedTasks } = result;
+      const rev = changed ? commitState(state).rev : cur.rev;
       return send(res, 200, {
         rev,
         changed,
-        updated: updatedTasks.map(t => formatTaskForApi(draft.data, t)),
+        updated: updatedTasks.map(taskFormatter(state.data)),
       });
     }
 
@@ -395,7 +402,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
       return send(res, 200, {
         rev,
         query: q,
-        tasks: r.tasks.map(t => formatTaskForApi(state.data, t)),
+        tasks: r.tasks.map(taskFormatter(state.data)),
         projects: r.projects.map(p => formatProjectForApi(state, p)),
         people: r.people,
         files: (r.files || []).map(f => formatFileForApi(state.data, f)),
@@ -518,7 +525,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
           const { rev, state } = readView();
           const d = state.data;
           const p = requireProject(d, ref);
-          const tasks = queryTasks(d, { project: p.id, archived: url.searchParams.get('archived') }).map(t => formatTaskForApi(d, t));
+          const tasks = queryTasks(d, { project: p.id, archived: url.searchParams.get('archived') }).map(taskFormatter(d));
           const docs = docsOfProject(d, p.id).map(doc => formatDocForApi(d, doc));
           return send(res, 200, { rev, project: formatProjectForApi(state, p), tasks, docs });
         }
@@ -675,9 +682,10 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         } else {
           matches = queryTasks(d, { ...filters, project: projects[0] || filters.project }, opts);
         }
+        const format = taskFormatter(d);
         const tasks = matches.map(t => {
-          if (filters.view !== 'summary') return formatTaskForApi(d, t);
-          const item = formatTaskForApi(d, { ...t, desc: '' });
+          if (filters.view !== 'summary') return format(t);
+          const item = format({ ...t, desc: '' });
           delete item.desc;
           delete item.descMarkdown;
           delete item.description;
@@ -699,7 +707,7 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
                 sessionId: item.sessionId ?? body.sessionId,
               }),
             );
-            return { tasks: created.map(t => formatTaskForApi(data, t)) };
+            return { tasks: created.map(taskFormatter(data)) };
           }
           const t = createTask(data, mapApiTaskInput(body, { mode: 'create' }), {
             by,
@@ -749,26 +757,26 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
         const body = parseJsonBody(await readBody(req));
         const cur = mutationBase(body);
         if (!cur) return;
-        const draft = cur.state ? structuredClone(cur.state) : createDefaultState();
-        const by = resolveActor(draft.data, body.by);
         const agent = resolveRequestAgent(req, body);
-        const claimed = claimNextReadyTask(
-          draft.data,
-          {
-            project: body.project,
-            parent: body.parent,
-            label: body.label,
-            priority: body.priority,
-            assignee: body.assignee,
-            status: body.status,
-          },
-          { by, agent, status: body.claimStatus, ttlMs: body.ttlMs, sessionId: body.sessionId },
+        const { state, result: claimed } = editWorkspace(cur.state ?? createDefaultState(), draft =>
+          claimNextReadyTask(
+            draft.data,
+            {
+              project: body.project,
+              parent: body.parent,
+              label: body.label,
+              priority: body.priority,
+              assignee: body.assignee,
+              status: body.status,
+            },
+            { by: resolveActor(draft.data, body.by), agent, status: body.claimStatus, ttlMs: body.ttlMs, sessionId: body.sessionId },
+          ),
         );
         if (!claimed) {
           return send(res, 200, { rev: cur.rev, task: null });
         }
-        const committed = commitState(draft);
-        return send(res, 200, { rev: committed.rev, task: formatTaskForApi(draft.data, claimed) });
+        const committed = commitState(state);
+        return send(res, 200, { rev: committed.rev, task: formatTaskForApi(state.data, claimed) });
       }
       if (segments.length === 2) {
         const ref = segments[1];
@@ -776,13 +784,15 @@ export async function handleDomainApi({ req, res, url, getStore, changesSince, c
           const { rev, state } = readView();
           const d = state.data;
           const t = requireTask(d, ref);
-          const subIssues = childrenOfTask(d, t.id).map(c => formatTaskForApi(d, c));
+          const children = childrenOfTask(d, t.id);
+          const format = children.length ? taskFormatter(d) : task => formatTaskForApi(d, task);
+          const subIssues = children.map(format);
           const comments = commentsOfTask(d, t.id).map(c => enrichComment(d, c));
           const activity = d.activity
             .filter(a => a.task === t.id)
             .slice(0, 50)
             .map(a => enrichActivity(d, a));
-          return send(res, 200, { rev, task: formatTaskForApi(d, t), subIssues, comments, activity });
+          return send(res, 200, { rev, task: format(t), subIssues, comments, activity });
         }
         if (method === 'PATCH') {
           const result = await mutate((data, body, state) => patchTask(req, state, requireTask(data, ref), body));
