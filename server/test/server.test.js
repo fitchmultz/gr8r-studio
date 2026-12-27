@@ -608,11 +608,11 @@ test('embedded server shutdown bounds the drain of an unfinished POST', { timeou
   assert.ok(!fs.existsSync(`${srv.dataFile}-wal`));
 });
 
-async function startStandaloneServer(t) {
+async function startStandaloneServer(t, requestedPort = 0) {
   const distDir = sqliteDir(t);
   const dataFile = path.join(sqliteDir(t), 'state.sqlite');
   const child = spawn(process.execPath, [fileURLToPath(new URL('../server.js', import.meta.url))], {
-    env: { ...process.env, GR8R_TOKEN: 'secret', HOST: '127.0.0.1', PORT: '0', GR8R_DATA: dataFile, DIST: distDir },
+    env: { ...process.env, GR8R_TOKEN: 'secret', HOST: '127.0.0.1', PORT: String(requestedPort), GR8R_DATA: dataFile, DIST: distDir },
   });
   const exited = once(child, 'exit');
   t.after(async () => {
@@ -743,7 +743,12 @@ test('the CLI requires a token and honors GR8R_DATA, DIST and PORT', async t => 
   const noToken = spawn(process.execPath, [serverPath], { env: { ...process.env, GR8R_TOKEN: '' } });
   assert.equal(await new Promise(done => noToken.on('exit', done)), 1);
 
-  const { base, dataFile, distDir } = await startStandaloneServer(t);
+  const probe = net.createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address();
+  await probe[Symbol.asyncDispose]();
+  const { base, dataFile, distDir } = await startStandaloneServer(t, port);
+  assert.equal(new URL(base).port, String(port));
   fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><title>cli</title>');
   assert.match(await (await fetch(base + '/')).text(), /cli/);
   const push = await fetch(base + '/api/sync', {
