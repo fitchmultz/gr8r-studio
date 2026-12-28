@@ -504,15 +504,12 @@ async function runRoamOrderScenario(options) {
   /** @type {readonly string[]} */
   let discoveredOrder = [];
   await runCheck(checks, `roam (${orderLabel}): direct, codemode, sections, restart, reload & sibling coexistence`, async () => {
-    const builtInFiles = assertString(host.builtInPlugin('files'), 'builtInPlugin(files)');
-    const builtInDocs = assertString(host.builtInPlugin('docs'), 'builtInPlugin(docs)');
-    const builtInContext = assertString(host.builtInPlugin('context'), 'builtInPlugin(context)');
-    const builtInMentions = assertString(host.builtInPlugin('mentions'), 'builtInPlugin(mentions)');
+    const builtIns = ['mentions', 'files', 'docs', 'context', 'environments', 'prompt'].map(name =>
+      assertString(host.builtInPlugin(name), `builtInPlugin(${name})`),
+    );
 
     const serverPlugins = siblingBeforeGr8r ? [siblingPluginDir, stagedRoot, host.testModelProvider] : [host.testModelProvider, stagedRoot, siblingPluginDir];
-    const harnessPlugins = siblingBeforeGr8r
-      ? [siblingPluginDir, stagedRoot, builtInMentions, builtInFiles, builtInDocs, builtInContext]
-      : [builtInMentions, builtInFiles, builtInDocs, builtInContext, stagedRoot, siblingPluginDir];
+    const harnessPlugins = siblingBeforeGr8r ? [siblingPluginDir, stagedRoot, ...builtIns] : [...builtIns, stagedRoot, siblingPluginDir];
 
     const server = await Promise.resolve(host.testServer({ plugins: serverPlugins }, host.backgroundContext));
     /** @type {unknown} */
