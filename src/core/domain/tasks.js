@@ -233,7 +233,9 @@ export function duplicateTask(data, taskOrRef, opts = {}) {
     }
     return targetProject.id === src.project ? activeProjectParent(data, targetProject.id, src.parent, null) : null;
   }
-  const clonedAttachments = Array.from(Array.isArray(src.attachments) ? src.attachments : [], a => ({
+  const sourceAttachments = Array.isArray(src.attachments) ? src.attachments : [];
+  const sourceFiles = new Map(rowsOf(data.files).map(f => [f.id, f]));
+  const clonedAttachments = Array.from(sourceAttachments, a => ({
     ...structuredClone(a),
     id: uid('f'),
     by,
@@ -287,9 +289,16 @@ export function duplicateTask(data, taskOrRef, opts = {}) {
     delete copy.claimedAt;
     if (clonedAttachments.length > 0) {
       data.files = Array.isArray(data.files) ? data.files : [];
-      for (const original of clonedAttachments.toReversed()) {
+      for (let i = clonedAttachments.length - 1; i >= 0; i -= 1) {
+        const cloned = clonedAttachments[i];
+        const sourceId = sourceAttachments[i]?.id;
+        const sourceFile = sourceId !== undefined ? sourceFiles.get(sourceId) : undefined;
+        if (cloned === undefined) {
+          continue;
+        }
         data.files.unshift({
-          ...structuredClone(original),
+          ...structuredClone(cloned),
+          ...(sourceFile?.file !== undefined ? { file: sourceFile.file } : {}),
           project: targetProject.id,
           task: copy.id,
         });
@@ -316,7 +325,7 @@ export function deleteTasks(data, idsOrRefs) {
       t.discoveredFrom = null;
     }
   });
-  data.comments = data.comments.filter(c => !set.has(c.task));
+  data.comments = rowsOf(data.comments).filter(c => !set.has(c.task));
   if (Array.isArray(data.files)) {
     data.files = data.files.filter(f => isPlainObject(f) && (!hasText(f.task) || !set.has(f.task)));
   }

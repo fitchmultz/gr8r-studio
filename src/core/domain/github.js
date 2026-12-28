@@ -51,30 +51,27 @@ function normalizeIncomingPullRequest(raw) {
   if (repo === '' || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0) {
     throw new DomainError('Pull request requires valid repo ("owner/name") and positive integer number', 400);
   }
-  const { state, merged, draft } = pullRequestState();
-  const url = pullRequestUrl();
+  const mergedAt = parseTimestampMs(pr.mergedAt ?? pr.merged_at ?? payload.mergedAt);
 
   return {
     repo,
     number,
     ...pullRequestText(),
-    url,
-    state,
-    merged,
-    draft,
+    url: pullRequestUrl(),
+    ...pullRequestState(),
     updatedAt: parseTimestampMs(pr.updatedAt ?? pr.updated_at ?? payload.updatedAt),
     createdAt: parseTimestampMs(pr.createdAt ?? pr.created_at ?? payload.createdAt),
-    mergedAt: parseTimestampMs(pr.mergedAt ?? pr.merged_at ?? payload.mergedAt),
+    mergedAt,
   };
   function pullRequestText() {
     const title = pr.title ?? payload.title;
     const body = pr.body ?? payload.body;
     const headRef = pr.headRef ?? pr.headRefName ?? (isPlainObject(pr.head) ? pr.head.ref : undefined) ?? payload.headRef;
     return {
-      title: typeof title === 'string' ? title.trim() : '',
+      title: typeof title === 'string' ? title.trim() : undefined,
       body: typeof body === 'string' ? body : '',
       bodyProvided: pr.body !== undefined || payload.body !== undefined,
-      headRef: typeof headRef === 'string' ? headRef.trim() : '',
+      headRef: typeof headRef === 'string' ? headRef.trim() : undefined,
     };
   }
   function pullRequestUrl() {
@@ -82,23 +79,15 @@ function normalizeIncomingPullRequest(raw) {
       typeof pr.url === 'string' && pr.url !== '' && !pr.url.includes('api.github.com/')
         ? pr.url
         : [pr.html_url, pr.htmlUrl, payload.url, payload.htmlUrl].find(Boolean);
-    const rawUrl = typeof candidate === 'string' ? candidate.trim() : '';
-    const nextUrl = /^https?:\/\/\S+$/i.test(rawUrl) ? rawUrl : `https://github.com/${repo}/pull/${number}`;
-
-    return nextUrl;
+    return typeof candidate === 'string' ? candidate.trim() : undefined;
   }
 
   function pullRequestState() {
-    const originalState = pr.state ?? payload.state;
-    const stateRaw = (typeof originalState === 'string' ? originalState : 'open').trim().toLowerCase();
-    const nextMerged = [pr.merged, payload.merged, pr.mergedAt, pr.merged_at].some(Boolean) || stateRaw === 'merged';
-    let nextState = stateRaw === 'closed' ? 'closed' : 'open';
-    if (nextMerged) {
-      nextState = 'merged';
-    }
-    const nextDraft = nextState === 'open' ? Boolean(pr.draft ?? pr.isDraft ?? payload.draft) : false;
-
-    return { state: nextState, merged: nextMerged, draft: nextDraft };
+    const state = pr.state ?? payload.state;
+    const draft = pr.draft ?? pr.isDraft ?? payload.draft;
+    const normalized = typeof state === 'string' ? state.trim().toLowerCase() : undefined;
+    const merged = pr.merged === true || payload.merged === true || mergedAt > 0;
+    return { state: merged ? 'merged' : normalized, draft: draft === undefined ? undefined : Boolean(draft) };
   }
 
   function repositoryName() {
@@ -111,9 +100,9 @@ function normalizeIncomingPullRequest(raw) {
   }
 }
 
-/** @param {WorkspaceData} data @param {{title?:string,headRef?:string,body?:string}} pr */
+/** @param {WorkspaceData} data @param {{title?:string|undefined,headRef?:string|undefined,body?:string}} pr */
 export function extractPullRequestTaskRefs(data, pr) {
-  /** @type {Map<string,{closing:boolean,source?:string,explicitRef?:boolean}>} */
+  /** @type {Map<string,{closing:boolean,source?:string}>} */
   const refs = new Map();
   const keys = [
     ...new Set(
@@ -223,6 +212,9 @@ function unsatisfiedMergedPartials(taskPrs, preExistingMergedKeys) {
   return taskPrs.filter(p => p.state === 'merged' && p.closing === true && isIncompleteStackMerge(taskPrs, p, preExistingMergedKeys));
 }
 
+/** @param {TaskPrLink} link */
+const blocksCompletion = link => link.state === 'open' && (link.source !== 'mention' || link.closing === true);
+
 /** @param {WorkspaceData} data @param {Set<string>} incomingKeys */
 function findPullRequestMentions(data, incomingKeys) {
   /** @type {Map<string,Set<string>>} */
@@ -258,23 +250,33 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
   const preExistingMergedByTask = new Map(
     rowsOf(data.tasks).map(t => [t.id, new Set((t.prs || []).filter(p => p.state === 'merged').map(p => pullRequestKey(p.repo, p.number)))]),
   );
-  /** @param {WorkspaceTask} taskObj */
-  const hasSatisfiedPostCancelMerge = taskObj => {
-    if (taskObj.status !== 'canceled' || (taskObj.prs || []).some(x => x.state === 'open')) {
-      return false;
+  /** @param {WorkspaceTask} task @param {TaskPrLink} previous */
+  function onOpenLinkRemoved(task, previous) {
+    const prs = task.prs ?? [];
+    if (!blocksCompletion(previous)) {
+      return;
     }
-    const preMerged = preExistingMergedByTask.get(taskObj.id) || new Set();
-    const nowUnsatisfied = unsatisfiedMergedPartials(taskObj.prs ?? [], preMerged);
-    return (taskObj.prs ?? []).some(
+    const merges = prs.filter(x => x.state === 'merged' && x.closing === true && (x.mergedSeq ?? 0) > (previous.linkedSeq ?? 0));
+    if (task.status === 'review' && previous.draft !== true && merges.length === 0 && !prs.some(x => blocksCompletion(x) && x.draft !== true)) {
+      applyTaskPatch(data, task, { status: 'progress' }, { by, agent: opts.agent, now, source: 'github' });
+      return;
+    }
+    if (prs.some(blocksCompletion) || task.status === 'done') {
+      return;
+    }
+    const preMerged = preExistingMergedByTask.get(task.id) ?? new Set();
+    const partials = unsatisfiedMergedPartials(prs, preMerged);
+    const merged = merges.find(
       m =>
-        m.state === 'merged' &&
-        m.closing === true &&
-        m.mergedAtExact === true &&
-        (!hasNumber(taskObj.canceledAt) || (hasNumber(m.mergedAt) && m.mergedAt > taskObj.canceledAt)) &&
-        !isIncompleteStackMerge(taskObj.prs ?? [], m, preMerged) &&
-        !nowUnsatisfied.some(p => isNewerPartialThan(p, m)),
+        !isIncompleteStackMerge(prs, m, preMerged) &&
+        !partials.some(p => isNewerPartialThan(p, m)) &&
+        (task.status !== 'canceled' || (m.mergedAtExact === true && (m.mergedAt ?? 0) > (task.canceledAt ?? 0))),
     );
-  };
+    if (merged) {
+      const snippet = `${merged.repo}#${merged.number}${hasText(merged.title) ? ': ' + merged.title : ''}`;
+      applyTaskPatch(data, task, { status: 'done' }, { by, agent: opts.agent, now, source: 'github', snippet });
+    }
+  }
 
   /** @type {Set<string>} */
   const touchedIds = new Set();
@@ -291,9 +293,18 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
       return;
     }
 
-    const refs = extractPullRequestTaskRefs(data, incoming);
     /** @param {TaskPrLink} x */
     const samePr = x => pullRequestKey(x.repo, x.number) === prKey;
+    /** @type {TaskPrLink | null} */
+    let existingPr = null;
+    for (const task of data.tasks) {
+      const found = task.prs?.find(samePr);
+      if (found && !isMentionStub(found)) {
+        existingPr = found;
+        break;
+      }
+    }
+    const refs = extractPullRequestTaskRefs(data, referenceFields());
     let unlinkedAny = false;
 
     collectReferences();
@@ -301,7 +312,7 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
     for (const [taskId, refInfo] of refs) {
       syncReference(taskId, refInfo);
     }
-    /** @param {string} taskId @param {{closing:boolean,source?:string,explicitRef?:boolean}} refInfo */
+    /** @param {string} taskId @param {{closing:boolean,source?:string}} refInfo */
     function syncReference(taskId, refInfo) {
       const linkedTask = findTask(data, taskId);
       if (!linkedTask) {
@@ -315,22 +326,14 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
         return;
       }
 
+      const fallback = prev ?? existingPr;
+      const state = incoming.state ?? fallback?.state ?? 'open';
       const { linkedSeq, mergedSeq } = linkSequence();
 
       const link = buildLink();
-      if (!link) {
-        return;
+      if (link && !deepEqual(prev, link)) {
+        updateLink(link);
       }
-      if (deepEqual(prev, link)) {
-        if (hasSatisfiedPostCancelMerge(t)) {
-          applyTaskPatch(data, t, { status: 'done' }, { by, agent: opts.agent, now, source: 'github' });
-          touchedIds.add(t.id);
-          changed = true;
-        }
-        return;
-      }
-
-      updateLink(link);
       /** @param {TaskPrLink} nextLink */
       function updateLink(nextLink) {
         const preMerged = preExistingMergedByTask.get(t.id) || new Set();
@@ -349,10 +352,10 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
         const prSnippet = hasText(nextLink.title) ? `${prLabel}: ${nextLink.title}` : prLabel;
         recordLinkActivity();
 
-        const mentionOnly = refInfo.source === 'mention' && refInfo.explicitRef !== true;
-        const firstMetadata = !prev || isMentionStub(prev);
+        const mentionOnly = refInfo.source === 'mention';
+        const firstMetadata = !prev || isMentionStub(prev) || (prev.source === 'mention' && !mentionOnly);
         const { becameOpenDraft, becameOpenReady } = openTransitions();
-        const { becameMerged, becameClosedUnmerged, allowMergeComplete } = closeTransitions();
+        const { becameMerged, allowMergeComplete } = closeTransitions();
 
         advanceStatus();
 
@@ -365,29 +368,27 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
             }
           } else if (becameOpenReady === true) {
             onReady();
-          } else if (becameMerged === true && nextLink.closing === true) {
+          } else if (becameMerged && nextLink.closing === true) {
             onMerged();
           } else if (gainedMergedAt && nextLink.closing === true && prevUnsatisfied.length > 0) {
             onMergeTimestamp();
-          } else if (becameClosedUnmerged) {
-            onClosed();
           }
-          if (hasSatisfiedPostCancelMerge(t)) {
-            applyTaskPatch(data, t, { status: 'done' }, { by, agent: opts.agent, now, source: 'github', snippet: prSnippet });
+          if (prev && (!blocksCompletion(nextLink) || becameOpenDraft)) {
+            onOpenLinkRemoved(t, prev);
           }
         }
 
         function closeTransitions() {
-          const nextBecameMerged = nextLink.state === 'merged' && (!prev || prev.state !== 'merged' || (prev.closing !== true && nextLink.closing));
-          const nextBecameClosedUnmerged = nextLink.state === 'closed' && prev?.state === 'open';
+          const gainedExactTime = t.status === 'canceled' && nextLink.mergedAtExact === true && prev?.mergedAtExact !== true;
+          const nextBecameMerged = nextLink.state === 'merged' && (prev?.state !== 'merged' || prev.closing !== true || gainedExactTime);
           const nextAllowMergeComplete =
             t.status !== 'done' && (t.status !== 'canceled' || (incoming.mergedAt !== 0 && (!hasNumber(t.canceledAt) || incoming.mergedAt > t.canceledAt)));
 
-          return { becameMerged: nextBecameMerged, becameClosedUnmerged: nextBecameClosedUnmerged, allowMergeComplete: nextAllowMergeComplete };
+          return { becameMerged: nextBecameMerged, allowMergeComplete: nextAllowMergeComplete };
         }
 
         function openTransitions() {
-          const nextBecameOpenDraft = nextLink.state === 'open' && nextLink.draft === true && (firstMetadata || prev.state !== 'open');
+          const nextBecameOpenDraft = nextLink.state === 'open' && nextLink.draft === true && (firstMetadata || prev.state !== 'open' || prev.draft !== true);
           const nextBecameOpenReady =
             nextLink.state === 'open' &&
             nextLink.draft !== true &&
@@ -396,16 +397,8 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
           return { becameOpenDraft: nextBecameOpenDraft, becameOpenReady: nextBecameOpenReady };
         }
 
-        function onClosed() {
-          const hasReadyOpen = prs.some(x => x.state === 'open' && x.draft !== true);
-          const hasMergedClosing = prs.some(x => x.state === 'merged' && x.closing === true);
-          if (t.status === 'review' && !hasReadyOpen && !hasMergedClosing) {
-            applyTaskPatch(data, t, { status: 'progress' }, { by, agent: opts.agent, now, source: 'github', snippet: prSnippet });
-          }
-        }
-
         function onMergeTimestamp() {
-          const hasOpenPr = prs.some(x => x.state === 'open');
+          const hasOpenPr = prs.some(blocksCompletion);
           if (!hasOpenPr) {
             const nowUnsatisfied = unsatisfiedMergedPartials(prs, preMerged);
             const nowKeys = new Set(nowUnsatisfied.map(p => pullRequestKey(p.repo, p.number)));
@@ -417,7 +410,7 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
         }
 
         function onMerged() {
-          const hasOpenPr = prs.some(x => x.state === 'open');
+          const hasOpenPr = prs.some(blocksCompletion);
           if (!hasOpenPr) {
             const nowUnsatisfied = unsatisfiedMergedPartials(prs, preMerged);
             const waitingOnStack = isIncompleteStackMerge(prs, nextLink, preMerged) || nowUnsatisfied.some(p => isNewerPartialThan(p, nextLink));
@@ -447,13 +440,13 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
         function recordLinkActivity() {
           if (!prev || prev.state !== nextLink.state || prev.draft !== nextLink.draft) {
             if (nextLink.state === 'merged') {
-              logActivity(data, 'merged PR on', t, quotedPrLabel, { by, now });
+              logActivity(data, 'merged PR on', t, quotedPrLabel, { by, agent: opts.agent, now });
             } else if (nextLink.state === 'closed' && prev) {
-              logActivity(data, 'closed PR on', t, quotedPrLabel, { by, now });
+              logActivity(data, 'closed PR on', t, quotedPrLabel, { by, agent: opts.agent, now });
             } else if (!prev) {
-              logActivity(data, 'linked PR to', t, quotedPrLabel, { by, now });
+              logActivity(data, 'linked PR to', t, quotedPrLabel, { by, agent: opts.agent, now });
             } else if (prev.draft === true && nextLink.draft !== true) {
-              logActivity(data, 'marked PR ready on', t, quotedPrLabel, { by, now });
+              logActivity(data, 'marked PR ready on', t, quotedPrLabel, { by, agent: opts.agent, now });
             }
           }
         }
@@ -462,33 +455,34 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
       }
 
       function buildLink() {
-        const nextLink = normalizeTaskPrLink({
+        /** @type {Partial<TaskPrLink>} */
+        const prior = fallback ?? {};
+        return normalizeTaskPrLink({
           repo: incoming.repo,
           number: incoming.number,
-          title: incoming.title,
-          url: incoming.url,
-          headRef: incoming.headRef,
-          state: incoming.state,
-          draft: incoming.draft,
+          title: incoming.title ?? prior.title,
+          url: incoming.url ?? prior.url,
+          headRef: incoming.headRef ?? prior.headRef,
+          state,
+          draft: incoming.draft ?? prior.draft,
           closing: refInfo.closing,
           source: refInfo.source,
-          updatedAt: incoming.updatedAt,
-          createdAt: nonZero(incoming.createdAt) ?? prev?.createdAt,
-          observedOpenAt: nonZero(prev?.observedOpenAt) ?? (incoming.state === 'open' ? (nonZero(incoming.createdAt) ?? now) : undefined),
+          updatedAt: nonZero(incoming.updatedAt) ?? prior.updatedAt,
+          createdAt: nonZero(incoming.createdAt) ?? prior.createdAt,
+          observedOpenAt: nonZero(prev?.observedOpenAt) ?? (state === 'open' ? (nonZero(incoming.createdAt) ?? now) : undefined),
           linkedSeq,
           mergedSeq,
           mergedAt: mergedTimestamp(),
-          mergedAtExact: incoming.state === 'merged' && Boolean(nonZero(incoming.mergedAt) ?? prev?.mergedAtExact),
+          mergedAtExact: state === 'merged' && Boolean(nonZero(incoming.mergedAt) ?? prior.mergedAtExact),
         });
-
-        return nextLink;
       }
 
       function linkSequence() {
         let maxSeq = prs.reduce((m, x) => Math.max(m, x.linkedSeq ?? 0, x.mergedSeq ?? 0), 0);
-        const nextLinkedSeq = nonZero(prev?.linkedSeq) ?? ++maxSeq;
+        const reopened = prev?.state === 'closed' && state === 'open';
+        const nextLinkedSeq = reopened ? ++maxSeq : (nonZero(prev?.linkedSeq) ?? ++maxSeq);
         let nextMergedSeq;
-        if (incoming.state === 'merged') {
+        if (state === 'merged') {
           nextMergedSeq = prev?.state === 'merged' ? nonZero(prev.mergedSeq) : undefined;
           nextMergedSeq ??= maxSeq + 1;
         }
@@ -497,14 +491,14 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
       }
 
       function mergedTimestamp() {
-        if (incoming.state !== 'merged') {
+        if (state !== 'merged') {
           return;
         }
         if (incoming.mergedAt !== 0) {
           return incoming.mergedAt;
         }
-        if (prev?.state === 'merged') {
-          return nonZero(prev.mergedAt) ?? undefined;
+        if (fallback?.state === 'merged') {
+          return nonZero(fallback.mergedAt) ?? undefined;
         }
         return nonZero(incoming.updatedAt) ?? (prev?.state === 'open' ? now : undefined);
       }
@@ -522,22 +516,25 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
       }
     }
 
+    function referenceFields() {
+      if (incoming.bodyProvided && existingPr && (incoming.title === undefined || incoming.headRef === undefined)) {
+        return { title: incoming.title ?? existingPr.title, headRef: incoming.headRef ?? existingPr.headRef, body: incoming.body };
+      }
+      return incoming;
+    }
+
     function collectReferences() {
       const linkedByMention = mentions.get(prKey) ?? new Set();
-      /** @param {WorkspaceTask} task */
-      function previousLink(task) {
-        return task.prs?.find(samePr);
-      }
       for (const t of data.tasks) {
-        const ref = refs.get(t.id);
-        const prev = previousLink(t);
-        const fromMention = prev?.source === 'mention' || linkedByMention.has(t.id);
-        if (fromMention || (prev && !incoming.bodyProvided)) {
-          refs.set(t.id, {
-            closing: ref?.closing ?? prev?.closing ?? false,
-            ...(fromMention ? { source: 'mention', explicitRef: Boolean(ref) } : {}),
-          });
-        } else if (prev && !ref) {
+        if (refs.has(t.id)) {
+          continue;
+        }
+        const prev = t.prs?.find(samePr);
+        if (prev && !incoming.bodyProvided) {
+          refs.set(t.id, { closing: prev.closing === true, ...(prev.source === 'mention' ? { source: 'mention' } : {}) });
+        } else if (prev?.source === 'mention' || linkedByMention.has(t.id)) {
+          refs.set(t.id, { closing: false, source: 'mention' });
+        } else if (prev) {
           unlink(t, prev);
         }
       }
@@ -549,9 +546,8 @@ export function syncGitHubPullRequests(data, rawInputs, opts = {}) {
         return;
       }
       t.prs = (t.prs ?? []).filter(x => !samePr(x));
-      if (prev.state === 'open' && hasSatisfiedPostCancelMerge(t)) {
-        applyTaskPatch(data, t, { status: 'done' }, { by, agent: opts.agent, now, source: 'github' });
-      }
+      logActivity(data, 'unlinked PR from', t, `“${prev.repo}#${prev.number}”`, { by, agent: opts.agent, now });
+      onOpenLinkRemoved(t, prev);
       touchTask(data, t, Math.max(t.updated ?? 0, now));
       touchedIds.add(t.id);
       changed = true;

@@ -8,25 +8,32 @@ import { markdownToHtml } from '../core/markdown.js';
 import { needsPill, prLink, soloAssignee } from '../ui/execution.js';
 import { isClosedStatus } from '../core/constants.js';
 import { D, S, childrenOf, commentsOf, isOver, mem, pColor, proj, task } from '../core/store.js';
-import { FT, agentBadge, av, filePrev, fileType, progBar, stIcon } from '../ui/helpers.js';
+import { FT, agentBadge, av, filePrev, fileType, mentionList, progBar, stIcon } from '../ui/helpers.js';
 import { fxc } from '../shell/render.js';
-import { cellLabels, cellDue, cellPrio, cellProject, cellStatus } from '../components/task-list.js';
+import { cellAssignee, cellLabels, cellDue, cellPrio, cellProject, cellStatus } from '../components/task-list.js';
 import { modalHtml } from './modals.js';
 import { popHtml } from './popovers.js';
 import { paletteHtml } from './palette.js';
 import { subtaskHtml } from '../features/subtasks.js';
 
+export function drawerIsModal() {
+  return !!(S.ui.drawer && (S.ui.drawerFull || matchMedia('(max-width: 640px)').matches));
+}
+
 export function renderLayer() {
   const u = S.ui;
   let h = '';
   if (u.drawer && task(u.drawer))
-    h += (u.drawerFull ? `<div class="drawer-scrim full${u.fx.drawer ? ' enter' : ''}" data-a="closeDrawer"></div>` : '') + drawerHtml(task(u.drawer));
+    h +=
+      (drawerIsModal() ? `<div class="drawer-scrim${u.drawerFull ? ' full' : ''}${u.fx.drawer ? ' enter' : ''}" data-a="closeDrawer"></div>` : '') +
+      drawerHtml(task(u.drawer));
   u.modals.forEach((m, i) => {
     const en = u.fx.modal === i + 1;
     h += `<div class="scrim${en ? ' enter' : ''}" data-a="closeModal" style="z-index:${60 + i * 2}"></div><div class="modal-wrap" data-a="closeModalBg" style="z-index:${61 + i * 2}">${en ? modalHtml(m).replace('class="modal ', 'class="modal enter ') : modalHtml(m)}</div>`;
   });
   if (u.palette) h += `<div class="scrim" data-a="closePalette" style="z-index:89"></div>${paletteHtml()}`;
   if (u.pop) h += popHtml(u.pop);
+  if (u.mention) h += mentionList();
   return h;
 }
 
@@ -48,16 +55,8 @@ export function drawerHtml(t) {
   const createdLine = `<div class="act-line"><span class="ico">${ic('plus', 13)}</span><span class="grow">Task created</span><time class="faint">${ago(t.created)}</time></div>`;
   const tab = u.drawerTab;
   const ups = (u.uploads || []).filter(x => x.task === t.id);
-  const ment =
-    u.mention && u.mention.tid === t.id
-      ? D()
-          .members.filter(
-            m => m.name.toLowerCase().startsWith(u.mention.q.toLowerCase()) || m.name.split(' ')[1]?.toLowerCase().startsWith(u.mention.q.toLowerCase()),
-          )
-          .slice(0, 5)
-      : [];
   const sub = u.subOpen && u.subOpen.tid === t.id ? t.subtasks.find(s => s.id === u.subOpen.sid) : null;
-  return `<aside class="drawer ${u.drawerFull ? 'full' : ''} ${u.fx.drawer ? 'enter' : ''} ${u.fx.tabs ? 'fx-tabs' : ''}" role="dialog" aria-modal="${u.drawerFull}" aria-labelledby="d-h" tabindex="-1">
+  return `<aside class="drawer ${u.drawerFull ? 'full' : ''} ${u.fx.drawer ? 'enter' : ''} ${u.fx.tabs ? 'fx-tabs' : ''}" role="dialog" aria-modal="${drawerIsModal()}" aria-labelledby="d-h" tabindex="-1">
     <h2 class="sr" id="d-h">${sub ? 'Subtask: ' + esc(sub.title) : 'Task: ' + esc(t.title)}</h2>
     <div class="drawer-h">
       <button class="pillbtn" data-a="go" data-r="project" data-id="${esc(p.id)}" data-tab="board" style="font-size:12.5px"><span class="pdot" style="--c:${pColor(p)}"></span>${esc(p.name)}</button>${parentTask ? `<span class="faint">/</span><button class="pillbtn mono" data-a="openTask" data-id="${esc(parentTask.id)}" title="${esc(parentTask.title)}" style="font-size:11.5px;padding:0 6px">${esc(parentTask.key)}</button>` : ''}<span class="faint">/</span><span class="mono faint" style="font-size:11.5px;padding:0 6px">${esc(t.key)}</span>
@@ -75,7 +74,7 @@ export function drawerHtml(t) {
         : `
       ${t.status === 'done' ? `<div class="alert ok" style="margin-bottom:12px">${ic('circle-check', 15)}<span>Completed ${t.completedAt ? ago(t.completedAt) : ''}. <button class="link" data-a="toggleDone" data-id="${esc(t.id)}">Reopen task</button></span></div>` : t.status === 'canceled' ? `<div class="alert" style="margin-bottom:12px">${ic('circle-slash', 15)}<span>Canceled ${t.canceledAt ? ago(t.canceledAt) : ''}. <button class="link" data-a="toggleDone" data-id="${esc(t.id)}">Reopen task</button></span></div>` : isOver(t) ? `<div class="alert danger" style="margin-bottom:12px">${ic('clock-alert', 15)}<span>Overdue by ${-diffD(parse(t.due), TODAY)} day${-diffD(parse(t.due), TODAY) > 1 ? 's' : ''}. <button class="link" data-a="pop" data-pop="date" data-field="due" data-id="${esc(t.id)}">Reschedule</button></span></div>` : ''}
       <textarea class="ttl-edit" id="d-title" rows="1" data-autosize data-blur="commitDrawerTitle" data-key-enter="blur" data-id="${esc(t.id)}" aria-label="Task title">${esc(t.title)}</textarea>
-      <div class="reader-meta"><div>${cellStatus(t)}${(t.prs || []).map(pr => prLink(pr)).join('')}${cellPrio(t)}${cellProject(t)}${cellLabels(t)}</div><div>
+      <div class="reader-meta"><div>${cellStatus(t)}${cellAssignee(t)}${(t.prs || []).map(pr => prLink(pr)).join('')}${cellPrio(t)}${cellProject(t)}${cellLabels(t)}</div><div>
         <button class="pillbtn" data-a="pop" data-pop="parent" data-id="${esc(t.id)}">${ic('corner-left-up', 13)}${esc(parentTask?.key || 'Parent')}</button>${cellDue(t)}
         <button class="pillbtn" data-a="pop" data-pop="estimate" data-id="${esc(t.id)}">${ic('timer', 13)}${esc(t.estimate || 'Estimate')}</button>
         <button class="pillbtn" data-a="pop" data-pop="deps" data-id="${esc(t.id)}">${ic('git-branch', 13)}Dependencies</button></div></div>
@@ -92,9 +91,9 @@ export function drawerHtml(t) {
         <div class="subt" style="color:var(--text-3)">${ic('plus', 15)}<input class="inline-in" id="d-sub" data-key-enter="addSub" data-id="${esc(t.id)}" placeholder="Add subtask" aria-label="Add subtask" style="font-size:13.5px"></div>
       </div>
 
-      <div class="dsec"><div class="dsec-h"><h3>Attachments</h3><span class="cnt">${t.attachments.length}</span><div class="acts"><label class="btn btn-sm btn-ghost" style="cursor:pointer">${ic('upload', 13)}Upload<input type="file" multiple hidden data-in="uploadFiles" data-task="${esc(t.id)}" data-project="${esc(t.project)}"></label></div></div>
-        ${ups.map(x => `<div class="upl" style="margin-bottom:6px"><span class="ftype" style="--c:${FT[fileType(x.name)].c}">${ic(FT[fileType(x.name)].i, 14)}</span><div class="grow"><div class="row"><span class="trunc">${esc(x.name)}</span><span class="sp"></span><span class="faint num" id="upct-${x.id}" style="font-size:11px">${x.pct}%</span></div><div class="prog" style="margin-top:5px"><i id="upbar-${x.id}" style="width:${x.pct}%"></i></div></div></div>`).join('')}
-        ${t.attachments.length ? `<div class="att">${t.attachments.map(f => `<div class="attc" data-a="filePreview" data-tid="${esc(t.id)}" data-aid="${esc(f.id)}" role="button" tabindex="0">${filePrev(f)}<div class="fi"><div class="trunc" style="font-weight:500">${esc(f.name)}</div><div class="faint">${FT[f.type]?.n || 'File'} · ${esc(f.size)}</div></div><button class="ibtn ibtn-xs x" data-a="rmAttach" data-id="${esc(t.id)}" data-aid="${esc(f.id)}" aria-label="Remove attachment">${ic('x', 12)}</button></div>`).join('')}</div>` : !ups.length ? `<label class="dropzone" style="padding:12px" data-dropzone-task="${esc(t.id)}">${ic('paperclip', 15)}<span>Drop files or click to attach</span><input type="file" multiple hidden data-in="uploadFiles" data-task="${esc(t.id)}" data-project="${esc(t.project)}"></label>` : ''}
+      <div class="dsec"><div class="dsec-h"><h3>Attachments</h3><span class="cnt">${t.attachments.length}</span><div class="acts"><label class="btn btn-sm btn-ghost" style="cursor:pointer">${ic('upload', 13)}Upload<input class="sr" type="file" multiple data-in="uploadFiles" data-task="${esc(t.id)}" data-project="${esc(t.project)}"></label></div></div>
+        ${ups.map(x => `<div class="upl" style="margin-bottom:6px"><span class="ftype" style="--c:${FT[fileType(x.name)].c}">${ic(FT[fileType(x.name)].i, 14)}</span><div class="grow"><div class="row"><span class="trunc">${esc(x.name)}</span><span class="sp"></span><span class="faint num" id="upct-${x.id}" style="font-size:11px">Uploading…</span></div></div></div>`).join('')}
+        ${t.attachments.length ? `<div class="att">${t.attachments.map(f => `<div class="attc" data-a="filePreview" data-tid="${esc(t.id)}" data-aid="${esc(f.id)}" role="button" tabindex="0">${filePrev(f)}<div class="fi"><div class="trunc" style="font-weight:500">${esc(f.name)}</div><div class="faint">${FT[f.type]?.n || 'File'} · ${esc(f.size)}</div></div><button class="ibtn ibtn-xs x" data-a="rmAttach" data-id="${esc(t.id)}" data-aid="${esc(f.id)}" aria-label="Remove attachment">${ic('x', 12)}</button></div>`).join('')}</div>` : !ups.length ? `<label class="dropzone" style="padding:12px" data-dropzone-task="${esc(t.id)}">${ic('paperclip', 15)}<span>Drop files or click to attach</span><input class="sr" type="file" multiple data-in="uploadFiles" data-task="${esc(t.id)}" data-project="${esc(t.project)}"></label>` : ''}
       </div>
 
       <div class="dsec">
@@ -113,9 +112,8 @@ export function drawerHtml(t) {
           tab === 'comments'
             ? `
           <div class="row" style="align-items:flex-start;gap:10px;margin-top:8px">${av(D().me, 'md', false)}<div class="grow" style="position:relative">
-            <div class="cbox"><textarea id="d-cmt" data-in="draft" data-id="${esc(t.id)}" data-key-mod-enter="postComment" placeholder="Write a Markdown comment…" aria-label="Comment" rows="2" data-autosize>${esc(u.drafts[t.id] || '')}</textarea>
-            <div class="row"><button class="ibtn ibtn-xs" data-a="insertAt" data-id="${esc(t.id)}" data-tip="Mention someone" aria-label="Mention">${ic('at-sign', 14)}</button><label class="ibtn ibtn-xs" data-tip="Attach file" style="cursor:pointer">${ic('paperclip', 14)}<input type="file" multiple hidden data-in="uploadFiles" data-task="${esc(t.id)}" data-project="${esc(t.project)}"></label><span class="sp"></span><span class="faint hide-m" style="font-size:11px">${MOD}+Enter</span><button class="btn btn-primary btn-sm" data-a="postComment" data-id="${esc(t.id)}">Comment</button></div></div>
-            ${ment.length ? `<div class="pop" style="position:absolute;top:auto;bottom:calc(100% + 4px);left:0">${ment.map(m => `<button class="mi" data-a="pickMention" data-id="${esc(t.id)}" data-name="${esc(m.name)}">${av(m.id, 'sm', false)}${esc(m.name)}<span class="r">${esc(m.title)}</span></button>`).join('')}</div>` : ''}
+            <div class="cbox"><textarea id="d-cmt" data-in="draft" data-id="${esc(t.id)}" data-key-mod-enter="postComment" placeholder="Write a Markdown comment…" aria-label="Comment" rows="2" data-autosize>\n${esc(u.drafts[t.id] || '')}</textarea>
+            <div class="row"><button class="ibtn ibtn-xs" data-a="insertAt" data-tip="Mention someone" aria-label="Mention">${ic('at-sign', 14)}</button><label class="ibtn ibtn-xs" data-tip="Attach file to task" aria-label="Attach file to task" style="cursor:pointer">${ic('paperclip', 14)}<input class="sr" type="file" multiple data-in="uploadFiles" data-task="${esc(t.id)}" data-project="${esc(t.project)}"></label><span class="sp"></span><span class="faint hide-m" style="font-size:11px">${MOD}+Enter</span><button class="btn btn-primary btn-sm" data-a="postComment" data-id="${esc(t.id)}">Comment</button></div></div>
           </div></div>
           ${cs.length ? cs.map(commentHtml).join('') : `<p class="faint" style="font-size:13px;margin:10px 0">No comments yet. Start the conversation.</p>`}`
             : `

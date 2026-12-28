@@ -17,14 +17,34 @@ export function pageInbox() {
     ['update', 'Updates'],
   ];
   const cat = S.ui.inboxCat;
-  let ns = D()
+  const base = D()
     .notifs.slice()
     .sort((a, b) => b.at - a.at);
-  const count = k => (k === 'all' ? unreadNotifCount() : ns.filter(n => n.type === k && !n.read).length);
-  const hasMore = hasMoreFeed('notifs');
-  ns = ns.filter(n => cat === 'all' || n.type === cat);
-  if (S.ui.inboxUnread) ns = ns.filter(n => !n.read);
+  const count = k => (k === 'all' ? unreadNotifCount() : base.filter(n => n.type === k && !n.read).length);
   const sel = D().notifs.find(n => n.id === S.ui.inboxSel) || null;
+  const hasMore = hasMoreFeed('notifs');
+  let ns = base.filter(n => cat === 'all' || n.type === cat);
+  if (S.ui.inboxUnread) ns = ns.filter(n => !n.read || (sel && n.id === sel.id));
+  const catName = cats.find(([k]) => k === cat)?.[1] || 'this category';
+  const unreadTotal = unreadNotifCount();
+  let emptyTitle = "You're all caught up.";
+  let emptyCopy = 'New mentions, assignments, and comments will show up here.';
+  if (!base.length && !hasMore) {
+    emptyTitle = 'No notifications yet';
+  } else if (S.ui.inboxUnread && unreadTotal === 0) {
+    emptyCopy = cat !== 'all' ? `No unread notifications in ${catName}.` : 'No unread notifications.';
+  } else if (hasMore) {
+    emptyTitle = S.ui.inboxUnread ? 'No unread notifications loaded' : 'No notifications in this view';
+    emptyCopy = S.ui.inboxUnread
+      ? 'Older notifications may still be unread. Use Load older to check.'
+      : 'Older notifications may match this view. Use Load older to check.';
+  } else if (S.ui.inboxUnread) {
+    emptyTitle = cat !== 'all' ? `No unread notifications in ${catName}` : 'No unread notifications in this view';
+    emptyCopy = 'Try another category or clear the Unread filter.';
+  } else if (cat !== 'all') {
+    emptyTitle = `No notifications in ${catName}`;
+    emptyCopy = 'Try another category.';
+  }
   return `<div class="page flush">
     <div style="display:grid;grid-template-columns:minmax(0,420px) minmax(0,1fr);flex:1;min-height:0" class="inbox-grid">
       <style>@media(max-width:900px){.inbox-grid{grid-template-columns:minmax(0,1fr)!important}.inbox-prev{display:${sel ? 'flex' : 'none'}!important;position:fixed;inset:0;z-index:48;background:var(--surface)}}</style>
@@ -32,9 +52,9 @@ export function pageInbox() {
         <div style="padding:18px var(--gutter) 0" class="row"><h1 style="font-size:var(--fs-xl);margin:0;font-weight:600;letter-spacing:-.015em">Inbox</h1><span class="sp"></span>
           <label class="row" style="font-size:12px;color:var(--text-2);gap:6px;cursor:pointer"><input type="checkbox" class="toggle" data-a="toggleUnreadOnly" ${S.ui.inboxUnread ? 'checked' : ''}>Unread</label>
           <button class="ibtn ibtn-sm" data-a="markAllRead" data-tip="Mark all as read" aria-label="Mark all as read">${ic('check-check', 15)}</button></div>
-        <div class="tabs inbox-tabs" role="tablist">${cats.map(([k, n]) => `<button role="tab" class="tab ${cat === k ? 'on' : ''}" data-a="set" data-k="inboxCat" data-v="${k}">${n}${count(k) ? `<span class="cnt">${count(k)}</span>` : ''}</button>`).join('')}</div>
+        <div class="tabs inbox-tabs" role="tablist" aria-label="Inbox categories">${cats.map(([k, n]) => `<button role="tab" aria-selected="${cat === k}" class="tab ${cat === k ? 'on' : ''}" data-a="set" data-k="inboxCat" data-v="${k}">${n}${count(k) ? `<span class="cnt">${count(k)}</span>` : ''}</button>`).join('')}</div>
         <div class="inbox-list" data-keep="inbox-list">
-          ${ns.length ? ns.map(n => inboxItem(n, sel && sel.id === n.id)).join('') : empty('inbox', "You're all caught up.", S.ui.inboxUnread ? 'No unread notifications in this category.' : 'New mentions, assignments, and comments will show up here.', '', 'sm')}
+          ${ns.length ? ns.map(n => inboxItem(n, sel && sel.id === n.id)).join('') : empty('inbox', emptyTitle, emptyCopy, '', 'sm')}
           ${hasMore ? `<div style="padding:12px var(--gutter);text-align:center"><button class="btn btn-secondary btn-sm" data-a="loadMoreNotifs">Load older (${remainingFeedCount('notifs')} more)</button></div>` : ''}
         </div>
       </div>
@@ -75,19 +95,24 @@ export function inboxItem(n, on) {
 export function inboxPreview(n) {
   const t = n.task ? task(n.task) : null;
   const p = n.project ? proj(n.project) : t ? proj(t.project) : null;
+  const readBtn = `<button class="ibtn ibtn-sm" data-a="toggleRead" data-id="${esc(n.id)}" data-tip="${n.read ? 'Mark as unread' : 'Mark as read'}" aria-label="${n.read ? 'Mark as unread' : 'Mark as read'}">${ic(n.read ? 'mail' : 'mail-open', 15)}</button>`;
   if (!t)
-    return `<div style="padding:24px 28px"><button class="btn btn-sm btn-ghost" data-a="set" data-k="inboxSel" data-v="" style="margin:-4px 0 12px -8px">${ic('arrow-left', 14)}Back</button><div class="alert danger">${ic('triangle-alert', 16)}<div><b>${esc(n.text)}</b><div class="muted" style="margin-top:2px">${esc(n.snippet)}</div></div></div>${p ? `<div style="margin-top:14px"><button class="btn btn-secondary" data-a="go" data-r="project" data-id="${p.id}" data-tab="overview">Open project</button></div>` : ''}</div>`;
-  const cs = commentsOf(t.id).slice(-4);
+    return `<div style="padding:24px 28px"><div class="row" style="margin:-4px 0 12px -8px"><button class="btn btn-sm btn-ghost" data-a="set" data-k="inboxSel" data-v="">${ic('arrow-left', 14)}Back</button><span class="sp"></span>${readBtn}</div><div class="alert danger">${ic('triangle-alert', 16)}<div><b>${esc(n.text)}</b><div class="muted" style="margin-top:2px">${esc(n.snippet)}</div></div></div>${p ? `<div style="margin-top:14px"><button class="btn btn-secondary" data-a="go" data-r="project" data-id="${p.id}" data-tab="overview">Open project</button></div>` : ''}</div>`;
+  const allComments = commentsOf(t.id);
+  const cs = allComments.slice(-4);
+  const earlier = allComments.slice(0, Math.max(0, allComments.length - 4));
   return `<div class="row" style="height:46px;padding:0 16px;border-bottom:1px solid var(--border);gap:8px;flex-shrink:0">
       <button class="ibtn ibtn-sm" data-a="set" data-k="inboxSel" data-v="" aria-label="Back">${ic('arrow-left', 15)}</button>
       ${p ? `<span class="pdot" style="--c:${pColor(p)}"></span><span class="muted" style="font-size:12.5px">${esc(p.name)}</span>` : ''}<span class="faint mono">${t.key}</span><span class="sp"></span>
+      ${readBtn}
       <button class="btn btn-sm btn-secondary" data-a="openTask" data-id="${t.id}">${ic('panel-right-open', 14)}Open task</button></div>
     <div style="padding:24px 28px;max-width:720px;width:100%">
       <h2 style="font-size:var(--fs-xl);margin:0 0 10px;font-weight:600;letter-spacing:-.015em">${esc(t.title)}</h2>
       <div class="row" style="flex-wrap:wrap;gap:4px;margin-bottom:18px">${cellStatus(t)}${(t.prs || []).map(pr => prLink(pr)).join('')}${cellAssignee(t)}${cellPrio(t)}${cellDue(t)}</div>
-      <div class="eyebrow" style="margin-bottom:4px">Conversation</div>
+      <div class="eyebrow" style="margin-bottom:4px">Conversation${allComments.length ? ` · ${allComments.length}` : ''}</div>
+      ${earlier.length ? `<details style="margin:6px 0 10px"><summary class="faint" style="font-size:12px;cursor:pointer">Show ${earlier.length} earlier repl${earlier.length === 1 ? 'y' : 'ies'}</summary>${earlier.map(commentHtml).join('')}</details>` : ''}
       ${cs.length ? cs.map(commentHtml).join('') : `<p class="muted">${esc(n.snippet)}</p>`}
-      <div class="cbox" style="margin-top:10px"><textarea id="inbox-reply" data-in="draft" data-id="${t.id}" data-key-mod-enter="postComment" placeholder="Reply… use @ to mention" aria-label="Reply">${esc(S.ui.drafts[t.id] || '')}</textarea>
-      <div class="row"><span class="faint" style="font-size:11.5px">${MOD}+Enter to send</span><span class="sp"></span><button class="btn btn-primary btn-sm" data-a="postComment" data-id="${t.id}">Reply</button></div></div>
+      <div class="grow" style="position:relative"><div class="cbox" style="margin-top:10px"><textarea id="inbox-reply" data-in="draft" data-id="${t.id}" data-key-mod-enter="postComment" placeholder="Reply… use @ to mention" aria-label="Reply">\n${esc(S.ui.drafts[t.id] || '')}</textarea>
+      <div class="row"><span class="faint" style="font-size:11.5px">${MOD}+Enter to send</span><span class="sp"></span><button class="btn btn-primary btn-sm" data-a="postComment" data-id="${t.id}">Reply</button></div></div></div>
     </div>`;
 }

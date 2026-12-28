@@ -3,11 +3,27 @@
    ===================================================================== */
 import { $$ } from '../core/utils.js';
 import { S } from '../core/store.js';
-import { render } from '../shell/render.js';
+import { focusKey, render } from '../shell/render.js';
 import { closePop, placePop } from '../overlays/popovers.js';
-import { watchPopoverViewport } from '../overlays/popover-interaction.js';
+import { focusPopover, watchPopoverViewport } from '../overlays/popover-interaction.js';
 import { A, BLUR, DBL, IN } from './actions.js';
 
+// Commit on focusout, but don't replace the click target while the pointer is down.
+let press;
+document.addEventListener(
+  'pointerdown',
+  e => {
+    press = {};
+    S.ui.modalBgDown = e.target.matches('.modal-wrap') ? e.target : null;
+  },
+  true,
+);
+const endPointer = () => {
+  if (press?.refresh) requestAnimationFrame(press.refresh);
+  press = null;
+};
+document.addEventListener('pointerup', endPointer, true);
+document.addEventListener('pointercancel', endPointer, true);
 document.addEventListener(
   'click',
   e => {
@@ -50,9 +66,11 @@ document.addEventListener('contextmenu', e => {
   const el = e.target.closest('[data-ctx]');
   if (!el || e.target.closest('input,textarea,[contenteditable]')) return;
   e.preventDefault();
+  S.ui.popOpener = focusKey(el);
   S.ui.pop = { type: 'ctx', ctx: el.dataset.ctx, id: el.dataset.id, key: el.dataset.key, vid: el.dataset.vid, x: e.clientX, y: e.clientY, top: e.clientY };
   if (el.dataset.ctx === 'column') S.ui.pop.key = el.dataset.key;
   render();
+  focusPopover(document.querySelector('.pop.floating'));
 });
 export const isChangeEl = el => el.matches('select, input[type=checkbox], input[type=radio], input[type=file], input[type=date]');
 document.addEventListener('input', e => {
@@ -65,6 +83,17 @@ document.addEventListener('change', e => {
   if (!el.dataset || !el.dataset.in || !isChangeEl(el)) return;
   IN[el.dataset.in]?.(el, e);
 });
+document.addEventListener('compositionstart', e => {
+  if (S.ui.palette && e.target?.id === 'pal-in') S.ui.palette.composing = true;
+});
+document.addEventListener('compositionend', e => {
+  const pl = S.ui.palette;
+  if (!pl || e.target?.id !== 'pal-in') return;
+  pl.composing = false;
+  pl.q = e.target.value;
+  pl.hl = 0;
+  render();
+});
 document.addEventListener('submit', e => {
   e.preventDefault();
   const f = e.target;
@@ -73,7 +102,12 @@ document.addEventListener('submit', e => {
 });
 document.addEventListener('focusout', e => {
   const el = e.target;
-  if (el?.dataset?.blur && BLUR[el.dataset.blur]) BLUR[el.dataset.blur](el);
+  if (!BLUR[el.dataset.blur]?.(el)) return;
+  const refresh = () => {
+    if (el.isConnected) render();
+  };
+  if (press) press.refresh = refresh;
+  else requestAnimationFrame(refresh);
 });
 document.addEventListener('mouseover', e => {
   const el = e.target.closest?.('[data-hover-i]');
@@ -85,6 +119,13 @@ document.addEventListener('mouseover', e => {
   el.classList.add('hl');
 });
 watchPopoverViewport(window, { place: placePop, close: closePop });
+document.addEventListener(
+  'scroll',
+  () => {
+    if (S.ui.mention) placePop();
+  },
+  true,
+);
 try {
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
     if (S.prefs.theme === 'system') render();

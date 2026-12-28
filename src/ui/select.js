@@ -6,6 +6,7 @@
    ===================================================================== */
 import { esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
+import { S } from '../core/store.js';
 
 export function enhanceSelects(root = document) {
   for (const sel of root.querySelectorAll('select.select:not([data-enhanced])')) {
@@ -16,11 +17,17 @@ export function enhanceSelects(root = document) {
     btn.setAttribute('style', sel.getAttribute('style') || '');
     btn.setAttribute('aria-haspopup', 'listbox');
     btn.setAttribute('aria-expanded', 'false');
-    btn.setAttribute(
-      'aria-label',
-      sel.getAttribute('aria-label') || (sel.id && document.querySelector(`label[for="${CSS.escape(sel.id)}"]`)?.textContent) || 'Choose',
-    );
+    const labelledby = sel.getAttribute('aria-labelledby');
+    if (labelledby) btn.setAttribute('aria-labelledby', labelledby);
+    else
+      btn.setAttribute(
+        'aria-label',
+        sel.getAttribute('aria-label') || (sel.id && document.querySelector(`label[for="${CSS.escape(sel.id)}"]`)?.textContent) || 'Choose',
+      );
     if (sel.id) btn.dataset.for = sel.id;
+    btn.dataset.k = sel.id || sel.dataset.k || sel.dataset.in || '';
+    if (sel.dataset.key) btn.dataset.key = sel.dataset.key;
+    if (sel.dataset.i != null) btn.dataset.i = sel.dataset.i;
     const sync = () => {
       btn.innerHTML = `<span class="trunc">${esc(sel.options[sel.selectedIndex]?.text || '')}</span>`;
     };
@@ -37,6 +44,7 @@ export function enhanceSelects(root = document) {
     btn.addEventListener('keydown', e => {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
+        e.stopPropagation();
         selectMenu.open(sel, btn);
       }
     });
@@ -52,6 +60,10 @@ export const selectMenu = {
   },
   open(sel, btn) {
     this.close();
+    if (S.ui.pop && !btn.closest('[data-pop-root]')) {
+      S.ui.pop = null;
+      document.querySelectorAll('#layer .pop.floating').forEach(el => el.remove());
+    }
     const menu = document.createElement('div');
     menu.className = 'pop select-menu enter';
     menu.setAttribute('role', 'listbox');
@@ -65,10 +77,14 @@ export const selectMenu = {
     document.body.appendChild(menu);
     const r = btn.getBoundingClientRect();
     menu.style.minWidth = Math.max(r.width, 160) + 'px';
+    const below = Math.max(0, innerHeight - r.bottom - 12);
+    const above = Math.max(0, r.top - 12);
+    const openAbove = below < menu.offsetHeight && above > below;
+    menu.style.setProperty('--pop-available-height', Math.max(80, openAbove ? above : below) + 'px');
     const h = menu.offsetHeight,
       w = menu.offsetWidth;
     menu.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + 'px';
-    menu.style.top = (r.bottom + 4 + h > innerHeight - 8 ? Math.max(8, r.top - 4 - h) : r.bottom + 4) + 'px';
+    menu.style.top = (openAbove ? Math.max(8, r.top - 4 - h) : Math.min(r.bottom + 4, Math.max(8, innerHeight - h - 8))) + 'px';
     menu.addEventListener('mousedown', e => e.preventDefault());
     menu.addEventListener('click', e => {
       const it = e.target.closest('.mi');
@@ -79,30 +95,63 @@ export const selectMenu = {
     menu.addEventListener('keydown', e => {
       const items = [...menu.querySelectorAll('.mi')];
       const i = items.indexOf(document.activeElement);
+      const focusItem = el => {
+        el?.scrollIntoView({ block: 'nearest' });
+        el?.focus({ preventScroll: true });
+      };
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        items[Math.min(items.length - 1, i + 1)]?.focus();
+        e.stopPropagation();
+        focusItem(items[Math.min(items.length - 1, i + 1)]);
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        items[Math.max(0, i - 1)]?.focus();
+        e.stopPropagation();
+        focusItem(items[Math.max(0, i - 1)]);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        e.stopPropagation();
+        focusItem(items[0]);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        e.stopPropagation();
+        focusItem(items[items.length - 1]);
       } else if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         this.close(true);
-      } else if (e.key === 'Tab') this.close();
+      } else if (e.key === 'Tab') {
+        this.close(true);
+      } else if (e.key.length === 1 && e.key !== ' ' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        const now = Date.now();
+        this.typed = now - (this.typedAt || 0) > 700 ? e.key.toLowerCase() : (this.typed || '') + e.key.toLowerCase();
+        this.typedAt = now;
+        const start = this.typed.length === 1 ? (i + 1) % items.length : Math.max(0, i);
+        const ordered = [...items.slice(start), ...items.slice(0, start)];
+        const hit =
+          ordered.find(el => el.textContent.trim().toLowerCase().startsWith(this.typed)) ||
+          ordered.find(el => el.textContent.trim().toLowerCase().includes(this.typed));
+        focusItem(hit);
+      }
     });
-    Object.assign(this, { el: menu, sel, btn });
+    Object.assign(this, { el: menu, sel, btn, typed: '', typedAt: 0 });
     btn.setAttribute('aria-expanded', 'true');
-    (menu.querySelector('[aria-selected="true"]') || menu.querySelector('.mi'))?.focus({ preventScroll: true });
+    const active = menu.querySelector('[aria-selected="true"]') || menu.querySelector('.mi');
+    active?.scrollIntoView({ block: 'nearest' });
+    active?.focus({ preventScroll: true });
   },
   pick(i) {
     const { sel, btn } = this;
+    const attrs = btn ? ['k', 'i', 'key'].filter(k => btn.dataset[k] != null).map(k => `[data-${k}="${CSS.escape(btn.dataset[k])}"]`) : [];
+    const selector = attrs.length ? `.select-btn${attrs.join('')}` : '';
     this.close(true);
     if (!sel || sel.selectedIndex === i) return;
     sel.selectedIndex = i;
     sel.dispatchEvent(new Event('input', { bubbles: true }));
     sel.dispatchEvent(new Event('change', { bubbles: true }));
-    if (btn.isConnected) btn.focus({ preventScroll: true });
+    const next = btn.isConnected ? btn : selector ? document.querySelector(selector) : null;
+    next?.focus({ preventScroll: true });
   },
   close(refocus) {
     if (!this.el) return;
@@ -110,6 +159,8 @@ export const selectMenu = {
     this.btn?.setAttribute('aria-expanded', 'false');
     if (refocus && this.btn?.isConnected) this.btn.focus({ preventScroll: true });
     this.el = this.sel = this.btn = null;
+    this.typed = '';
+    this.typedAt = 0;
   },
 };
 document.addEventListener(

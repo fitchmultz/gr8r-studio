@@ -118,6 +118,8 @@ await test('Gr8r transcript cards', async t => {
       assert.ok(render(tool).includes(`>${expected[0]}<`));
     }
     assert.equal(messages.render(card.describe(call({ action: 'task_done', keys: ['AA-1', 'AA-2'] })).verb), 'Completed 2 tasks');
+    const cut = call({}, { args: { kind: 'cut', text: '{"action":"task_update"' }, subject: { action: 'task_update', keyCount: 120 } });
+    assert.equal(messages.render(card.describe(cut).verb), 'Updated 120 tasks');
     assert.equal(messages.render(card.running(call({ action: 'task_update' })).verb), 'Updating a task');
     assert.equal(messages.render(card.running(call({ action: 'constructor' })).verb), 'Using Gr8r Studio');
     assert.equal(messages.render(card.describe(call({}, { args: { kind: 'cut', text: '{"action":"task_' } })).verb), 'Used Gr8r Studio');
@@ -245,5 +247,95 @@ await test('Gr8r transcript cards', async t => {
     assert.match(paged, /Lines 121-240 of 340.*data-gr8r-output="".*Line 12.*Show more/su);
     assert.doesNotMatch(paged.replaceAll(/<[^>]+>/gu, ''), /Line 13/u);
     assert.match(render(call({ action: 'task_view' }, { details: { truncated: true } })), /More lines available/u);
+  });
+
+  await t.test('prefers intact arguments and falls back to the bounded subject for cut arguments', () => {
+    const body = `${'Full document body '.repeat(20)}END_OF_BODY`;
+    const intact = render(call({ action: 'doc_upsert', slug: 'guide', body }, { subject: { action: 'doc_upsert', slug: 'guide', body: 'Compact preview' } }));
+    assert.match(intact, /data-gr8r-action="doc_upsert"/u);
+    assert.match(intact, /Full document body Full document body/u);
+    assert.match(intact, /END_OF_BODY/u);
+    assert.doesNotMatch(intact, /Compact preview/u);
+    assert.doesNotMatch(intact, /data-gr8r-preview|Document body \(preview\)/u);
+    const cut = render(
+      call(
+        {},
+        {
+          args: { kind: 'cut', text: '{"action":"doc_upsert","body":"' },
+          subject: { action: 'doc_upsert', slug: 'guide', body: 'Compact preview from subject' },
+        },
+      ),
+    );
+    assert.match(cut, /data-gr8r-action="doc_upsert"/u);
+    assert.match(cut, /guide/u);
+    assert.match(cut, /Compact preview from subject/u);
+    assert.match(cut, /data-gr8r-preview=""/u);
+    assert.match(cut, /aria-label="Document body \(preview\)"/u);
+    assert.match(cut, /aria-label="Copy Document body \(preview\)"/u);
+  });
+
+  await t.test('settled script calls use validated keys and flags even when the raw request fits', () => {
+    const view = call({ action: 'task_view', keys: 'AA-12' }, { subject: { action: 'task_view', keys: ['AA-12'] } });
+    assert.equal(messages.render(card.describe(view).verb), 'Viewed AA-12');
+    assert.match(renderNested({ ...view, depth: 1 }), /AA-12/u);
+    const tasks = call({ action: 'tasks', ready: 'true' }, { subject: { action: 'tasks', ready: true } });
+    assert.match(renderNested({ ...tasks, depth: 1 }), /Ready/u);
+  });
+
+  await t.test('keeps read filters visible after output arrives and includes type and archived', () => {
+    const tasks = render(
+      call(
+        { action: 'tasks', status: 'open', priority: 'high', assignee: 'me', ready: true, archived: true, query: 'needle' },
+        { output: 'Task AA-12 [todo] First' },
+      ),
+    );
+    assert.match(tasks, /data-gr8r-filters=""/u);
+    assert.match(tasks, /open · high priority · Assigned to me · Ready · Archived · needle/u);
+    const inbox = render(call({ action: 'inbox', unread: true, type: 'blocker' }, { output: 'Inbox (1 unread)' }));
+    assert.match(inbox, /data-gr8r-filters=""/u);
+    assert.match(inbox, /Unread · Type: blocker/u);
+  });
+
+  await t.test('shows subtask notes and initial subtasks with distinct accessible section names', () => {
+    const note = render(call({ action: 'subtask_done', keys: ['AA-12'], targets: ['1'], note: 'Checked output' }));
+    assert.match(note, /data-gr8r-section="note"/u);
+    assert.match(note, /aria-label="Subtask note"/u);
+    assert.match(note, /Checked output/u);
+    const created = render(call({ action: 'task_create', project: 'AA', title: 'Launch', subtasks: ['Build', 'Verify'] }));
+    assert.match(created, /data-gr8r-section="subtasks"/u);
+    assert.match(created, /aria-label="Initial subtasks"/u);
+    assert.match(created, /- Build.*- Verify/su);
+    const comment = 'C\n'.repeat(13);
+    const description = 'D\n'.repeat(13);
+    const named = render(call({ action: 'task_update', keys: ['AA-12'], comment, description }, { output: 'Updated' }));
+    assert.match(named, /aria-label="Copy Comment"/u);
+    assert.match(named, /aria-label="Copy Description"/u);
+    assert.match(named, /aria-label="Copy Output"/u);
+    assert.match(named, /Show more Comment/u);
+    assert.match(named, /Show more Description/u);
+  });
+
+  await t.test('shows a running line while pending or running without output', () => {
+    /** @type {Array<ToolCall['status']>} */
+    const statuses = ['pending', 'running'];
+    for (const status of statuses) {
+      assert.match(render(call({ action: 'task_view', keys: ['AA-12'] }, { status })), /Running…/u);
+    }
+    assert.doesNotMatch(render(call({ action: 'task_view', keys: ['AA-12'] }, { status: 'done' })), /Running…/u);
+  });
+
+  await t.test('uses attempted wording for failed, interrupted, and cancelled mutations', () => {
+    /** @type {Array<[JsonObject, ToolCall['status'], string]>} */
+    const cases = [
+      [{ action: 'task_create', title: 'Launch' }, 'error', 'Attempted to create Launch'],
+      [{ action: 'task_claim', keys: ['AA-12'] }, 'error', 'Attempted to claim AA-12'],
+      [{ action: 'doc_upsert', slug: 'guide' }, 'interrupted', 'Attempted to save guide'],
+      [{ action: 'task_update', keys: ['AA-12'] }, 'cancelled', 'Attempted to update AA-12'],
+    ];
+    for (const [args, status, expected] of cases) {
+      assert.equal(messages.render(card.describe(call(args, { status })).verb), expected);
+      assert.ok(messages.render(card.describe(call(args, { status: 'done' })).verb).length > 0);
+    }
+    assert.equal(messages.render(card.describe(call({ action: 'task_create', title: 'Launch' }, { status: 'done' })).verb), 'Created Launch');
   });
 });

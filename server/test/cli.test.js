@@ -413,6 +413,42 @@ async function invoke(args, { env, stdin = '', readStdin = () => Promise.resolve
   return { code, stdout: out.join('\n'), stderr: err.join('\n') };
 }
 
+await test('CLI uses the matching ambient proxy and scopes a saved token to its configured server', async t => {
+  const { env } = await startCliWorkspace(t);
+  const config = { GR8R_CONFIG: env.GR8R_CONFIG };
+  writeUserConfig({ url: env.GR8R_URL, token: env.GR8R_TOKEN }, config);
+  await assert.rejects(invoke(['--url=', 'status'], { env: config }), /Invalid Gr8r server URL/);
+  const status = await invoke(['--url', `${env.GR8R_URL}/api/#tasks`, 'status'], { env: config });
+  assert.equal(status.code, 0);
+  /** @type {unknown[]} */
+  const requests = [];
+  const proxy = await startEndpoint(t, (req, res) => {
+    requests.push([req.url, req.headers.authorization]);
+    res.end('{"authRequired":true}');
+  });
+  const overrides = { ...config, GR8R_URL: 'http://workspace.invalid', http_proxy: proxy.url, HTTP_PROXY: env.GR8R_URL, HTTPS_PROXY: env.GR8R_URL };
+  await assert.rejects(invoke(['status'], { env: overrides }), /requires an explicit token/);
+  assert.deepEqual(requests, [[`${overrides.GR8R_URL}/api/config`, undefined]]);
+});
+
+await test('config set keeps tokens only for the same server and validates proxy changes before saving', async t => {
+  const { env } = await startCliWorkspace(t);
+  const config = { env: { GR8R_CONFIG: env.GR8R_CONFIG } };
+  /** @param {...string} args */
+  const save = (...args) => invoke(['config', 'set', ...args], config);
+  const saved = () => parse(fs.readFileSync(env.GR8R_CONFIG, 'utf8'));
+  await save('--url', env.GR8R_URL, '--token', env.GR8R_TOKEN);
+  await save('--url', `${env.GR8R_URL}/api/#tasks`, '--proxy', 'direct');
+  assert.equal(saved().proxy, 'direct');
+  assert.equal((await invoke(['status'], config)).code, 0);
+  await save('--url', `${env.GR8R_URL}/other`, '--proxy', 'localhost:8080/');
+  assert.equal(saved().token, undefined);
+  await assert.rejects(save('--proxy', 'http://'), /Invalid proxy URL/);
+  assert.equal(saved().proxy, 'http://localhost:8080');
+  await save('--url', env.GR8R_URL, '--token', 'replacement');
+  assert.equal(saved().token, 'replacement');
+});
+
 await test('corrupt config is reported without overwriting it or exposing its contents', async t => {
   const { env } = await startCliWorkspace(t);
   const broken = '{"token":"private"';
@@ -638,6 +674,9 @@ await test('gr8r help shows command usage, supported flags, vocabulary, and exam
   assert.match(task.stdout, /-s, --status <backlog\|todo\|progress\|review\|done\|canceled>/);
   assert.match(task.stdout, /--priority <urgent\|high\|medium\|low\|none>/);
   assert.match(task.stdout, /Global flags:.*--json/);
+  assert.match(task.stdout, /stdin.*--flag=-foo/);
+  assert.match((await invoke(['files', '--help'])).stdout, /--type <[^>]*\bimg\b/);
+  assert.match((await invoke(['inbox', '--help'])).stdout, /--type <[^>]*\bmention\b/);
   assert.match(task.stdout, /Examples?:\n {2}gr8r task create "/);
   assert.doesNotMatch(task.stdout, /--archived|--add-milestone|^Commands:/m);
 
@@ -736,6 +775,46 @@ async function startCliWorkspace(t) {
   const json = async (argv, options) => parse((await run([...argv, '--json'], options)).stdout);
   return { dir, env, run, json };
 }
+
+await test('CLI preserves workspace defaults, dash-leading text, and server task sorting', async t => {
+  const { json, run } = await startCliWorkspace(t);
+  await json(['project', 'create', 'Alpha', '--key', 'AA']);
+  const first = record((await json(['task', 'create', 'First', '--desc=-foo', '--priority', 'urgent', '--recur', 'Weekly'])).task);
+  assert.equal(first.descMarkdown, '-foo');
+  assert.equal(record((await json(['doc', 'create', 'Guide'])).doc).project, first.project);
+  await json(['task', 'create', 'Second', '--priority', 'low']);
+  const list = await run(['tasks', '--sort', 'ready', '--dir=-1']);
+  assert.match(list.stdout, /Second[\s\S]*First/);
+  assert.match((await run(['project', 'view', string(first.project)])).stdout, /ASSIGNEE.*TITLE[\s\S]*First/);
+  assert.match((await run(['task', 'view', string(first.key)])).stdout, /Recur: Weekly/);
+});
+
+await test('task view keeps titles on one line without flattening Markdown', async t => {
+  const { json, run } = await startCliWorkspace(t);
+  await json(['project', 'create', 'Alpha', '--key', 'AA']);
+  await json(['task', 'create', 'Parent\nitem  one', '-p', 'AA', '--desc', 'One\n\nTwo', '--subtask', 'First\nstep']);
+  await json(['task', 'create', 'Child\nitem', '-p', 'AA', '--parent', 'AA-201']);
+  const view = (await run(['task', 'view', 'AA-201', 'AA-202'])).stdout;
+  assert.match(view, /AA-201 {2}Parent item {2}one\n/);
+  assert.match(view, /Parent: AA-201 \(Parent item {2}one\)/);
+  assert.match(view, /- \[todo\] AA-202 {2}Child item/);
+  assert.match(view, /- \[ \] .* {2}First step/);
+  assert.match(view, /One\n\nTwo/);
+});
+
+await test('pr-sync reads piped JSON by default and preserves omitted PR fields on update', async t => {
+  const { json } = await startCliWorkspace(t);
+  await json(['project', 'create', 'Alpha', '--key', 'AA']);
+  await json(['task', 'create', 'Work', '-p', 'AA']);
+  const pr = { repo: 'owner/repo', number: 42, title: 'AA-201 fix', headRef: 'topic', draft: true };
+  await json(['pr-sync'], { stdin: JSON.stringify(pr) });
+  await json(['pr-sync', '--repo', pr.repo, '--pr', '42', '--state', 'open']);
+  const linked = required(rows(record((await json(['task', 'view', 'AA-201'])).task).prs)[0]);
+  assert.deepEqual([linked.title, linked.headRef, linked.draft, linked.state], [pr.title, pr.headRef, true, 'open']);
+  await json(['pr-sync', '--repo', pr.repo, '--pr', '42', '--state', 'closed']);
+  await json(['pr-sync', '--repo', pr.repo, '--pr', '42', '--title', 'AA-201 done']);
+  assert.equal(required(rows(record((await json(['task', 'view', 'AA-201'])).task).prs)[0]).state, 'closed');
+});
 
 await test('CLI follows inbox pages by default and respects an explicit limit', async t => {
   const { env, json } = await startCliWorkspace(t);
@@ -949,6 +1028,12 @@ await test('gr8r reads stdin only when explicitly passed - and handles open pipe
   assert.equal(changedComment.text, 'Edited from stdin.');
   assert.equal(changedComment.needsOwner, true);
   assert.equal(changedComment.taskKey, 'AA-201');
+  for (const command of [
+    ['task', 'view'],
+    ['comment', 'list'],
+  ]) {
+    assert.match((await run([...command, 'AA-201'])).stdout, /\[NEEDS OWNER\] \(edited\).*Edited from stdin\./);
+  }
   const cleared = await json(['comment', 'update', 'AA-201', string(comment.id), '--clear-needs-owner'], {
     readStdin: () => assert.fail('Flag-only comment update must not read inherited stdin'),
   });

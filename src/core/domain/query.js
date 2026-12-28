@@ -86,6 +86,8 @@ export function formatTaskForApi(data, t, now = Date.now(), index) {
   const project = id => (index ? index.projects.get(id) : findProject(data, id));
   /** @param {string} id */
   const task = id => (index ? index.tasks.get(id) : findTask(data, id));
+  /** @param {string|null|undefined} id */
+  const assigneeName = id => nonEmpty((index ? index.members.get(id ?? '') : findMember(data, id))?.name) ?? null;
   const p = project(t.project);
   const parentTask = hasText(t.parent) ? task(t.parent) : null;
   const source = hasText(t.discoveredFrom) ? task(t.discoveredFrom) : null;
@@ -127,7 +129,8 @@ export function formatTaskForApi(data, t, now = Date.now(), index) {
       projectKey: nonEmpty(p?.key) ?? null,
       projectName: nonEmpty(p?.name) ?? null,
       projectArchived: isArchived(p),
-      assigneeName: nonEmpty((index ? index.members.get(t.assignee ?? '') : findMember(data, t.assignee))?.name) ?? null,
+      assigneeName: assigneeName(t.assignee),
+      subtasks: rowsOf(t.subtasks).map(s => Object.assign({}, s, { assigneeName: assigneeName(s.assignee) })),
       depKeys: deps.map(d => d?.key).filter(item => item !== undefined && item !== ''),
       blocksKeys: index
         ? (index.blocks.get(t.id) ?? [])
@@ -177,6 +180,68 @@ export function formatProjectForApi({ data, prefs }, p, now = Date.now()) {
   };
 }
 
+/** @param {WorkspaceTask} t */
+export const completedTime = t => nonZero(t.completedAt) ?? t.updated ?? 0;
+
+const MINUTES = new Map([
+  ['m', 1],
+  ['h', 60],
+  ['d', 1440],
+  ['w', 10080],
+]);
+/** @param {string|null|undefined} value */
+function estimateMinutes(value) {
+  const match = /^(\d+(?:\.\d+)?)(?:\s*([mhdw]))?$/i.exec(value?.trim() ?? '');
+  return match ? Number(match[1]) * (MINUTES.get(match[2]?.toLowerCase() ?? '') ?? 1) : undefined;
+}
+
+/** @param {WorkspaceData} data @param {readonly WorkspaceTask[]} tasks @param {string} field @param {number|string} [direction] */
+export function sortTasksBy(data, tasks, field, direction = 1) {
+  const dir = direction === 'desc' || direction === -1 || direction === '-1' ? -1 : 1;
+  /** @param {WorkspaceTask} t */
+  const weight = t => PR[nonEmpty(t.priority) ?? 'none']?.w ?? 0;
+  /** @type {Record<string,(t:WorkspaceTask)=>string|number|undefined>} */
+  const sortKeys = {
+    manual: t => t.order,
+    title: t => t.title.toLowerCase(),
+    due: t => nonEmpty(t.due),
+    start: t => nonEmpty(t.start),
+    priority: t => -weight(t),
+    status: t => STATUSES.findIndex(x => x.id === t.status),
+    assignee: t => nonEmpty(findMember(data, t.assignee)?.name),
+    created: t => (t.created === undefined ? undefined : -t.created),
+    updated: t => (t.updated === undefined ? undefined : -t.updated),
+    completed: t => (t.status === 'done' ? -completedTime(t) : undefined),
+    estimate: t => estimateMinutes(t.estimate),
+    project: t => nonEmpty(findProject(data, t.project)?.name),
+    key: t => t.key,
+  };
+  const key = (Object.hasOwn(sortKeys, field) ? sortKeys[field] : undefined) ?? (t => t.order);
+  return tasks.toSorted((a, b) => {
+    if (field === 'ready') {
+      const pw = weight(b) - weight(a);
+      if (pw !== 0) {
+        return pw * dir;
+      }
+      const da = nonEmpty(a.due) ?? '9999-99-99';
+      const db = nonEmpty(b.due) ?? '9999-99-99';
+      if (da !== db) {
+        return (da > db ? 1 : -1) * dir;
+      }
+      return ((a.order ?? 0) - (b.order ?? 0)) * dir;
+    }
+    const ka = key(a);
+    const kb = key(b);
+    if (ka === kb) {
+      return 0;
+    }
+    if (ka === undefined || kb === undefined) {
+      return ka === undefined ? 1 : -1;
+    }
+    return (ka > kb ? 1 : -1) * dir;
+  });
+}
+
 /** @param {WorkspaceData} data @param {QueryFilters} filters @param {{now?:number|undefined,actor?:string,tz?:string}} opts */
 export function queryTasks(data, filters = {}, opts = {}) {
   const now = opts.now ?? Date.now();
@@ -206,62 +271,17 @@ export function queryTasks(data, filters = {}, opts = {}) {
 
   filterAttributes();
   filterParent();
-  const readyFlag = filters.ready === true || (typeof filters.ready === 'string' && ['1', 'true', 'yes'].includes(filters.ready.trim().toLowerCase()));
+  const readyFlag = ['1', 'true', 'yes'].includes(String(filters.ready).trim().toLowerCase());
   filterClaims();
   filterDatesAndSearch();
 
-  sortResults();
+  out = sortTasksBy(data, out, nonEmpty(filters.sort) ?? (readyFlag ? 'ready' : 'manual'), filters.dir);
 
   if (filters.limit !== null && filters.limit !== undefined && filters.limit !== '') {
     const lim = Math.max(1, nonZero(Number(filters.limit)) ?? 50);
     out = out.slice(0, lim);
   }
   return out;
-  /** @param {WorkspaceTask} item */ function weight(item) {
-    return PR[nonEmpty(item.priority) ?? 'none']?.w ?? 0;
-  }
-  function sortResults() {
-    const sortField = nonEmpty(filters.sort) ?? (readyFlag ? 'ready' : 'manual');
-    const dir = filters.dir === 'desc' || filters.dir === -1 || filters.dir === '-1' ? -1 : 1;
-    /** @type {Record<string,(t:WorkspaceTask)=>string|number>} */
-    const sortKeys = {
-      manual: t => t.order ?? 0,
-      title: t => t.title.toLowerCase(),
-      due: t => nonEmpty(t.due) ?? '9999',
-      start: t => nonEmpty(t.start) ?? '9999',
-      priority: t => -(PR[nonEmpty(t.priority) ?? 'none']?.w ?? 0),
-      status: t => STATUSES.findIndex(x => x.id === t.status),
-      assignee: t => nonEmpty(findMember(data, t.assignee)?.name) ?? 'zzz',
-      created: t => -Number(t.created),
-      updated: t => -Number(t.updated),
-      key: t => t.key,
-    };
-    const keyFn = sortKeys[sortField] ?? (t => t.order ?? 0);
-
-    out = [...out].sort((a, b) => {
-      if (sortField === 'ready') {
-        const pw = weight(b) - weight(a);
-        if (pw !== 0) {
-          return pw * dir;
-        }
-        const da = nonEmpty(a.due) ?? '9999-99-99';
-        const db = nonEmpty(b.due) ?? '9999-99-99';
-        if (da !== db) {
-          return (da > db ? 1 : -1) * dir;
-        }
-        const oa = a.order ?? 0;
-        const ob = b.order ?? 0;
-        return Math.sign(oa - ob) * dir;
-      }
-      const ka = keyFn(a);
-      const kb = keyFn(b);
-      if (ka > kb) {
-        return dir;
-      }
-      return ka < kb ? -dir : 0;
-    });
-  }
-
   function filterDatesAndSearch() {
     if (hasText(filters.due)) {
       const v = filters.due.trim().toLowerCase();
@@ -282,10 +302,13 @@ export function queryTasks(data, filters = {}, opts = {}) {
         if (v === 'week') {
           return !isClosedStatus(t.status) && n >= 0 && n <= 7;
         }
+        if (v === 'later') {
+          return !isClosedStatus(t.status) && n > 7;
+        }
         if (isIsoDate(filters.due?.trim().toLowerCase())) {
           return t.due === v;
         }
-        return true;
+        return false;
       });
     }
     const search = searchMatcher(filters.q);
@@ -372,37 +395,58 @@ export function searchMatcher(query) {
     return null;
   }
 
-  /** @param {string|undefined} value @param {string} [field] @param {string} [ref] */
-  function text(value, field, ref) {
-    if (!hasText(value)) {
-      return null;
-    }
-    const lower = value.toLowerCase();
-    const index = lower.indexOf(needle);
-    if (index < 0) {
-      return null;
-    }
-    const [from, to] = lower.length === value.length ? [index, index + needle.length] : originalRange(value, index, needle.length);
-    return { value, from, to, field, ref };
-  }
-
-  /** @param {WorkspaceTask} t */
-  function task(t) {
-    const hit = text(t.key, 'key') || text(t.title, 'title') || text(stripHtml(t.desc), 'description');
-    if (hit) {
-      return hit;
-    }
-    for (const pr of t.prs || []) {
-      const ref = `${pr.repo}#${pr.number}`;
-      const match = text(ref, 'reference') || text(pr.title, 'prTitle', ref) || text(pr.headRef, 'headRef', ref);
-      if (match) {
-        return match;
+  const tokens = needle.split(/\s+/);
+  /** @typedef {readonly [string|undefined, (string|undefined)?, (string|undefined)?]} Field */
+  /** @param {readonly Field[]} fields */
+  function matchFields(fields) {
+    const missing = new Set(tokens);
+    let first = null;
+    for (const [value, field, ref] of fields) {
+      if (!hasText(value)) {
+        continue;
+      }
+      const lower = value.toLowerCase();
+      /** @param {number} start @param {number} length */
+      const hit = (start, length) => {
+        const [from, to] = lower.length === value.length ? [start, start + length] : originalRange(value, start, length);
+        return { value, from, to, field, ref };
+      };
+      const index = lower.indexOf(needle);
+      if (index >= 0) {
+        return hit(index, needle.length);
+      }
+      if (tokens.length > 1) {
+        for (const token of missing) {
+          const at = lower.indexOf(token);
+          if (at >= 0) {
+            missing.delete(token);
+            first ??= hit(at, token.length);
+          }
+        }
       }
     }
-    return null;
+    return missing.size === 0 ? first : null;
+  }
+  /** @param {string|undefined} value @param {string} [field] @param {string} [ref] */
+  function text(value, field, ref) {
+    return matchFields([[value, field, ref]]);
+  }
+  /** @param {WorkspaceTask} t */
+  function task(t) {
+    /** @type {Field[]} */
+    const fields = [
+      [t.key, 'key'],
+      [t.title, 'title'],
+      [stripHtml(t.desc), 'description'],
+    ];
+    for (const pr of t.prs || []) {
+      const ref = `${pr.repo}#${pr.number}`;
+      fields.push([ref, 'reference'], [pr.title, 'prTitle', ref], [pr.headRef, 'headRef', ref]);
+    }
+    return matchFields(fields);
   }
 
-  return { text, task };
+  return { text, task, matchFields };
 }
 
 // Lowercasing can expand a character (İ → i plus combining dot). Recover both original boundaries.
@@ -447,18 +491,23 @@ export function searchWorkspace(data, query, opts = {}) {
     }
     return found;
   }
+  /** @param {string|null|undefined} pid */
+  const canSeeActiveProject = pid => {
+    const p = findProject(data, pid);
+    return p !== null && !isArchived(p) && canSeeProject(data, p, actor);
+  };
   return {
     tasks: matches(allTasksOf(data, actor), search.task, 30),
-    projects: matches(visibleProjectsOf(data, actor), p => has(p.name) || has(p.key) || has(p.desc)),
-    people: matches(data.members, m => has(m.name) || has(m.email) || has(m.title)),
-    files: matches(data.files, f => has(f.name) && canSeeProject(data, findProject(data, f.project), actor)),
-    docs: matches(data.docs, doc => (has(doc.title) || has(doc.slug) || has(doc.body)) && canSeeProject(data, findProject(data, doc.project), actor)),
+    projects: matches(visibleProjectsOf(data, actor), p => search.matchFields([[p.name], [p.key], [p.desc]])),
+    people: matches(data.members, m => search.matchFields([[m.name], [m.email], [m.title]])),
+    files: matches(data.files, f => has(f.name) && canSeeActiveProject(f.project)),
+    docs: matches(data.docs, doc => search.matchFields([[doc.title], [doc.slug], [doc.body]]) && canSeeActiveProject(doc.project)),
     comments: matches(data.comments, c => {
       if (!has(c.text)) {
         return false;
       }
       const t = findTask(data, c.task);
-      return t !== null && canSeeProject(data, findProject(data, t.project), actor);
+      return t !== null && !isArchived(t) && canSeeActiveProject(t.project);
     }),
   };
 }

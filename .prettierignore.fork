@@ -1,5 +1,6 @@
 dist
 node_modules
+.pi/
 package-lock.json
 .oxlintrc.json
 .oxfmtrc.json
@@ -64,7 +65,6 @@ src/features/workspace-api.js
 src/overlays/popover-interaction.js
 src/pages/shipped.js
 src/shell/router.js
-src/styles/pages/design-system.css
 src/styles/pages/mission-control.css
 src/ui/execution.js
 src/views/docs.js

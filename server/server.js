@@ -17,7 +17,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PCOLORS, PR, PSTAT, ST, VIEW_FILTER_FIELD_KEYS, VIEW_GROUP_LABELS, VIEW_MODES, VIEW_SORT_LABELS } from '../src/core/constants.js';
 import { DomainError, RECUR_DAYS, UNSAFE_OBJECT_IDS, isPlainObject, isTaskPrUrl, taskFormatter, syncGitHubPullRequests } from '../src/core/domain.js';
 import { handleDomainApi, resolveRequestAgent } from './api.js';
-import { writeFileAtomic } from './atomic-file.js';
 import {
   SAFE_INLINE_BLOB_MIMES,
   blobRefCounts,
@@ -27,7 +26,15 @@ import {
   resolveUploadNameAndMime,
   sanitizeStateBlobs,
 } from './blobs.js';
-import { IdempotencyConflictError, liteState, parseReplayRequest, SqliteWorkspaceStore, StaleRevisionError, WORKSPACE_TABLES } from './store-sqlite.js';
+import {
+  FEED_COUNTERS,
+  IdempotencyConflictError,
+  liteState,
+  parseReplayRequest,
+  SqliteWorkspaceStore,
+  StaleRevisionError,
+  WORKSPACE_TABLES,
+} from './store-sqlite.js';
 import { editWorkspace } from './workspace-draft.js';
 
 /**
@@ -360,7 +367,6 @@ const PREFS_SCHEMA = {
   sa: ['hiddenProjects'],
 };
 const WS_SCHEMA = { s: ['id', 'name', 'url', 'c', 'plan'], b: ['brand'] };
-const COUNTER_FIELDS = ['activityTotal', 'notifTotal', 'unreadInboxCount'];
 
 /** @param {string} table @param {unknown} rows @returns {boolean} */
 function isValidSyncCollection(table, rows) {
@@ -401,7 +407,7 @@ const isValidSyncViews = views =>
 function isValidSyncObjectsAndScalars(data) {
   const validOrder = data.projOrder === undefined || (Array.isArray(data.projOrder) && data.projOrder.every(isSafeStr));
   const validWs = data.ws === undefined || (isStrictObj(data.ws) && matchesSchema(data.ws, WS_SCHEMA));
-  const validCounters = COUNTER_FIELDS.every(f => data[f] === undefined || (typeof data[f] === 'number' && Number.isSafeInteger(data[f]) && data[f] >= 0));
+  const validCounters = FEED_COUNTERS.every(f => data[f] === undefined || (typeof data[f] === 'number' && Number.isSafeInteger(data[f]) && data[f] >= 0));
   return (
     validOrder &&
     (data.recentSearches === undefined || isStrArr(data.recentSearches)) &&
@@ -597,7 +603,12 @@ export function startServer({
       return committed;
     }
     store = committed;
-    blobs.reconcileCommit(prevCounts, state.data, Date.now(), isFullSync);
+    try {
+      blobs.reconcileCommit(prevCounts, state.data, Date.now(), isFullSync);
+    } catch (err) {
+      // SQLite already committed. Still notify subscribers and return the receipt.
+      console.error(err);
+    }
     const msg = `event: rev\ndata: ${JSON.stringify({ rev: committed.rev })}\n\n`;
     for (const sub of subscribers) {
       try {
@@ -753,14 +764,16 @@ export function startServer({
       return;
     }
     if (!store.state) {
-      send(res, 202, { accepted: false, reason: 'uninitialized', rev: store.rev });
+      send(res, 503, { accepted: false, reason: 'uninitialized', rev: store.rev });
       return;
     }
     try {
       const { state, result } = editWorkspace(store.state, draft => syncGitHubPullRequests(draft.data, [payload]));
-      const rev = result.changed ? commitState(state).rev : store.rev;
-      rememberDelivery(delivery);
-      send(res, 200, { ok: true, changed: result.changed, rev, updated: result.updatedTasks.map(taskFormatter(state.data)) });
+      if (result.changed) {
+        commitState(state);
+        rememberDelivery(delivery);
+      }
+      send(res, 200, { ok: true, changed: result.changed, rev: store.rev, updated: result.updatedTasks.map(taskFormatter(state.data)) });
     } catch (err) {
       if (err instanceof DomainError) {
         send(res, err.status !== 0 ? err.status : 400, { error: err.message });
@@ -795,6 +808,7 @@ export function startServer({
       send(res, 200, { ok: true, duplicate: true, changed: false, rev: store.rev, updated: [] });
       return;
     }
+    syncStoreFromDisk();
     applyWebhookPr(res, rawBuf, delivery);
   }
 
@@ -807,25 +821,7 @@ export function startServer({
     }
     const { name, mime } = resolveUploadNameAndMime(headerString(req.headers['x-file-name']), url.searchParams.get('name'), req.headers['content-type']);
     const blobId = createHash('sha256').update(buf).digest('hex');
-    fs.mkdirSync(BLOBS_DIR, { recursive: true, mode: 0o700 });
-    const dest = path.join(BLOBS_DIR, blobId);
-    if (!fs.existsSync(dest)) {
-      writeFileAtomic(dest, buf, { mode: 0o600 });
-    }
-    const now = Date.now();
-    const prevMeta = blobs.readBlobMeta(blobId);
-    const liveLeases = Array.isArray(prevMeta?.leases) ? prevMeta.leases.filter(exp => exp > now) : [];
-    liveLeases.push(now + blobLeaseMs);
-    const pending = blobRefCounts(store.state?.data).has(blobId) ? false : prevMeta === null || prevMeta.pending !== false;
-    blobs.writeBlobMeta(blobId, {
-      name: prevMeta?.name !== undefined && prevMeta.name !== '' ? prevMeta.name : name,
-      mime: prevMeta !== null && prevMeta.mime !== '' ? prevMeta.mime : mime,
-      sizeBytes: buf.length,
-      pending,
-      deletedUntil: 0,
-      leases: liveLeases,
-    });
-    blobs.scheduleSweep(blobLeaseMs);
+    blobs.saveUpload(blobId, buf, name, mime);
     send(res, 201, { blobId, url: `/api/blobs/${blobId}?${new URLSearchParams({ name, mime }).toString()}`, name, mime, sizeBytes: buf.length });
   }
 
@@ -999,9 +995,15 @@ export function startServer({
   function domainRequest(req, res, url) {
     const method = req.method ?? '';
     const requestPath = url.pathname + url.search;
-    const options = { req, res, url, getStore, inboxRev: sqliteStore.inboxRev, changesSince, commitState, readBody, send, hasBlob, hasAttachableBlob };
+    const options = { req, res, url, getStore, inboxRev: sqliteStore.inboxRev, changesSince, commitState, send, hasBlob, hasAttachableBlob };
     if (req.headers['idempotency-key'] === undefined || !eligibleForIdempotency(method, requestPath)) {
-      return handleDomainApi(options);
+      // Unkeyed no-ops never reach a commit or receipt revision check.
+      const readUnkeyedBody = async () => {
+        const body = await readBody(req);
+        syncStoreFromDisk();
+        return body;
+      };
+      return handleDomainApi({ ...options, readBody: readUnkeyedBody });
     }
     return keyedRequest(req, res, {
       method,
@@ -1078,29 +1080,41 @@ export function startServer({
       }
       setBlobCookieHeader(res);
     }
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      syncStoreFromDisk();
+    }
     const handler = publicHandler ?? authRoutes[`${req.method ?? ''} ${url.pathname}`];
     await (handler ?? domainRequest)(req, res, url);
   }
 
   /** @param {ServerResponse} res @param {URL} url @returns {void} */
   function serveStatic(res, url) {
-    const p = path.join(DIST, decodeURIComponent(url.pathname));
+    const pathname = decodeURIComponent(url.pathname);
+    const p = path.join(DIST, pathname);
     if (p !== DIST && !p.startsWith(DIST + path.sep)) {
       send(res, 403, { error: 'forbidden' });
       return;
     }
-    if (fs.existsSync(p) && fs.statSync(p).isFile()) {
-      send(res, 200, fs.readFileSync(p), MIME[path.extname(p)] ?? 'application/octet-stream', {
-        'cache-control': url.pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-store',
-      });
-      return;
+    const asset = pathname === '/assets' || pathname.startsWith('/assets/');
+    try {
+      if (fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true) {
+        send(res, 200, fs.readFileSync(p), MIME[path.extname(p)] ?? 'application/octet-stream', {
+          'cache-control': asset ? 'public, max-age=31536000, immutable' : 'no-store',
+        });
+        return;
+      }
+      if (!asset && path.extname(pathname) === '') {
+        send(res, 200, fs.readFileSync(path.join(DIST, 'index.html')), 'text/html; charset=utf-8', { 'cache-control': 'no-store' });
+        return;
+      }
+    } catch (err) {
+      if (!(err instanceof Error && 'code' in err && (err.code === 'ENOENT' || err.code === 'ENOTDIR'))) {
+        console.error(err);
+        send(res, 500, { error: 'internal' });
+        return;
+      }
     }
-    const index = path.join(DIST, 'index.html');
-    if (fs.existsSync(index)) {
-      send(res, 200, fs.readFileSync(index), 'text/html; charset=utf-8');
-      return;
-    }
-    send(res, 404, { error: 'no app build' });
+    send(res, 404, { error: 'not found' });
   }
 
   const server = createServer((req, res) => {
@@ -1130,7 +1144,7 @@ export function startServer({
         });
         return;
       }
-      if (req.method !== 'GET') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
         send(res, 405, { error: 'method not allowed' });
         return;
       }

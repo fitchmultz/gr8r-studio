@@ -114,9 +114,29 @@ export function annotateError(error, props) {
  * @returns {string}
  */
 export function normalizeApiBase(rawUrl) {
-  const source = rawUrl !== undefined && rawUrl !== '' ? rawUrl : DEFAULT_URL;
-  const trimmed = source.trim().replace(/\/+$/, '');
-  return trimmed.endsWith('/api') ? trimmed : `${trimmed}/api`;
+  const base = parseApiBase(rawUrl ?? DEFAULT_URL);
+  if (base === undefined) {
+    throw new Error(
+      'Invalid Gr8r server URL. Set GR8R_URL or the config URL to an absolute http:// or https:// address, omit query strings, and set credentials via GR8R_TOKEN.',
+    );
+  }
+  return base;
+}
+
+/** @param {string} rawUrl */
+export function parseApiBase(rawUrl) {
+  const endpoint = URL.parse(rawUrl);
+  if (
+    !endpoint ||
+    (endpoint.protocol !== 'http:' && endpoint.protocol !== 'https:') ||
+    endpoint.search !== '' ||
+    endpoint.username !== '' ||
+    endpoint.password !== ''
+  ) {
+    return;
+  }
+  const base = endpoint.origin + endpoint.pathname.replace(/\/+$/, '');
+  return base.endsWith('/api') ? base : `${base}/api`;
 }
 
 /**
@@ -353,7 +373,10 @@ export async function* patchTasksBatch(request, refs, patch, signal, options) {
 export async function markTaskSubtasksDone(request, ref, targets, options = {}) {
   const { all = false, onMarked, ...fields } = options;
   const hasTargets = targets !== undefined && targets.length > 0;
-  if (all === hasTargets) {
+  if (!all && !hasTargets) {
+    throw new Error('Pass subtask targets or all');
+  }
+  if (all && hasTargets) {
     throw new Error('Pass either subtask targets or all, not both');
   }
   const taskPath = `/tasks/${encodeURIComponent(ref)}`;
@@ -384,7 +407,8 @@ export async function markTaskSubtasksDone(request, ref, targets, options = {}) 
  * @returns {{ method: string; path: string; body: string }}
  */
 export function buildIdempotencyReplayPayload(apiBase, method, apiPath, body) {
-  const target = new URL(apiBase + apiPath);
+  // A reverse proxy strips its mount prefix before the server records the request.
+  const target = new URL(`/api${apiPath}`, apiBase);
   return {
     method: method.toUpperCase(),
     path: `${target.pathname}${target.search}`,

@@ -7,7 +7,7 @@ import { Gr8rClient } from './client.js';
 import { dispatchTaskCommand } from './commands-tasks.js';
 import { dispatchWorkspaceCommand, handleConfig } from './commands-workspace.js';
 import { HELP, normalizeFlagAliases, parseCliArgs, resolveCommand, showCommandHelp, validateCommandFlags, validateOperands } from './help.js';
-import { errorCode, errorMessage } from './json.js';
+import { errorCode, errorMessage, isOutcomeUnknown } from './json.js';
 
 export {
   configFilePath,
@@ -53,7 +53,10 @@ export async function runCli(argv, io = {}) {
   const env = io.env ?? process.env;
   /** @type {string | undefined} */
   let stdin;
-  const readStdin = async () => {
+  const readStdin = async (implicit = false) => {
+    if (implicit && !io.readStdin && process.stdin.isTTY) {
+      return '';
+    }
     if (stdin !== undefined) {
       return stdin;
     }
@@ -143,7 +146,8 @@ if (entryArg !== undefined && entryArg !== '' && safeRealpath(entryArg) === safe
       process.exitCode = code;
     })
     .catch((/** @type {unknown} */ err) => {
-      process.stderr.write(`gr8r: ${errorMessage(err)}\n`);
+      const hint = isOutcomeUnknown(err) ? ' The write may have reached the server; verify before retrying.' : '';
+      process.stderr.write(`gr8r: ${errorMessage(err)}${hint}\n`);
       process.exitCode = 1;
     });
 }

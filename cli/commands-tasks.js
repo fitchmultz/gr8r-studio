@@ -3,7 +3,7 @@ import { nullableOpt, taskReceiptOptions } from './client.js';
 import { parseIfRev, setNonEmptyField, setNonEmptyParam } from './commands-workspace.js';
 import {
   fetchPullRequest,
-  formatTable,
+  formatTaskTable,
   formatTaskDetail,
   formatTaskStatus,
   parseClaimTtl,
@@ -12,23 +12,9 @@ import {
   splitCsvList,
   taskArchiveNote,
 } from './format.js';
+import { formatComment } from './task-format.js';
 import { PR_METADATA_FLAGS, unexpectedOperand } from './help.js';
-import {
-  asRecord,
-  bool,
-  displayValue,
-  errorMessage,
-  firstNonEmptyField,
-  isRecord,
-  nonEmptyStr,
-  num,
-  optRec,
-  optStr,
-  parseJson,
-  rec,
-  recs,
-  str,
-} from './json.js';
+import { asRecord, bool, displayValue, isRecord, num, optRec, optStr, parseJson, rec, recs, str } from './json.js';
 
 /**
  * @typedef {import('./client.js').Gr8rClient} Gr8rClient
@@ -83,24 +69,7 @@ async function handleTasks(client, { opts, stdout, outJson }) {
     return outJson(raw);
   }
   const res = asRecord(raw);
-  stdout(
-    formatTable(recs(res, 'tasks'), [
-      ['KEY', t => str(t, 'key')],
-      ['STATUS', formatTaskStatus],
-      ['PRIO', t => str(t, 'priority')],
-      [
-        'ASSIGNEE',
-        t => {
-          const name = firstNonEmptyField(t, ['assigneeName'], '-');
-          const claimedBy = nonEmptyStr(t, 'claimedBy');
-          return claimedBy !== '' ? `${name} [${claimedBy}]` : name;
-        },
-      ],
-      ['SUBS', t => (num(t, 'subtaskCount') > 0 ? `${num(t, 'subtaskDoneCount')}/${num(t, 'subtaskCount')}` : '-')],
-      ['DUE', t => firstNonEmptyField(t, ['due'], '-')],
-      ['TITLE', t => str(t, 'title')],
-    ]),
-  );
+  stdout(formatTaskTable(recs(res, 'tasks')));
   return 0;
 }
 
@@ -217,7 +186,7 @@ function populateTaskCreateListsAndFlags(opts, body) {
 async function handleTaskCreate(client, { pos, opts, stdout, outJson, readStdin }) {
   const title = opts.title ?? pos[2];
   if (title === undefined || title === '') {
-    throw new Error('Usage: gr8r task create <title> -p <project> [flags]');
+    throw new Error('Usage: gr8r task create <title> [-p <project>] [flags]');
   }
   /** @type {JsonRecord} */
   const body = { title };
@@ -607,8 +576,8 @@ async function handleSubtaskDone(client, taskRef, body, { pos, opts, stdout, out
       },
     });
   } catch (err) {
-    if (marked.length > 0) {
-      throw new Error(`${errorMessage(err)} (${marked.length} subtask(s) already marked done: ${marked.join(', ')})`, { cause: err });
+    if (marked.length > 0 && err instanceof Error) {
+      err.message += ` (${marked.length} subtask(s) already marked done: ${marked.join(', ')})`;
     }
     throw err;
   }
@@ -793,8 +762,7 @@ async function handleCommentList(client, taskRef, { opts, stdout, outJson }) {
     return 0;
   }
   for (const c of comments) {
-    const author = firstNonEmptyField(c, ['byName', 'by']);
-    stdout(`[${str(c, 'id')}] ${author} (${new Date(num(c, 'at')).toISOString()}): ${str(c, 'text')}`);
+    stdout(formatComment(c));
   }
   return 0;
 }
@@ -935,20 +903,6 @@ async function collectGitHubPrs(client, { opts, env, prUrls }, operands) {
 
 /**
  * @param {CliOpts} opts
- * @returns {string}
- */
-function resolveMetadataPrState(opts) {
-  if (opts.merged === true) {
-    return 'merged';
-  }
-  if (opts.state !== undefined && opts.state !== '') {
-    return opts.state;
-  }
-  return 'open';
-}
-
-/**
- * @param {CliOpts} opts
  * @param {JsonRecord} item
  * @returns {void}
  */
@@ -984,13 +938,8 @@ async function collectMetadataPrs({ opts, readStdin }, operands) {
     throw new Error('--pr must be a positive integer');
   }
   /** @type {JsonRecord} */
-  const item = {
-    repo: opts.repo,
-    number,
-    state: resolveMetadataPrState(opts),
-    merged: opts.merged === true || opts.state === 'merged',
-    draft: opts.draft === true,
-  };
+  const item = { repo: opts.repo, number, merged: opts.merged, draft: opts.draft };
+  setNonEmptyField(item, 'state', opts.state);
   populateMetadataPrOptionalFields(opts, item);
   if (opts.body !== undefined || opts['body-file'] !== undefined) {
     item.body = await resolveTextArg(opts.body, opts['body-file'], readStdin);
@@ -1019,10 +968,10 @@ async function collectFilePrs({ pos, opts, readStdin }, operands) {
   if (operands.length > max) {
     unexpectedOperand('pr-sync', operands[max]);
   }
-  const src = opts.file ?? pos[1] ?? '-';
-  const raw = src === '-' ? await readStdin() : fs.readFileSync(src, 'utf8');
+  const src = opts.file ?? pos[1];
+  const raw = src === undefined || src === '-' ? await readStdin(src === undefined) : fs.readFileSync(src, 'utf8');
   if (raw.trim() === '') {
-    throw new Error('Usage: gr8r pr-sync <json-file | ->  (or --repo owner/name --pr <n>)');
+    throw new Error('Usage: gr8r pr-sync <json-file | -> or pipe JSON to stdin. Run: gr8r pr-sync --help');
   }
   const parsed = parseJson(raw);
   const directList = toUnknownList(parsed);

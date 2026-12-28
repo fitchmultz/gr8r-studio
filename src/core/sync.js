@@ -15,11 +15,12 @@ import {
   setOnSave,
   stampRev,
 } from './store.js';
-import { TOKEN_KEY, readSavedToken, workspaceApi, writeSavedToken } from '../features/workspace-api.js';
+import { TOKEN_KEY, isWorkspaceDelta, isWorkspaceState, readSavedToken, workspaceApi, writeSavedToken } from '../features/workspace-api.js';
+import { hasActiveFeedFilter } from '../features/needs-inbox.js';
 
 /**
- * @typedef {import('../../types/fork-domain.js').WorkspaceDelta} WorkspaceDelta
  * @typedef {import('../../types/fork-domain.js').WorkspaceState} WorkspaceState
+ * @typedef {import('../../types/fork-domain.js').WorkspaceDelta} WorkspaceDelta
  * @typedef {{
  *   openModal: typeof import('../overlays/modals.js').openModal;
  *   applyHashRoute: typeof import('../shell/render.js').applyHashRoute;
@@ -116,7 +117,7 @@ const uiBridgeReady = (async () => {
     uiBridge = {
       openModal: modalsMod.openModal,
       applyHashRoute: renderMod.applyHashRoute,
-      render: renderMod.render,
+      render: renderMod.renderSync,
       syncHashToState: renderMod.syncHashToState,
       toast: toastMod.toast,
     };
@@ -141,109 +142,6 @@ const isDocumentLike = value => typeof value === 'object' && value !== null;
 /** @param {unknown} root @returns {DocumentLike | null} */
 const readDocument = root => (typeof root === 'object' && root !== null && 'document' in root && isDocumentLike(root.document) ? root.document : null);
 
-const WORKSPACE_RECORD_LIST_KEYS = /** @type {const} */ ([
-  'projects',
-  'tasks',
-  'comments',
-  'activity',
-  'notifs',
-  'files',
-  'docs',
-  'members',
-  'events',
-  'savedViews',
-]);
-const WORKSPACE_STRING_LIST_KEYS = /** @type {const} */ (['projOrder', 'recentSearches']);
-
-/** @param {unknown} value @returns {boolean} */
-const isStringArray = value => Array.isArray(value) && value.every(item => typeof item === 'string');
-/** @param {unknown} value @returns {boolean} */
-const isRecordArray = value => Array.isArray(value) && value.every(isRecord);
-/** @param {unknown} value @returns {boolean} */
-const isPositionTuple = value => Array.isArray(value) && value.length === 2 && typeof value[0] === 'string' && typeof value[1] === 'number';
-
-/**
- * @param {unknown} value
- * @returns {value is WorkspaceState}
- */
-function isWorkspaceState(value) {
-  if (!isRecord(value) || !isRecord(value.data)) {
-    return false;
-  }
-  const { data, prefs, views, collapsed } = value;
-  if (
-    (data.ws !== undefined && !isRecord(data.ws)) ||
-    (data.me !== undefined && typeof data.me !== 'string') ||
-    !WORKSPACE_RECORD_LIST_KEYS.every(key => data[key] === undefined || isRecordArray(data[key])) ||
-    !WORKSPACE_STRING_LIST_KEYS.every(key => data[key] === undefined || isStringArray(data[key]))
-  ) {
-    return false;
-  }
-  if ((prefs !== undefined && !isRecord(prefs)) || (views !== undefined && !isRecord(views))) {
-    return false;
-  }
-  return collapsed === undefined || typeof collapsed === 'boolean';
-}
-
-/**
- * @param {unknown} value
- * @returns {boolean}
- */
-function isDeltaCollections(value) {
-  if (!isRecord(value)) {
-    return false;
-  }
-  if (value.upserts !== undefined) {
-    if (!isRecord(value.upserts) || !Object.values(value.upserts).every(rows => isRecordArray(rows))) {
-      return false;
-    }
-  }
-  if (value.deletes !== undefined) {
-    if (!isRecord(value.deletes) || !Object.values(value.deletes).every(isStringArray)) {
-      return false;
-    }
-  }
-  if (value.positions !== undefined) {
-    if (!isRecord(value.positions) || !Object.values(value.positions).every(entries => Array.isArray(entries) && entries.every(isPositionTuple))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/**
- * @param {unknown} value
- * @returns {boolean}
- */
-function isMetaPatched(value) {
-  if (!isRecord(value)) {
-    return false;
-  }
-  return Object.values(value).every(
-    entry => isRecord(entry) && (entry.set === undefined || isRecord(entry.set)) && (entry.unset === undefined || isStringArray(entry.unset)),
-  );
-}
-
-/**
- * @param {unknown} value
- * @returns {value is WorkspaceDelta}
- */
-function isWorkspaceDelta(value) {
-  if (!isRecord(value) || !isDeltaCollections(value)) {
-    return false;
-  }
-  if (value.metaChanged !== undefined && !isRecord(value.metaChanged)) {
-    return false;
-  }
-  if (value.metaPatched !== undefined && !isMetaPatched(value.metaPatched)) {
-    return false;
-  }
-  if (value.metaDeleted !== undefined && !isStringArray(value.metaDeleted)) {
-    return false;
-  }
-  return value.liteFeeds === undefined || isDeltaCollections(value.liteFeeds);
-}
-
 /** @returns {boolean} */
 export const isSyncEnabled = () => syncOn;
 
@@ -255,18 +153,20 @@ export async function uploadBlobToServer(file) {
   if (!syncOn) {
     return null;
   }
-  const r = await fetch(`${BASE}/blobs`, {
+  const r = await authedFetch('/blobs', {
     method: 'POST',
     headers: {
-      ...auth,
       'content-type': file.type.length > 0 ? file.type : 'application/octet-stream',
       'x-file-name': encodeURIComponent(typeof file.name === 'string' && file.name.length > 0 ? file.name : 'attachment.bin'),
     },
     body: file,
   });
+  if (!r) {
+    throw new Error(awaitingManualToken ? 'Sign in to upload files.' : 'Cannot reach the workspace.');
+  }
   if (r.status === 401) {
     warnAuth();
-    throw new Error('Unauthorized upload');
+    throw new Error('Sign in to upload files.');
   }
   if (!r.ok) {
     let msg = `Upload failed (HTTP ${r.status})`;
@@ -320,15 +220,15 @@ function warnAuth() {
 
 /**
  * @param {unknown} raw
- * @returns {Promise<void>}
+ * @returns {Promise<true | string>}
  */
 async function submitToken(raw) {
   await uiBridgeReady;
   const candidate = typeof raw === 'string' ? raw.trim() : '';
   if (candidate.length === 0) {
-    uiBridge?.toast('Enter your workspace access token.', { kind: 'err', action: 'Sign in', onAction: openTokenModal });
-    return;
+    return 'Enter your workspace access token.';
   }
+  lastTokenAttempt = candidate;
   try {
     const r = await fetch(`${BASE}/auth`, {
       method: 'POST',
@@ -336,20 +236,23 @@ async function submitToken(raw) {
       body: JSON.stringify({ token: candidate }),
     });
     if (!r.ok) {
-      uiBridge?.toast('Access token rejected by server.', { kind: 'err', action: 'Try again', onAction: openTokenModal });
-      return;
+      return 'Access token rejected by server.';
     }
+    lastTokenAttempt = '';
     writeSavedToken(candidate);
     setToken(candidate);
     authWarned = false;
     promptShown = false;
     uiBridge?.toast('Connected to workspace sync');
     trackTask(pull());
-    trackTask(connectEvents());
+    trackTask(reconnectEvents());
+    return true;
   } catch {
-    uiBridge?.toast('Could not reach server to verify token.', { kind: 'err', action: 'Try again', onAction: openTokenModal });
+    return 'Could not reach server to verify token.';
   }
 }
+
+let lastTokenAttempt = '';
 
 function openTokenModal() {
   if (isTokenModalOpen()) {
@@ -366,6 +269,7 @@ function openTokenModal() {
     sub: 'This route requires your GR8R_TOKEN access token.',
     label: 'Access token',
     inputType: 'password',
+    value: lastTokenAttempt,
     autocomplete: 'current-password',
     ok: 'Connect',
     run: submitToken,
@@ -523,7 +427,7 @@ function ensureToken(opts) {
 
 /**
  * @param {string} path
- * @param {{ method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }} [opts]
+ * @param {{ method?: string; headers?: Record<string, string>; body?: string | Blob; signal?: AbortSignal }} [opts]
  * @param {{ fromUserSave?: boolean }} [meta]
  * @returns {Promise<Response | null>}
  */
@@ -725,7 +629,20 @@ async function handlePushDeltas(j, base, blob) {
     renderUi();
     return;
   }
-  const full = await syncRequest('/state?lite=1');
+  let full;
+  try {
+    full = await syncRequest('/state?lite=1');
+  } catch (err) {
+    if (getPendingSave() === blob) {
+      adoptSyncedState(j.rev, blob);
+    } else {
+      rebasePendingSave(j.rev, blob, blob);
+      renderUi();
+    }
+    forceFullPull = true;
+    setSyncError(`Cannot refresh the workspace. ${errorMessage(err)}`);
+    return;
+  }
   if (full.state) {
     if (getPendingSave() === blob) {
       adopt(full.rev, full.state);
@@ -795,6 +712,8 @@ async function pushPending() {
 let pullPromise = null;
 let refreshAfterPush = false;
 let initialPull = true;
+let forceFullPull = false;
+const shouldIncrementalPull = () => !initialPull && !forceFullPull;
 
 /** @param {number} [lifecycle] @returns {Promise<boolean>} */
 function pull(lifecycle = syncLifecycle) {
@@ -849,6 +768,15 @@ function applyInitialHashIfPresent() {
   }
 }
 
+function finishInitialRoute() {
+  S.ui.loading = false;
+  if (S.ui.pendingHash === true) {
+    S.ui.pendingHash = false;
+    S.ui.syncError = '';
+  }
+  applyInitialHashIfPresent();
+}
+
 /**
  * @param {number} since
  * @param {() => boolean} stale
@@ -874,12 +802,12 @@ async function tryIncrementalPull(since, stale, signal, lifecycle) {
 /** @param {SyncResponse} j */
 function applyPulledState(j) {
   initialPull = false;
+  forceFullPull = false;
   if (j.state) {
     adopt(j.rev, j.state);
   } else {
     adoptSyncedState(0, null);
-    S.ui.loading = false;
-    applyInitialHashIfPresent();
+    finishInitialRoute();
     renderUi();
   }
 }
@@ -891,7 +819,7 @@ async function pullOnce(lifecycle, signal) {
     return false;
   }
   try {
-    if (pushPromise || getPendingSave()) {
+    if (pushPromise || getPendingSave() !== null) {
       await push();
       if (isDisposed() || getPendingSave()) {
         return false;
@@ -900,7 +828,7 @@ async function pullOnce(lifecycle, signal) {
     refreshAfterPush = false;
     const since = getRev();
     const stale = () => isDisposed() || getPendingSave() !== null || pushPromise !== null || getRev() !== since;
-    if (!initialPull) {
+    if (shouldIncrementalPull()) {
       const result = await tryIncrementalPull(since, stale, signal, lifecycle);
       if (result !== 'full') {
         return result === 'applied';
@@ -935,11 +863,11 @@ async function pullOnce(lifecycle, signal) {
  */
 function adopt(rev, state) {
   adoptSyncedState(rev, state);
+  S.ui.loading = false;
   if (!initialAdoptDone) {
     initialAdoptDone = true;
-    applyInitialHashIfPresent();
+    finishInitialRoute();
   }
-  S.ui.loading = false;
   renderUi();
 }
 
@@ -1038,6 +966,17 @@ async function connectEvents(lifecycle = syncLifecycle) {
   }
 }
 
+/** @param {number} [lifecycle] @returns {Promise<void>} */
+function reconnectEvents(lifecycle = syncLifecycle) {
+  const ctrl = eventAbort;
+  if (ctrl) {
+    eventAbort = null;
+    ctrl.abort();
+  }
+  clearEventRetryTimer();
+  return connectEvents(lifecycle);
+}
+
 /** @type {Promise<boolean> | null} */
 let retryPromise = null;
 
@@ -1103,7 +1042,7 @@ export function initSync() {
       return;
     }
     trackTask(pull());
-    trackTask(connectEvents(lifecycle));
+    trackTask(reconnectEvents(lifecycle));
   };
   /** @param {unknown} e */
   const onStorage = e => {
@@ -1116,7 +1055,7 @@ export function initSync() {
       if (TOKEN.length > 0) {
         authWarned = false;
         promptShown = false;
-        trackTask(connectEvents(lifecycle));
+        trackTask(reconnectEvents(lifecycle));
       }
     }
     trackTask(pull());
@@ -1125,7 +1064,7 @@ export function initSync() {
   const onVisibility = () => {
     if (!disposed && doc?.hidden !== true) {
       trackTask(pull());
-      trackTask(connectEvents(lifecycle));
+      trackTask(reconnectEvents(lifecycle));
     }
   };
   const target = readEventTarget(globalThis);
@@ -1166,8 +1105,11 @@ export async function markAllInboxReadRemote() {
     return false;
   }
   try {
-    if (getPendingSave()) {
+    if (getPendingSave() !== null) {
       await push();
+      if (getPendingSave() !== null) {
+        return false;
+      }
     }
     const r = await authedFetch('/inbox/read-all', {
       method: 'POST',
@@ -1175,6 +1117,9 @@ export async function markAllInboxReadRemote() {
       body: '{}',
     });
     if (!r || !r.ok) {
+      if (r?.status === 401) {
+        warnAuth();
+      }
       return false;
     }
     await pull();
@@ -1228,6 +1173,53 @@ function applyFeedResponse(kind, j) {
   return appendFeedPage('activity', rows, { activityTotal: total ?? S.data.activityTotal }, rev);
 }
 
+/** @param {string} message @returns {Promise<void>} */
+async function showLoadMoreInfo(message) {
+  await uiBridgeReady;
+  uiBridge?.toast(message, { kind: 'info', ms: 3200 });
+}
+
+/** @param {string} message @returns {Promise<void>} */
+async function showLoadMoreError(message) {
+  await uiBridgeReady;
+  uiBridge?.toast(message, { kind: 'err', ...(awaitingManualToken ? { action: 'Sign in', onAction: openTokenModal } : {}) });
+}
+
+/** @param {'activity' | 'notifs'} kind @returns {Promise<Response | null>} */
+async function requestFeedPage(kind) {
+  const rows = getSyncedBase()?.data[kind] ?? S.data[kind];
+  const path = kind === 'notifs' ? `/inbox?offset=${rows.length}&limit=200` : `/activity?offset=${rows.length}&limit=200`;
+  const r = await authedFetch(path);
+  if (!r) {
+    await showLoadMoreError(awaitingManualToken ? 'Sign in to sync to load older items.' : 'Could not load older items. Check your connection and try again.');
+    return null;
+  }
+  if (r.status === 401) {
+    warnAuth();
+    return null;
+  }
+  if (!r.ok) {
+    await showLoadMoreError(`Could not load older items (HTTP ${r.status}).`);
+    return null;
+  }
+  return r;
+}
+
+/** @param {'activity' | 'notifs'} kind @param {number} before @returns {Promise<void>} */
+async function announceLoadedFeed(kind, before) {
+  const added = S.data[kind].length - before;
+  if (hasActiveFeedFilter(kind)) {
+    await showLoadMoreInfo(
+      added > 0 ? `Loaded ${added} older item${added === 1 ? '' : 's'}; active filters may hide some.` : 'No new older items matched this page.',
+    );
+  } else if (added === 0) {
+    await showLoadMoreInfo('No older items remain on this page.');
+  }
+}
+
+/** @type {Set<'activity' | 'notifs'>} */
+const loadingFeeds = new Set();
+
 /**
  * @param {'activity' | 'notifs'} kind
  * @returns {Promise<boolean>}
@@ -1236,32 +1228,39 @@ export async function loadMoreFeed(kind) {
   if (!syncOn) {
     return false;
   }
+  if (loadingFeeds.has(kind)) {
+    return false;
+  }
+  loadingFeeds.add(kind);
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const synced = getSyncedBase()?.data[kind] ?? S.data[kind];
-      const cur = synced.length;
-      const path = kind === 'notifs' ? `/inbox?offset=${cur}&limit=200` : `/activity?offset=${cur}&limit=200`;
-      const r = await authedFetch(path);
-      if (!r || !r.ok) {
+      const r = await requestFeedPage(kind);
+      if (!r) {
         return false;
       }
       /** @type {unknown} */
       const raw = await r.json();
       if (!isRecord(raw)) {
+        await showLoadMoreError('Could not load older items. The server returned an invalid response.');
         return false;
       }
-      const applied = applyFeedResponse(kind, raw);
-      if (!applied) {
+      const before = S.data[kind].length;
+      if (!applyFeedResponse(kind, raw)) {
         if (typeof raw.rev === 'number' && raw.rev > getRev()) {
           await pull();
         }
         continue;
       }
       renderUi();
+      await announceLoadedFeed(kind, before);
       return true;
     }
+    await showLoadMoreError('Could not load older items. Try again.');
     return false;
   } catch {
+    await showLoadMoreError('Could not load older items. Check your connection and try again.');
     return false;
+  } finally {
+    loadingFeeds.delete(kind);
   }
 }

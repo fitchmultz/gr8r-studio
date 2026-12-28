@@ -225,12 +225,12 @@ export function deleteWorkspaceFile(data, fileId, opts = {}) {
   if (!removed) {
     throw new DomainError('Removal failed', 500);
   }
-  if (hasText(removed.task)) {
-    const t = findTask(data, removed.task);
-    if (t && Array.isArray(t.attachments)) {
-      t.attachments = t.attachments.filter(a => a.id !== removed.id && (hasText(a.id) || a.name !== removed.name));
-      logActivity(data, 'removed a file from', t, `“${String(removed.name)}”`, { by, agent, now });
-    }
+  const t = hasText(removed.task) ? findTask(data, removed.task) : null;
+  if (t) {
+    t.attachments = rowsOf(t.attachments).filter(a => a.id !== removed.id && (hasText(a.id) || a.name !== removed.name));
+    logActivity(data, 'removed a file from', t, `“${String(removed.name)}”`, { by, agent, now });
+  } else {
+    logActivity(data, 'removed file', null, `“${String(removed.name)}”`, { by, agent, now, projectId: removed.project });
   }
   return removed;
 }
@@ -254,8 +254,9 @@ export function slugifyDocSlug(raw) {
   return nonEmpty(normalizedDocSlug(raw)) ?? 'doc';
 }
 
-/** @param {DocInput} fields */
-function normalizeDocFields(fields) {
+/** @param {DocInput} input */
+function normalizeDocFields(input) {
+  const fields = typeof input.doc === 'string' && input.doc.trim() === '' ? { ...input, doc: null } : input;
   if (fields.slug === undefined) {
     return fields;
   }
@@ -450,6 +451,8 @@ function editDoc(data, doc, patch, opts) {
     doc.updatedBy = by;
     if (hasText(agent)) {
       doc.agent = agent;
+    } else {
+      delete doc.agent;
     }
     logActivity(data, 'updated doc', null, `“${doc.title}”`, { by, agent, projectId: doc.project, now });
   }

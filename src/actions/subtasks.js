@@ -40,9 +40,12 @@ BLUR.commitSubTitle = el => {
   const s = subOf(t, el.dataset.sid);
   const v = el.value.trim();
   if (s && v && v !== s.title)
-    mutate(() => {
-      domainUpdateSubtask(D(), t, s.id, { title: v }, { by: D().me });
-    });
+    return mutate(
+      () => {
+        domainUpdateSubtask(D(), t, s.id, { title: v }, { by: D().me });
+      },
+      { render: false },
+    );
 };
 IN.subNote = el => {
   const t = task(el.dataset.id);

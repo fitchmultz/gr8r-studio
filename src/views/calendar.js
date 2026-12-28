@@ -1,8 +1,8 @@
 /* ---------- CALENDAR ---------- */
-import { MONL, TODAY, WD, addD, diffD, esc, fmtDate, iso, sod } from '../core/utils.js';
+import { MONL, TODAY, WD, addD, diffD, esc, fmtDate, formatDateWith, iso, sod } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { isClosedStatus } from '../core/constants.js';
-import { D, S, allTasks, calendarDate, pColor, proj } from '../core/store.js';
+import { D, S, allTasks, calendarDate, pColor, proj, tasksOf } from '../core/store.js';
 import { av, prIcon, stIcon } from '../ui/helpers.js';
 import { fxc } from '../shell/render.js';
 import { applyView, viewOf, viewToolbar } from '../shell/view-engine.js';
@@ -12,6 +12,33 @@ export function startOfWeek(d) {
   const ws = S.prefs.weekStart;
   const diff = (x.getDay() - ws + 7) % 7;
   return addD(x, -diff);
+}
+export function calendarDayItems(key, ds) {
+  const scopeKey = key || 'cal';
+  const my = scopeKey === 'my';
+  const v = my ? viewOf('mytasks') : viewOf(scopeKey);
+  let ts;
+  let evs = [];
+  if (my)
+    ts = applyView(
+      allTasks().filter(t => t.assignee === D().me),
+      v,
+    );
+  else {
+    let pid = null;
+    if (scopeKey.startsWith('p:')) pid = scopeKey.slice(2);
+    else if (scopeKey.startsWith('sv:')) pid = D().savedViews.find(sv => sv.id === scopeKey.slice(3))?.project || null;
+    ts = applyView(pid ? tasksOf(pid) : allTasks(), v);
+    evs = D().events.filter(e => !pid || e.project === pid);
+  }
+  return [...evs.filter(e => e.date === ds).map(e => ({ ev: e })), ...ts.filter(t => t.due === ds).map(t => ({ t }))];
+}
+function weekRangeLabel(a, b) {
+  const fmt = S.prefs.dateFmt;
+  const start = formatDateWith(a, fmt, false, a);
+  const end = formatDateWith(b, fmt, false, b);
+  const year = b.getFullYear();
+  return `${start} – ${end}${end.includes(String(year)) ? '' : `, ${year}`}`;
 }
 export function calendarHtml(ts, opt = {}) {
   const cur = calendarDate();
@@ -52,7 +79,7 @@ export function calendarHtml(ts, opt = {}) {
   } else {
     const ws = startOfWeek(cur);
     const days = Array.from({ length: 7 }, (_, i) => addD(ws, i));
-    label = `${fmtDate(iso(days[0]))} – ${fmtDate(iso(days[6]))}, ${days[6].getFullYear()}`;
+    label = weekRangeLabel(days[0], days[6]);
     body = `<div class="week">${days
       .map(d => {
         const ds = iso(d);

@@ -12,10 +12,10 @@ export function pageMyTasks() {
   const v = viewOf(key);
   const mine = applyView(
     allTasks().filter(t => t.assignee === D().me),
-    v.sort.f === 'manual' ? { ...v, sort: { f: 'due', dir: 1 } } : v,
+    v,
   );
   const groups = [
-    { key: 'overdue', name: 'Overdue', html: `<span style="color:var(--red)">${ic('clock-alert', 14)}</span>`, tasks: mine.filter(isOver), set: {} },
+    { key: 'overdue', name: 'Overdue', html: `<span style="color:var(--red)">${ic('clock-alert', 14)}</span>`, tasks: mine.filter(isOver), noAdd: true },
     {
       key: 'today',
       name: 'Today',
@@ -28,7 +28,7 @@ export function pageMyTasks() {
       name: 'Upcoming',
       html: ic('calendar-days', 14),
       tasks: mine.filter(t => !isClosedStatus(t.status) && (!t.due || diffD(parse(t.due), TODAY) > 0)),
-      set: { due: dOff(3) },
+      set: {},
     },
     {
       key: 'completed',

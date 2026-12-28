@@ -2,7 +2,7 @@
 import { parse, todayDate } from './dates.js';
 import { PCOLORS } from './constants.js';
 import { seed } from '../data/seed.js';
-import { readCache, writeCache } from './idb.js';
+import { clearReadFailure, readCache, writeCache } from './idb.js';
 import {
   DEFAULT_PREFS,
   UNSAFE_OBJECT_IDS,
@@ -14,6 +14,7 @@ import {
   isTaskOverdue,
   isWorkspacePatchEmpty,
   logActivity,
+  scrubViewFilters,
 } from './domain.js';
 
 export let TODAY = todayDate();
@@ -25,6 +26,30 @@ export const calendarDate = () => parse(S.ui.calDate) ?? TODAY;
 const UI_KEY = 'gr8r.ui';
 let localUI;
 export { DEFAULT_PREFS };
+
+const LOCAL_PREF_KEYS = new Set(['theme', 'accent', 'side', 'density', 'motion']);
+const CACHE_READ_ERROR = 'Offline cache could not be read; the saved workspace was not overwritten.';
+
+/** @param {unknown} prefs @returns {Record<string, unknown>} */
+function pickLocalPrefs(prefs) {
+  /** @type {Record<string, unknown>} */
+  const out = {};
+  if (!prefs || typeof prefs !== 'object') return out;
+  for (const key of LOCAL_PREF_KEYS) {
+    if (Object.hasOwn(prefs, key)) out[key] = prefs[key];
+  }
+  return out;
+}
+
+/** @param {{ prefs?: Record<string, unknown> } | null} blob */
+function alignLocalPrefs(blob) {
+  if (blob?.prefs && typeof blob.prefs === 'object') Object.assign(blob.prefs, pickLocalPrefs(S.prefs));
+}
+
+function syncLocalPrefsToBases() {
+  alignLocalPrefs(syncedBase);
+  alignLocalPrefs(editBase);
+}
 
 const cleanBlob = b => ({
   data: structuredClone(b.data),
@@ -105,12 +130,23 @@ export const S = {
 hydrate(null);
 
 export async function loadCache() {
-  const saved = await readCache().catch(() => null);
   localUI = readLocal(UI_KEY);
+  let saved;
+  try {
+    saved = await readCache();
+  } catch {
+    hydrate(null);
+    rev = 0;
+    syncedBase = null;
+    pendingSave = null;
+    editBase = structuredClone(blobNow(0));
+    setPersistError(CACHE_READ_ERROR);
+    return;
+  }
   hydrate(saved);
   for (const kind of saved?.backfilledFeeds || []) backfilledFeeds.add(kind);
-  if (!saved && localUI?.prefs) Object.assign(S.prefs, localUI.prefs);
   if (saved && !localUI) saveViewState();
+  setPersistError('');
   rev = saved?.rev || 0;
   syncedBase = saved?.base?.data ? cleanBlob(saved.base) : saved?.pending === false && rev > 0 ? cleanBlob(saved) : null;
   editBase = saved?.editBase?.data
@@ -121,10 +157,12 @@ export async function loadCache() {
         ? structuredClone(blobNow(rev))
         : null;
   pendingSave = saved?.data && saved.pending !== false ? { rev, ...cleanBlob(saved) } : null;
+  syncLocalPrefsToBases();
+  alignLocalPrefs(pendingSave);
 }
 
 export function saveViewState() {
-  localUI = { views: S.views, collapsed: S.ui.collapsed, prefs: S.prefs };
+  localUI = { views: S.views, collapsed: S.ui.collapsed, prefs: pickLocalPrefs(S.prefs) };
   try {
     localStorage.setItem(UI_KEY, JSON.stringify(localUI));
   } catch {
@@ -139,10 +177,22 @@ export function hydrate(b) {
   backfilledRowIds.activity.clear();
   backfilledRowIds.notifs.clear();
   S.data = b?.data ? structuredClone(b.data) : seed();
-  S.prefs = Object.assign({}, DEFAULT_PREFS, b?.prefs ? structuredClone(b.prefs) : {});
+  S.prefs = Object.assign({}, DEFAULT_PREFS, b?.prefs ? structuredClone(b.prefs) : {}, pickLocalPrefs(localUI?.prefs));
   S.views = localUI?.views ?? structuredClone(b?.views ?? {});
   S.ui.collapsed = localUI?.collapsed ?? !!b?.collapsed;
+  if (b?.data && reconcileViews()) saveViewState();
   editBase = structuredClone(blobNow(b?.rev || 0));
+}
+
+function reconcileViews() {
+  const labels = new Set(ensureLabels(S.data).map(l => l.id));
+  const members = new Set((S.data.members || []).map(m => m.id));
+  members.add('none');
+  const projects = new Set((S.data.projects || []).map(p => p.id));
+  let changed = scrubViewFilters(S.data.savedViews, S.views, 'labels', labels);
+  if (scrubViewFilters(S.data.savedViews, S.views, 'assignee', members)) changed = true;
+  if (scrubViewFilters(S.data.savedViews, S.views, 'project', projects)) changed = true;
+  return changed;
 }
 
 export function setColdWorkspace() {
@@ -171,7 +221,7 @@ function persist() {
     ...(pendingSave && !syncedBase && editBase ? { editBase } : {}),
   }).then(
     ok => {
-      setPersistError(ok ? '' : 'Offline cache storage is unavailable.');
+      setPersistError(ok ? '' : S.ui.persistError === CACHE_READ_ERROR ? CACHE_READ_ERROR : 'Offline cache storage is unavailable.');
     },
     err => {
       setPersistError(err instanceof Error ? err.message : String(err));
@@ -186,16 +236,19 @@ export function stampRev(r, blob) {
   if (blob?.data) {
     syncedBase = cleanBlob(blob);
     editBase = structuredClone(syncedBase);
+    syncLocalPrefsToBases();
   }
   if (blob === pendingSave) pendingSave = null;
   persist();
 }
 
 export function adoptSyncedState(r, state) {
+  clearReadFailure();
   hydrate(state);
   rev = r;
   syncedBase = state?.data ? cleanBlob(state) : null;
   editBase = syncedBase ? structuredClone(syncedBase) : structuredClone(blobNow(0));
+  syncLocalPrefsToBases();
   persist();
 }
 
@@ -388,8 +441,9 @@ export function adoptDeltas(r, deltas) {
   const nextBase = applyDeltas(syncedBase, deltas);
   if (!local || !nextBase) return false;
   S.data = local.data;
-  S.prefs = { ...DEFAULT_PREFS, ...local.prefs };
+  S.prefs = { ...DEFAULT_PREFS, ...local.prefs, ...pickLocalPrefs(S.prefs) };
   syncedBase = nextBase;
+  syncLocalPrefsToBases();
   editBase = structuredClone(syncedBase);
   rev = r;
   persist();
@@ -432,6 +486,7 @@ export function rebasePendingSave(newRev, serverState, ackedBlob) {
   const newerPatch = diffWorkspacePatch(ackedBlob, latestLocal);
   if (isWorkspacePatchEmpty(newerPatch)) return adoptSyncedState(newRev, serverState);
   const mergedLocal = cleanBlob(serverState);
+  const baseLocal = cleanBlob(serverState);
   const lite = 'activityTotal' in (mergedLocal.data || {});
   const keptBackfilled = [];
   const keptBackfilledRowIds = { activity: new Set(), notifs: new Set() };
@@ -452,6 +507,25 @@ export function rebasePendingSave(newRev, serverState, ackedBlob) {
         keptBackfilled.push(kind);
         keptBackfilledRowIds[kind] = new Set(backfilledRowIds[kind]);
       }
+      const feedPatch = newerPatch[kind];
+      if (!feedPatch) continue;
+      const missingIds = [...Object.keys(feedPatch.updated || {}), ...(feedPatch.deleted || [])].filter(id => !serverIds.has(id));
+      if (missingIds.length === 0) continue;
+      const serverRows = mergedLocal.data[kind] ?? [];
+      const anchorId = serverRows.at(-1)?.id;
+      const ackedRows = Array.isArray(ackedBlob?.data?.[kind]) ? ackedBlob.data[kind] : [];
+      const anchorIndex = typeof anchorId === 'string' ? ackedRows.findIndex(row => row?.id === anchorId) : -1;
+      if (anchorIndex < 0) continue;
+      const extraRows = ackedRows.slice(anchorIndex + 1).filter(row => row && typeof row.id === 'string' && !serverIds.has(row.id));
+      if (extraRows.length === 0) continue;
+      for (const row of extraRows) {
+        (mergedLocal.data[kind] ??= []).push(structuredClone(row));
+        (baseLocal.data[kind] ??= []).push(structuredClone(row));
+      }
+      mergedLocal.data[kind].sort(compareFeedRows);
+      baseLocal.data[kind].sort(compareFeedRows);
+      if (!keptBackfilled.includes(kind)) keptBackfilled.push(kind);
+      keptBackfilledRowIds[kind] = new Set(backfilledRowIds[kind]);
     }
     if (isWorkspacePatchEmpty(newerPatch)) return adoptSyncedState(newRev, serverState);
   }
@@ -466,8 +540,10 @@ export function rebasePendingSave(newRev, serverState, ackedBlob) {
   S.views = views;
   S.ui.collapsed = collapsed;
   rev = newRev;
-  syncedBase = cleanBlob(serverState);
+  syncedBase = cleanBlob(baseLocal);
+  alignLocalPrefs(syncedBase);
   pendingSave = { rev: newRev, ...cleanBlob(mergedLocal) };
+  alignLocalPrefs(pendingSave);
   persist();
 }
 
@@ -475,6 +551,7 @@ let onSave = null;
 export const setOnSave = fn => (onSave = fn);
 export function save() {
   saveViewState();
+  syncLocalPrefsToBases();
   pendingSave = structuredClone(blobNow(rev));
   persist();
   onSave?.();
@@ -539,12 +616,16 @@ export function captureUndo(select, trackCreations = []) {
 export function captureTaskRemoval(ids, project) {
   const selected = new Set(ids);
   const attached = row => selected.has(row.task) || (!!project && row.project === project);
+  const affectedSavedView = row =>
+    attached(row) || (!!project && Array.isArray(row.filters) && row.filters.some(f => f.f === 'project' && f.v?.includes(project)) && ['filters']);
   const finish = captureUndo({
-    tasks: t => selected.has(t.id) || ((selected.has(t.parent) || t.deps?.some(id => selected.has(id))) && ['parent', 'deps']),
+    tasks: t =>
+      selected.has(t.id) ||
+      ((selected.has(t.parent) || t.deps?.some(id => selected.has(id)) || selected.has(t.discoveredFrom)) && ['parent', 'deps', 'discoveredFrom']),
     comments: attached,
     files: attached,
     notifs: attached,
-    ...(project ? { projects: p => p.id === project, docs: attached, savedViews: attached } : {}),
+    ...(project ? { projects: p => p.id === project, docs: attached, savedViews: affectedSavedView, events: attached } : {}),
   });
   const order = project ? D().projOrder.indexOf(project) : -1;
   return () => {
@@ -580,7 +661,11 @@ export const visibleProjects = () =>
     .filter(p => !p.archived);
 export const canSee = p => !p.private || p.members.includes(D().me);
 export const tasksOf = pid => D().tasks.filter(t => t.project === pid && !t.archived);
-export const allTasks = () => D().tasks.filter(t => !t.archived && canSee(proj(t.project)));
+export const allTasks = () =>
+  D().tasks.filter(t => {
+    const p = proj(t.project);
+    return !t.archived && p && !p.archived && canSee(p);
+  });
 export const isOver = t => isTaskOverdue(t, TODAY);
 export const commentsOf = tid => D().comments.filter(c => c.task === tid);
 export const childrenOf = tid => childrenOfTask(D(), tid);

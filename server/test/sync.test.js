@@ -1,8 +1,23 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { createDefaultState } from '../../src/core/domain.js';
-import { S, adoptSyncedState, getPendingSave, getRev, save, setOnPersistError, setOnSave } from '../../src/core/store.js';
+import { createDefaultState, deleteTasks, diffWorkspacePatch } from '../../src/core/domain.js';
+import {
+  S,
+  adoptSyncedState,
+  appendFeedPage,
+  captureTaskRemoval,
+  getPendingSave,
+  getRev,
+  getSyncedBase,
+  hydrate,
+  loadCache,
+  rebasePendingSave,
+  save,
+  saveViewState,
+  setOnPersistError,
+  setOnSave,
+} from '../../src/core/store.js';
 
 /** @returns {string} */
 function requestUrl(/** @type {string | URL | Request} */ input) {
@@ -54,7 +69,7 @@ function lastMessage() {
   assert.ok(typeof msg === 'string');
   return msg;
 }
-/** @type {{ querySelectorAll: () => never[]; querySelector: () => { appendChild: (el: { innerHTML?: string }) => void }; createElement: () => { setAttribute: () => void; querySelector: () => Record<string, never> }; addEventListener?: EventTarget['addEventListener']; removeEventListener?: EventTarget['removeEventListener']; hidden?: boolean }} */
+/** @type {{ querySelectorAll: () => never[]; querySelector: () => { appendChild: (el: { innerHTML?: string }) => void }; createElement: () => { setAttribute: () => void; querySelector: () => Record<string, never>; classList?: { add: () => void }; remove?: () => void; addEventListener?: () => void; contains?: () => boolean }; addEventListener?: EventTarget['addEventListener']; removeEventListener?: EventTarget['removeEventListener']; hidden?: boolean }} */
 const fakeDocument = {
   querySelectorAll: () => [],
   querySelector: () => ({
@@ -62,7 +77,7 @@ const fakeDocument = {
       messages.push(el.innerHTML ?? '');
     },
   }),
-  createElement: () => ({ setAttribute() {}, querySelector: () => ({}) }),
+  createElement: () => ({ setAttribute() {}, querySelector: () => ({}), classList: { add() {} }, remove() {}, addEventListener() {}, contains: () => false }),
 };
 setProp(globalThis, 'document', fakeDocument);
 setProp(globalThis, 'location', { hash: '' });
@@ -85,7 +100,7 @@ const hooks = registerHooks({
     }
     if (url.endsWith('/shell/render.js')) {
       return stub(`export function render() {} export { render as autosize, render as buildRouteHash, render as dismissDrawerInHistory,
-        render as focusKey, render as fxSet, render as go, render as syncHashToState, render as applyHashRoute, render as fxc, render as reduceMotion };`);
+        render as renderSync, render as focusKey, render as tryFocus, render as fxSet, render as go, render as syncHashToState, render as applyHashRoute, render as fxc, render as reduceMotion };`);
     }
     const loaded = next(url, ctx);
     if (url.endsWith('/core/sync.js') || url.endsWith('/features/workspace-api.js')) {
@@ -99,7 +114,7 @@ const { A, IN } = await import('../../src/actions/actions.js');
 const workspaceDataUrl = new URL('../../src/actions/workspace-data.js', import.meta.url).href;
 await import(workspaceDataUrl);
 const { renderShell } = await import('../../src/shell/layout.js');
-const { initSync } = await import('../../src/core/sync.js');
+const { initSync, loadMoreFeed, markAllInboxReadRemote, uploadBlobToServer } = await import('../../src/core/sync.js');
 const { workspaceHeaders } = await import('../../src/features/workspace-api.js');
 const { readCache, writeCache } = await import('../../src/core/idb.js');
 const { mutate } = await import('../../src/ui/toast.js');
@@ -537,6 +552,8 @@ await test('idb retries after transient open failure or block and closes abandon
   let lateClosed = false;
   /** @type {FakeOpenRequest | undefined} */
   let lateReq;
+  /** @type {FakeDb | undefined} */
+  let lastDb;
   setProp(globalThis, 'indexedDB', {
     open() {
       calls++;
@@ -555,7 +572,7 @@ await test('idb retries after transient open failure or block and closes abandon
       } else {
         /** @type {Map<string, unknown>} */
         const storeMap = new Map();
-        req.result = {
+        lastDb = {
           objectStoreNames: { contains: () => true },
           onversionchange: null,
           close() {},
@@ -585,6 +602,7 @@ await test('idb retries after transient open failure or block and closes abandon
             return tx;
           },
         };
+        req.result = lastDb;
         queueMicrotask(() => {
           req.onsuccess?.();
         });
@@ -617,6 +635,7 @@ await test('idb retries after transient open failure or block and closes abandon
   assert.equal(rendered.length, 2);
   assert.doesNotMatch(rendered[1] ?? '', /Changes not saved locally/);
   assert.doesNotMatch(renderShell(), /Changes not saved locally/);
+  lastDb?.onversionchange?.();
 });
 
 await test('initSync teardown aborts in-flight pulls and ignores late-resolving responses', async t => {
@@ -746,4 +765,609 @@ await test('exportWorkspace and importWorkspace allow legacy server snapshots wi
   await importHandler(new FakeInput());
   assert.equal(messages.length, 0);
   assert.equal(S.ui.modals.at(-1)?.type, 'confirm');
+});
+
+/** @param {Record<string, string>} [initial] */
+function installStorage(initial = {}) {
+  const data = new Map(Object.entries(initial));
+  const previous = globalThis.localStorage;
+  /** @type {Storage} */
+  const storage = {
+    get length() {
+      return data.size;
+    },
+    clear() {
+      data.clear();
+    },
+    getItem(key) {
+      return data.get(key) ?? null;
+    },
+    key(index) {
+      return [...data.keys()][index] ?? null;
+    },
+    removeItem(key) {
+      data.delete(key);
+    },
+    setItem(key, value) {
+      data.set(key, value);
+    },
+  };
+  globalThis.localStorage = storage;
+  return {
+    data,
+    restore() {
+      globalThis.localStorage = previous;
+    },
+  };
+}
+
+await test('appearance preferences stay on device while shared preferences sync', async t => {
+  const storage = installStorage();
+  t.after(() => {
+    storage.restore();
+    S.ui.persistError = '';
+  });
+  adoptSyncedState(1, createDefaultState());
+  S.prefs.theme = 'dark';
+  S.prefs.name = 'Local Name';
+  saveViewState();
+  /** @type {unknown} */
+  const savedUI = JSON.parse(storage.data.get('gr8r.ui') ?? '{}');
+  assert.ok(typeof savedUI === 'object' && savedUI !== null && 'prefs' in savedUI && typeof savedUI.prefs === 'object' && savedUI.prefs !== null);
+  assert.equal('theme' in savedUI.prefs ? savedUI.prefs.theme : undefined, 'dark');
+  assert.equal(Object.hasOwn(savedUI.prefs, 'name'), false);
+  const server = createDefaultState();
+  server.prefs.theme = 'light';
+  server.prefs.name = 'Server Name';
+  adoptSyncedState(2, server);
+  assert.equal(S.prefs.theme, 'dark');
+  assert.equal(S.prefs.name, 'Server Name');
+  S.prefs.theme = 'light';
+  save();
+  assert.equal(diffWorkspacePatch(getSyncedBase(), getPendingSave()).prefs, undefined);
+  S.prefs.name = 'Changed Name';
+  save();
+  const sharedPatch = diffWorkspacePatch(getSyncedBase(), getPendingSave());
+  const prefsPatch = sharedPatch.prefs;
+  assert.ok(prefsPatch);
+  assert.ok(prefsPatch.set);
+  assert.equal(prefsPatch.set.name, 'Changed Name');
+  assert.equal(prefsPatch.set.theme, undefined);
+
+  await writeCache({ rev: 3, pending: false, data: server.data, prefs: { ...server.prefs, theme: 'light' }, views: {}, collapsed: false, base: server });
+  storage.data.set('gr8r.ui', JSON.stringify({ prefs: { theme: 'dark' }, views: {}, collapsed: false }));
+  await loadCache();
+  assert.equal(S.prefs.theme, 'dark');
+  assert.equal(S.prefs.name, 'Server Name');
+});
+
+await test('unreadable IndexedDB cache is surfaced and never overwritten', async t => {
+  const prevIdbDesc = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  /** @type {{ onversionchange?: (() => void) | null; objectStoreNames: { contains: () => boolean }; close: () => void; transaction: () => unknown } | undefined} */
+  let openedDb;
+  t.after(() => {
+    openedDb?.onversionchange?.();
+    restoreProp(globalThis, 'indexedDB', prevIdbDesc);
+    setOnPersistError(null);
+    setOnSave(null);
+    S.ui.persistError = '';
+  });
+  await flushImmediate();
+  const savedState = createDefaultState();
+  const savedTask = savedState.data.tasks[0];
+  assert.ok(savedTask);
+  savedTask.title = 'Saved cache task';
+  const saved = { rev: 7, pending: false, data: savedState.data, prefs: savedState.prefs, views: {}, collapsed: false, base: savedState };
+  let openFails = true;
+  /** @type {Map<string, unknown>} */
+  const storeMap = new Map([['snapshot', saved]]);
+  setProp(globalThis, 'indexedDB', {
+    open() {
+      /** @type {{ onupgradeneeded: (() => void) | null; onblocked: (() => void) | null; onerror: (() => void) | null; onsuccess: (() => void) | null; error: Error | null; result: unknown }} */
+      const req = { onupgradeneeded: null, onblocked: null, onerror: null, onsuccess: null, error: null, result: null };
+      queueMicrotask(() => {
+        if (openFails) {
+          req.error = new Error('blocked');
+          req.onerror?.();
+          return;
+        }
+        openedDb = {
+          objectStoreNames: { contains: () => true },
+          close() {},
+          transaction() {
+            /** @type {{ oncomplete: (() => void) | null; onabort: (() => void) | null; error: Error | null; objectStore: () => { get: (key: string) => { result: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null }; put: (value: unknown, key: string) => void } }} */
+            const tx = {
+              oncomplete: null,
+              onabort: null,
+              error: null,
+              objectStore: () => ({
+                get: key => {
+                  /** @type {{ result: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null }} */
+                  const getReq = { result: storeMap.get(key), onsuccess: null, onerror: null };
+                  queueMicrotask(() => getReq.onsuccess?.());
+                  return getReq;
+                },
+                put: (value, key) => {
+                  storeMap.set(key, value);
+                  queueMicrotask(() => tx.oncomplete?.());
+                },
+              }),
+            };
+            return tx;
+          },
+        };
+        req.result = openedDb;
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+  S.ui.persistError = '';
+  await loadCache();
+  assert.match(S.ui.persistError ?? '', /could not be read|not overwritten/i);
+  assert.notEqual(S.data.tasks[0]?.title, 'Saved cache task');
+  const firstTask = S.data.tasks[0];
+  assert.ok(firstTask);
+  firstTask.title = 'Seed edit';
+  save();
+  await flushImmediate();
+  assert.equal(storeMap.get('snapshot'), saved);
+  openFails = false;
+  await loadCache();
+  assert.equal(S.ui.persistError, '');
+  assert.equal(S.data.tasks[0]?.title, 'Saved cache task');
+});
+
+await test('local view filters drop deleted ids and survive cold and synced hydration', t => {
+  const storage = installStorage();
+  t.after(() => storage.restore());
+  const server = createDefaultState();
+  const member = server.data.members[0];
+  const project = server.data.projects[0];
+  assert.ok(member && project);
+  server.data.labels = [{ id: 'keep-label', name: 'Keep', c: '#4B5BD6' }];
+  server.data.savedViews = [
+    {
+      id: 'saved',
+      name: 'Saved',
+      filters: [
+        { f: 'labels', op: 'is', v: ['keep-label', 'gone-label'] },
+        { f: 'assignee', op: 'is', v: [member.id, 'none', 'gone-member'] },
+        { f: 'project', op: 'is', v: [project.id, 'gone-project'] },
+      ],
+    },
+  ];
+  S.views = {
+    tasks: {
+      filters: [
+        { f: 'labels', op: 'is', v: ['keep-label', 'gone-label'] },
+        { f: 'assignee', op: 'is', v: [member.id, 'none', 'gone-member'] },
+        { f: 'project', op: 'is', v: [project.id, 'gone-project'] },
+      ],
+      sort: { f: 'manual', dir: 1 },
+      group: 'status',
+      mode: 'list',
+      q: '',
+    },
+  };
+  saveViewState();
+  adoptSyncedState(2, server);
+  assert.deepEqual(S.views.tasks?.filters, [
+    { f: 'labels', op: 'is', v: ['keep-label'] },
+    { f: 'assignee', op: 'is', v: [member.id, 'none'] },
+    { f: 'project', op: 'is', v: [project.id] },
+  ]);
+  const savedView = S.data.savedViews[0];
+  assert.ok(savedView);
+  assert.deepEqual(savedView.filters, S.views.tasks.filters);
+  S.views.tasks.filters = [{ f: 'project', op: 'is', v: ['future-project'] }];
+  saveViewState();
+  hydrate(null);
+  assert.deepEqual(S.views.tasks.filters, [{ f: 'project', op: 'is', v: ['future-project'] }]);
+});
+
+await test('undoing task removal restores discoveredFrom links', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = createDefaultState();
+  const source = state.data.tasks[0];
+  const discovered = state.data.tasks[1];
+  assert.ok(source && discovered);
+  discovered.discoveredFrom = source.id;
+  adoptSyncedState(1, state);
+  const finish = captureTaskRemoval([source.id]);
+  deleteTasks(S.data, [source.id]);
+  assert.equal(S.data.tasks.find(row => row.id === discovered.id)?.discoveredFrom, null);
+  finish()();
+  assert.equal(S.data.tasks.find(row => row.id === discovered.id)?.discoveredFrom, source.id);
+});
+
+await test('rebasing onto a lite state keeps pending edits to loaded older notifications', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = createDefaultState();
+  state.data.notifs = [{ id: 'recent', at: 100, read: false, type: 'mention', text: 'recent', snippet: '' }];
+  state.data.notifTotal = 3;
+  state.data.unreadInboxCount = 3;
+  state.data.activityTotal = 0;
+  adoptSyncedState(5, state);
+  assert.equal(
+    appendFeedPage(
+      'notifs',
+      [
+        { id: 'old1', at: 50, read: false, type: 'mention', text: 'old 1', snippet: '' },
+        { id: 'old2', at: 40, read: false, type: 'mention', text: 'old 2', snippet: '' },
+      ],
+      { notifTotal: 3, unreadInboxCount: 3 },
+      5,
+    ),
+    true,
+  );
+  const old1 = S.data.notifs.find(row => row.id === 'old1');
+  const old2 = S.data.notifs.find(row => row.id === 'old2');
+  assert.ok(old1 && old2);
+  old1.read = true;
+  save();
+  const first = getPendingSave();
+  assert.ok(first);
+  old2.read = true;
+  save();
+  const serverLite = createDefaultState();
+  serverLite.data.notifs = [{ id: 'recent', at: 100, read: false, type: 'mention', text: 'recent', snippet: '' }];
+  serverLite.data.notifTotal = 3;
+  serverLite.data.unreadInboxCount = 2;
+  serverLite.data.activityTotal = 0;
+  rebasePendingSave(6, serverLite, first);
+  assert.equal(getPendingSave()?.data.notifs.find(row => row.id === 'old2')?.read, true);
+  assert.equal(getSyncedBase()?.data.notifs.find(row => row.id === 'old2')?.read, false);
+  const patch = diffWorkspacePatch(getSyncedBase(), getPendingSave());
+  assert.ok(patch.notifs?.updated?.old2);
+  assert.equal(patch.notifs.created, undefined);
+  assert.equal(patch.notifs.deleted, undefined);
+});
+
+await test('workspaceHeaders clears a saved token when config requires sign-in', async t => {
+  const storage = installStorage({ 'gr8r.token': 'stale-token' });
+  t.after(() => storage.restore());
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ authRequired: true, token: null }));
+  await assert.rejects(() => workspaceHeaders(), /Sign in to sync/);
+  assert.equal(storage.data.has('gr8r.token'), false);
+});
+
+await test('blob uploads refresh a rejected token before failing', async t => {
+  /** @type {Array<[string, unknown]>} */
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path, /** @type {RequestInit | undefined} */ opts) => {
+    const url = requestUrl(path);
+    const authorization = opts?.headers && 'authorization' in opts.headers ? opts.headers.authorization : undefined;
+    calls.push([url, authorization]);
+    if (url === '/api/blobs') {
+      if (authorization === 'Bearer refreshed-token') {
+        return Response.json({ blobId: 'b1', sizeBytes: 2, mime: 'text/plain', url: '/api/blobs/b1' });
+      }
+      return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+    }
+    if (url === '/api/config') {
+      return Response.json({ token: 'refreshed-token' });
+    }
+    throw new Error(`Unexpected ${url}`);
+  });
+  const result = await uploadBlobToServer(new Blob(['hi'], { type: 'text/plain' }));
+  assert.ok(result !== null && typeof result === 'object' && 'blobId' in result);
+  assert.equal(result.blobId, 'b1');
+  assert.deepEqual(
+    calls.map(call => call[0]),
+    ['/api/blobs', '/api/config', '/api/blobs'],
+  );
+  assert.equal(calls[2]?.[1], 'Bearer refreshed-token');
+});
+
+await test('markAllInboxReadRemote confirms on server 2xx and retries refresh separately', async t => {
+  t.after(() => {
+    S.ui.syncError = '';
+  });
+  const state = createDefaultState();
+  adoptSyncedState(4, state);
+  let accepted = false;
+  let refreshFails = false;
+  t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path) => {
+    const url = requestUrl(path);
+    if (url === '/api/inbox/read-all') {
+      return accepted ? Response.json({ marked: 1, unreadCount: 0 }) : new Response(JSON.stringify({ error: 'nope' }), { status: 503 });
+    }
+    if (url.startsWith('/api/state') || url.startsWith('/api/changes')) {
+      if (refreshFails) {
+        return new Response(null, { status: 503 });
+      }
+      return Response.json({ rev: 5, state: { ...state, data: { ...state.data, unreadInboxCount: 0 } } });
+    }
+    return Response.json({ rev: 4, noop: true });
+  });
+  assert.equal(await markAllInboxReadRemote(), false);
+  accepted = true;
+  assert.equal(await markAllInboxReadRemote(), true);
+  refreshFails = true;
+  assert.equal(await markAllInboxReadRemote(), true);
+  assert.match(S.ui.syncError, /503/);
+});
+
+await test('online and visibility changes replace a half-open event stream', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const winTarget = new EventTarget();
+  const docTarget = new EventTarget();
+  const origAddDesc = Object.getOwnPropertyDescriptor(globalThis, 'addEventListener');
+  const origRemoveDesc = Object.getOwnPropertyDescriptor(globalThis, 'removeEventListener');
+  const origDocAddDesc = Object.getOwnPropertyDescriptor(fakeDocument, 'addEventListener');
+  const origDocRemoveDesc = Object.getOwnPropertyDescriptor(fakeDocument, 'removeEventListener');
+  const origHiddenDesc = Object.getOwnPropertyDescriptor(fakeDocument, 'hidden');
+  setProp(globalThis, 'addEventListener', winTarget.addEventListener.bind(winTarget));
+  setProp(globalThis, 'removeEventListener', winTarget.removeEventListener.bind(winTarget));
+  fakeDocument.addEventListener = docTarget.addEventListener.bind(docTarget);
+  fakeDocument.removeEventListener = docTarget.removeEventListener.bind(docTarget);
+  fakeDocument.hidden = false;
+  t.after(() => {
+    setOnSave(null);
+    restoreProp(globalThis, 'addEventListener', origAddDesc);
+    restoreProp(globalThis, 'removeEventListener', origRemoveDesc);
+    restoreProp(fakeDocument, 'addEventListener', origDocAddDesc);
+    restoreProp(fakeDocument, 'removeEventListener', origDocRemoveDesc);
+    restoreProp(fakeDocument, 'hidden', origHiddenDesc);
+  });
+  /** @type {AbortSignal[]} */
+  const signals = [];
+  t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path, /** @type {RequestInit | undefined} */ opts) => {
+    const url = requestUrl(path);
+    if (url === '/api/events') {
+      const signal = opts?.signal;
+      assert.ok(signal);
+      signals.push(signal);
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            signal.addEventListener(
+              'abort',
+              () => {
+                try {
+                  controller.close();
+                } catch {
+                  /* already closed */
+                }
+              },
+              { once: true },
+            );
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    }
+    if (url.startsWith('/api/state')) {
+      return Response.json({ rev: 1, state: createDefaultState() });
+    }
+    return Response.json({ rev: 1, noop: true });
+  });
+  const stop = initSync();
+  t.after(stop);
+  await flushImmediate();
+  await flushImmediate();
+  assert.equal(signals.length, 1);
+  winTarget.dispatchEvent(new Event('online'));
+  await flushImmediate();
+  await flushImmediate();
+  assert.equal(signals.length, 2);
+  assert.equal(signals[0]?.aborted, true);
+  docTarget.dispatchEvent(new Event('visibilitychange'));
+  await flushImmediate();
+  await flushImmediate();
+  assert.equal(signals.length, 3);
+  assert.equal(signals[1]?.aborted, true);
+  stop();
+  assert.equal(signals[2]?.aborted, true);
+});
+
+await test('acknowledged PATCH is not re-uploaded when fallback state refresh fails', async t => {
+  const state = createDefaultState();
+  adoptSyncedState(1, state);
+  S.ui.syncError = '';
+  const task = S.data.tasks[0];
+  assert.ok(task);
+  task.title = 'Ack edit';
+  save();
+  let stateStatus = 503;
+  /** @type {Array<string | undefined>} */
+  const patchBodies = [];
+  t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path, /** @type {RequestInit | undefined} */ opts) => {
+    const url = requestUrl(path);
+    if (url.startsWith('/api/workspace')) {
+      assert.equal(opts?.method, 'PATCH');
+      patchBodies.push(typeof opts.body === 'string' ? opts.body : undefined);
+      return Response.json({ rev: 2, deltas: [{ metaChanged: { 'data.prefs': {} } }] });
+    }
+    if (url.startsWith('/api/state')) {
+      if (stateStatus === 503) {
+        return new Response(null, { status: 503 });
+      }
+      const fresh = createDefaultState();
+      const remoteTask = fresh.data.tasks[0];
+      assert.ok(remoteTask);
+      remoteTask.title = 'Server refreshed';
+      return Response.json({ rev: 3, state: fresh });
+    }
+    return Response.json({ rev: 1, noop: true });
+  });
+  await callAction('retryOnline');
+  await flushImmediate();
+  await flushImmediate();
+  assert.equal(patchBodies.length, 1);
+  assert.equal(getPendingSave(), null);
+  assert.equal(getRev(), 2);
+  assert.doesNotMatch(S.ui.syncError, /waiting to upload/i);
+  assert.match(S.ui.syncError, /503/);
+  stateStatus = 200;
+  await callAction('retryOnline');
+  assert.equal(patchBodies.length, 1);
+  assert.equal(getRev(), 3);
+  assert.equal(S.ui.syncError, '');
+  assert.equal(S.data.tasks[0]?.title, 'Server refreshed');
+});
+
+await test('loadMoreFeed keeps the global cursor and reports filtered or failed pages', async t => {
+  const state = createDefaultState();
+  state.data.notifs = [
+    { id: 'n1', at: 30, read: false, type: 'mention', text: 'one', snippet: '' },
+    { id: 'n2', at: 20, read: false, type: 'mention', text: 'two', snippet: '' },
+  ];
+  state.data.notifTotal = 4;
+  state.data.unreadInboxCount = 2;
+  adoptSyncedState(5, state);
+  S.ui.route = 'inbox';
+  S.ui.inboxCat = 'mention';
+  S.ui.inboxUnread = true;
+  /** @type {string[]} */
+  const urls = [];
+  t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path) => {
+    const url = requestUrl(path);
+    urls.push(url);
+    if (url === '/api/inbox?offset=2&limit=200') {
+      return Response.json({
+        rev: 5,
+        total: 4,
+        unreadCount: 2,
+        notifications: [
+          { id: 'n3', at: 10, read: false, type: 'mention', text: 'old', snippet: '' },
+          { id: 'n4', at: 5, read: false, type: 'mention', text: 'older', snippet: '' },
+        ],
+      });
+    }
+    return new Response(null, { status: 503 });
+  });
+  const before = messages.length;
+  assert.equal(await loadMoreFeed('notifs'), true);
+  assert.deepEqual(urls, ['/api/inbox?offset=2&limit=200']);
+  assert.equal(S.data.notifs.length, 4);
+  assert.equal(S.data.notifTotal, 4);
+  assert.match(messages.slice(before).join(''), /active filters/);
+  S.ui.route = 'activity';
+  const beforeErr = messages.length;
+  assert.equal(await loadMoreFeed('activity'), false);
+  assert.match(messages.slice(beforeErr).join(''), /Could not load older items/);
+  S.ui.route = 'home';
+});
+
+await test('exportWorkspace falls back to client state when a fresh server has no state', async t => {
+  const origCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+  const origRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+  const origCreateEl = fakeDocument.createElement;
+  t.after(() => {
+    restoreProp(URL, 'createObjectURL', origCreate);
+    restoreProp(URL, 'revokeObjectURL', origRevoke);
+    fakeDocument.createElement = origCreateEl;
+  });
+  t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path) => {
+    const url = requestUrl(path);
+    if (url === '/api/config') {
+      return Response.json({ token: 'test-token' });
+    }
+    if (url === '/api/state') {
+      return Response.json({ rev: 0, state: null });
+    }
+    return Response.json({ ok: true });
+  });
+  /** @type {Blob[]} */
+  const blobs = [];
+  URL.createObjectURL = blob => {
+    blobs.push(blob);
+    return 'blob:null-state';
+  };
+  URL.revokeObjectURL = () => {};
+  fakeDocument.createElement = () => ({ setAttribute() {}, querySelector: () => ({}), click() {} });
+  adoptSyncedState(0, createDefaultState());
+  await callAction('exportWorkspace');
+  assert.equal(blobs.length, 1);
+  const blob = blobs[0];
+  assert.ok(blob);
+  /** @type {unknown} */
+  const exported = JSON.parse(await blob.text());
+  assert.ok(
+    typeof exported === 'object' &&
+      exported !== null &&
+      'data' in exported &&
+      typeof exported.data === 'object' &&
+      exported.data !== null &&
+      'tasks' in exported.data &&
+      Array.isArray(exported.data.tasks) &&
+      exported.data.tasks.length > 0,
+  );
+});
+
+await test('synced import explains replacement and stores droppedFiles notice for post-reload toast', async t => {
+  const storage = installStorage({ 'gr8r.token': 'test-token' });
+  const prevLocationDesc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const prevSessionDesc = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  /** @type {Map<string, unknown>} */
+  const sessionData = new Map();
+  setProp(globalThis, 'sessionStorage', {
+    getItem: (/** @type {string} */ key) => sessionData.get(key) ?? null,
+    setItem: (/** @type {string} */ key, /** @type {unknown} */ value) => {
+      sessionData.set(key, String(value));
+    },
+    removeItem: (/** @type {string} */ key) => {
+      sessionData.delete(key);
+    },
+  });
+  let reloaded = 0;
+  setProp(globalThis, 'location', {
+    hash: '',
+    reload: () => {
+      reloaded += 1;
+    },
+  });
+  const prevInput = Object.getOwnPropertyDescriptor(globalThis, 'HTMLInputElement');
+  t.after(() => {
+    storage.restore();
+    restoreProp(globalThis, 'location', prevLocationDesc);
+    restoreProp(globalThis, 'sessionStorage', prevSessionDesc);
+    restoreProp(globalThis, 'HTMLInputElement', prevInput);
+    S.ui.modals = [];
+    S.ui.confirmText = '';
+  });
+  adoptSyncedState(4, createDefaultState());
+  t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path, /** @type {RequestInit | undefined} */ opts) => {
+    const url = requestUrl(path);
+    if (url === '/api/config') {
+      return Response.json({ token: 'test-token' });
+    }
+    if (url === '/api/state') {
+      return Response.json({ rev: 4, state: createDefaultState() });
+    }
+    if (url === '/api/sync' && opts?.method === 'POST') {
+      return Response.json({ rev: 5, droppedFiles: ['spec.pdf', 'logo.png'] });
+    }
+    return Response.json({ ok: true });
+  });
+  class FakeInput {
+    /** @type {Array<{ text: () => Promise<string> }>} */
+    files = [{ text: async () => JSON.stringify(createDefaultState()) }];
+    value = 'export.json';
+  }
+  setProp(globalThis, 'HTMLInputElement', FakeInput);
+  S.ui.modals = [];
+  const importHandler = IN.importWorkspace;
+  assert.ok(typeof importHandler === 'function');
+  await importHandler(new FakeInput());
+  const modal = S.ui.modals.at(-1);
+  assert.ok(modal);
+  assert.equal(modal.type, 'confirm');
+  assert.ok(typeof modal.body === 'string');
+  assert.match(modal.body, /entire shared workspace/);
+  assert.match(modal.body, /Attachment files are not included/);
+  assert.equal(modal.typeName, undefined);
+  callAction('confirmOk');
+  for (let i = 0; i < 8; i++) {
+    await flushImmediate();
+    if (reloaded > 0) {
+      break;
+    }
+  }
+  assert.equal(reloaded, 1);
+  const noticeRaw = sessionData.get('gr8r.importNotice');
+  assert.ok(typeof noticeRaw === 'string');
+  assert.deepEqual(JSON.parse(noticeRaw), ['spec.pdf', 'logo.png']);
 });

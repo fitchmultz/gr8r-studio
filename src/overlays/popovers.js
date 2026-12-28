@@ -3,12 +3,12 @@ import { $, MOD, MONL, TODAY, WD, addD, dOff, diffD, esc, fmtDate, iso, parse } 
 import { ic, wsLogo } from '../core/icons.js';
 import { PRIOS, PSTAT, STATUSES, VIEW_GROUP_OPTIONS, VIEW_SORT_OPTIONS } from '../core/constants.js';
 import { isDescendantTask } from '../core/domain.js';
-import { D, S, allTasks, canSee, labelsList, me, mem, pColor, proj, task, visibleProjects } from '../core/store.js';
+import { D, S, canSee, labelsList, me, mem, pColor, proj, task, visibleProjects } from '../core/store.js';
 import { av, avStack, prIcon, stIcon } from '../ui/helpers.js';
 import { focusKey, render } from '../shell/render.js';
 import { FIELDS, viewOf } from '../shell/view-engine.js';
 import { TCOLS } from '../views/table.js';
-import { startOfWeek } from '../views/calendar.js';
+import { calendarDayItems, startOfWeek } from '../views/calendar.js';
 import { ctxMenu } from './context-menu.js';
 import { focusPopover, positionPopover } from './popover-interaction.js';
 
@@ -41,6 +41,17 @@ export function placePop() {
   const el = $('.pop.floating');
   const p = S.ui.pop;
   if (el && p) positionPopover(el, p, window);
+  const mp = $('[data-mention-pop]');
+  if (mp) {
+    const input = document.getElementById(mp.dataset.mentionPop);
+    const anchor = input?.closest('.cbox') || input;
+    if (anchor) {
+      const r = anchor.getBoundingClientRect();
+      positionPopover(mp, { x: r.left, y: r.bottom + 4, top: r.top, w: r.width }, window);
+    } else {
+      mp.remove();
+    }
+  }
 }
 export function closePop() {
   if (S.ui.pop) {
@@ -55,7 +66,7 @@ export function popList(items, opt = {}) {
   const q = (S.ui.pop.q || '').toLowerCase();
   const list = items.filter(it => !q || it.name.toLowerCase().includes(q));
   return `${opt.search ? `<div class="pin"><input data-pop-q data-in="popQ" id="pop-q" placeholder="${opt.search}" value="${esc(S.ui.pop.q || '')}" aria-label="${opt.search}"></div>` : ''}
-    ${list.map(it => `<button class="mi" data-a="${it.act || 'popPick'}" data-v="${esc(it.id)}" role="menuitemradio" aria-checked="${!!it.on}">${it.html || ''}<span class="trunc">${esc(it.name)}</span>${it.kbd ? `<span class="r"><kbd>${it.kbd}</kbd></span>` : ''}${it.on ? `<span class="ck">${ic('check', 14)}</span>` : ''}</button>`).join('') || `<div class="mi faint" style="cursor:default">No matches</div>`}`;
+    ${list.map(it => `<button class="mi" data-a="${it.act || 'popPick'}" data-v="${esc(it.id)}" role="${opt.multi ? 'menuitemcheckbox' : 'menuitemradio'}" aria-checked="${!!it.on}">${it.html || ''}<span class="trunc">${esc(it.name)}</span>${it.kbd ? `<span class="r"><kbd>${it.kbd}</kbd></span>` : ''}${it.on ? `<span class="ck">${ic('check', 14)}</span>` : ''}</button>`).join('') || `<div class="mi faint" style="cursor:default">No matches</div>`}`;
 }
 export function miniCal(p, val) {
   const m = parse(p.m);
@@ -79,7 +90,9 @@ export function popHtml(p) {
   let inner = '',
     cls = '',
     style = '';
-  const t = ['status', 'priority', 'assignee', 'labels', 'date', 'project', 'parent', 'deps', 'recur', 'estimate'].includes(p.type) ? tgt(p) : null;
+  const taskPop = ['status', 'priority', 'assignee', 'labels', 'date', 'project', 'parent', 'deps', 'recur', 'estimate'].includes(p.type);
+  const t = taskPop ? tgt(p) : null;
+  if (taskPop && !t) return '';
   switch (p.type) {
     case 'create':
       inner = `<div class="mh">Create</div><button class="mi" data-a="newTask">${ic('circle-check', 15)}Task<span class="r"><kbd>N</kbd></span></button><button class="mi" data-a="newProject">${ic('folder-plus', 15)}Project<span class="r"><kbd>P</kbd></span></button>`;
@@ -130,7 +143,7 @@ export function popHtml(p) {
             on: t?.labels.includes(l.id),
             act: 'popToggleLabel',
           })),
-          { search: 'Filter or create label…' },
+          { search: 'Filter or create label…', multi: true },
         ) +
         (canCreate
           ? `<div class="msep"></div><button class="mi" data-a="quickCreateLabel" data-name="${esc(rawQ)}">${ic('plus', 14)}<span class="trunc">Create label “${esc(rawQ)}”</span></button>`
@@ -182,19 +195,21 @@ export function popHtml(p) {
       break;
     }
     case 'deps': {
+      if (!t) break;
       const cands = D().tasks.filter(x => x.project === t.project && x.id !== t.id && !x.archived);
       inner = popList(
         cands.map(x => ({ id: x.id, name: `${x.key}  ${x.title}`, html: stIcon(x.status), on: t.deps.includes(x.id), act: 'popToggleDep' })),
-        { search: 'Blocked by…' },
+        { search: 'Blocked by…', multi: true },
       );
       break;
     }
     case 'date': {
+      if (p.field === 'subdue' && !t.subtasks[p.i]) return '';
       const val = p.field === 'subdue' ? t?.subtasks[p.i]?.due : t?.[p.field];
       const q = [
         ['Today', 0],
         ['Tomorrow', 1],
-        ['Next week', 7 - ((TODAY.getDay() + 6) % 7)],
+        ['Next week', (7 - ((TODAY.getDay() - S.prefs.weekStart + 7) % 7)) % 7 || 7],
         ['In 2 weeks', 14],
       ];
       inner = `<div class="row" style="gap:4px;padding:4px;flex-wrap:wrap">${q.map(([n, d]) => `<button class="badge" data-a="popPick" data-v="${dOff(d)}" style="cursor:pointer">${n}</button>`).join('')}${val ? `<button class="badge" data-a="popPick" data-v="" style="cursor:pointer;color:var(--red)">Clear</button>` : ''}</div><div class="msep"></div>${miniCal(p, val)}`;
@@ -203,6 +218,7 @@ export function popHtml(p) {
     }
     case 'pstatus': {
       const pr = proj(p.id);
+      if (!pr) break;
       inner = popList(
         Object.entries(PSTAT).map(([k, v]) => ({
           id: k,
@@ -215,6 +231,7 @@ export function popHtml(p) {
     }
     case 'role': {
       const m = mem(p.id);
+      if (!m) break;
       inner =
         `<div class="mh">Role for ${esc(m.name)}</div>` +
         ['Admin', 'Member', 'Guest']
@@ -316,20 +333,17 @@ export function popHtml(p) {
     }
     case 'daylist': {
       const ds = p.date;
-      const evs = D().events.filter(e => e.date === ds);
-      const ts = allTasks().filter(x => x.due === ds);
+      const scoped = calendarDayItems(p.key || '', ds);
       inner =
         `<div class="mh">${fmtDate(ds, true)}</div>` +
-        evs
-          .map(
-            e =>
-              `<button class="mi" data-a="go" data-r="project" data-id="${esc(e.project)}" data-tab="calendar">${ic('clock', 14)}${esc(e.title)}<span class="r">${esc(e.time)}</span></button>`,
-          )
-          .join('') +
-        ts
-          .map(
-            x =>
-              `<button class="mi" data-a="openTask" data-id="${x.id}">${stIcon(x.status)}<span class="trunc">${esc(x.title)}</span><span class="r">${av(x.assignee, 'sm', false)}</span></button>`,
+        scoped
+          .slice(3)
+          .map(it =>
+            it.ev
+              ? `<button class="mi" data-a="go" data-r="project" data-id="${esc(it.ev.project)}" data-tab="calendar">${ic('clock', 14)}${esc(it.ev.title)}<span class="r">${esc(it.ev.time)}</span></button>`
+              : it.t
+                ? `<button class="mi" data-a="openTask" data-id="${esc(it.t.id)}">${stIcon(it.t.status)}<span class="trunc">${esc(it.t.title)}</span><span class="r">${av(it.t.assignee, 'sm', false)}</span></button>`
+                : '',
           )
           .join('');
       style = 'width:280px';
@@ -337,7 +351,9 @@ export function popHtml(p) {
     }
     case 'event': {
       const e = D().events.find(x => x.id === p.id);
+      if (!e) break;
       const pr = proj(e.project);
+      if (!pr) break;
       inner = `<div style="padding:10px 10px 6px"><div class="row" style="gap:8px;margin-bottom:6px"><span class="pdot" style="--c:${pColor(pr)};border-radius:50%"></span><b style="font-size:14px;font-weight:600">${esc(e.title)}</b></div><div class="muted" style="font-size:12.5px;display:flex;flex-direction:column;gap:4px"><span class="row" style="gap:6px">${ic('calendar', 13)}${fmtDate(e.date, true)} · ${esc(e.time)}</span><span class="row" style="gap:6px">${ic('folder', 13)}${esc(pr.name)}</span><span class="row" style="gap:6px">${ic('users', 13)}${avStack(pr.members, 5)}</span></div></div><div class="msep"></div><button class="mi" data-a="go" data-r="project" data-id="${esc(pr.id)}" data-tab="overview">${ic('arrow-up-right', 14)}Open project</button>`;
       style = 'width:270px';
       break;
@@ -362,7 +378,7 @@ export function popHtml(p) {
       break;
   }
   if (!inner) return '';
-  return `<div class="pop floating ${cls} ${S.ui.fx.pop ? 'enter' : ''}" role="menu" style="left:${p.x}px;top:${p.y}px;${style}" data-pop-root>${inner}</div>`;
+  return `<div class="pop floating ${cls} ${S.ui.fx.pop ? 'enter' : ''}" role="menu" style="left:${p.x}px;top:${p.y}px;${style}" data-pop-root data-keep="pop:${esc(p.type)}:${esc(p.id || '')}:${esc(p.key || '')}">${inner}</div>`;
 }
 export function filterBuilder(p) {
   const v = viewOf(p.key);

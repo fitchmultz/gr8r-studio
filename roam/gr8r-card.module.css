@@ -6,11 +6,17 @@
 }
 
 .target,
+.filter,
 .workspace,
 .muted,
 .snippet code {
   -webkit-user-select: text;
   user-select: text;
+}
+
+.filter {
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-tertiary);
 }
 
 .section {
@@ -35,6 +41,11 @@
   font: var(--semantic-typography-code-secondary);
   tab-size: 2;
   border-radius: var(--semantic-dimension-radius-small);
+}
+
+.box[data-gr8r-open='false'] {
+  max-block-size: 12lh;
+  overflow: hidden;
 }
 
 .box[data-gr8r-cut] {

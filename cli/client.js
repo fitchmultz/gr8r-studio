@@ -4,6 +4,7 @@ import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { buffer as readStreamBuffer } from 'node:stream/consumers';
 import { StringDecoder } from 'node:string_decoder';
 import { writeFileAtomic } from '../server/atomic-file.js';
 import {
@@ -18,6 +19,7 @@ import {
   normalizeApiBase,
   normalizeTaskStatus,
   nullableOpt,
+  parseApiBase,
   patchTasksBatch,
   resolveSessionAgentIdentity,
   resolveSubtaskTargetId,
@@ -152,7 +154,7 @@ export function resolveEffectiveApiBase(env = process.env) {
     return normalizeApiBase(env.GR8R_URL);
   }
   const cfg = readUserConfig(env);
-  return normalizeApiBase(optStr(cfg, 'url'));
+  return normalizeApiBase(firstNonEmpty(optStr(cfg, 'url')));
 }
 
 /**
@@ -180,16 +182,16 @@ function probeTcpPort(host, port, signal) {
  * @param {string | undefined} raw
  * @returns {string}
  */
-function normalizeProxyUrl(raw) {
+export function normalizeProxyUrl(raw) {
   const s = (raw ?? '').trim();
   if (s === '' || s.toLowerCase() === 'direct') {
     return '';
   }
-  if (/^https?:\/\//i.test(s)) {
-    return s;
+  const proxy = URL.parse(s.includes('://') ? s : `http://${s}`);
+  if (!proxy || (proxy.protocol !== 'http:' && proxy.protocol !== 'https:')) {
+    throw new Error('Invalid proxy URL. Use an HTTP or HTTPS proxy or "direct".');
   }
-  const m = /^(?:[a-z0-9]+:\/\/)?([^/]+)$/i.exec(s);
-  return m?.[1] !== undefined ? `http://${m[1]}` : s;
+  return proxy.href.replace(/\/$/, '');
 }
 
 /**
@@ -244,24 +246,19 @@ function rawHttpRequest(targetUrl, options = {}) {
         ...(signal ? { signal } : {}),
       },
       res => {
-        /** @type {Buffer[]} */
-        const chunks = [];
-        res.on('error', fail);
-        res.on('data', (/** @type {Buffer | string} */ chunk) => {
-          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-        });
-        res.on('end', () => {
-          const buffer = Buffer.concat(chunks);
-          const text = buffer.toString('utf8');
-          /** @type {unknown} */
-          let json = null;
-          try {
-            json = text !== '' ? parseJson(text) : null;
-          } catch {
-            /* non-JSON response */
-          }
-          resolve({ status: res.statusCode ?? 0, headers: res.headers, buffer, text, json });
-        });
+        readStreamBuffer(res)
+          .then(buffer => {
+            const text = buffer.toString('utf8');
+            /** @type {unknown} */
+            let json = null;
+            try {
+              json = text !== '' ? parseJson(text) : null;
+            } catch {
+              /* non-JSON response */
+            }
+            resolve({ status: res.statusCode ?? 0, headers: res.headers, buffer, text, json });
+          })
+          .catch(fail);
       },
     );
     req.once('socket', sock => {
@@ -409,24 +406,17 @@ function resolveDefaultAgent(explicitAgent, env) {
   return resolveSessionAgent({ name: env.PI_SESSION_NAME, file: env.PI_SESSION_FILE, id: resolveSessionId(env) }) ?? null;
 }
 
-/**
- * @param {string | undefined} first
- * @param {string | undefined} second
- * @param {string | undefined} third
- * @param {string} fallback
- * @returns {string}
- */
-function firstNonEmpty(first, second, third, fallback) {
-  if (first !== undefined && first !== '') {
-    return first;
-  }
-  if (second !== undefined && second !== '') {
-    return second;
-  }
-  if (third !== undefined && third !== '') {
-    return third;
-  }
-  return fallback;
+/** @param {...(string | undefined)} values */
+function firstNonEmpty(...values) {
+  return values.find(value => value !== undefined && value !== '');
+}
+
+/** @param {string} apiBase @param {string | undefined} explicit @param {EnvMap} env */
+function resolveProxy(apiBase, explicit, env) {
+  const ambient = apiBase.startsWith('https:') ? firstNonEmpty(env.https_proxy, env.HTTPS_PROXY) : firstNonEmpty(env.http_proxy, env.HTTP_PROXY);
+  const proxy = normalizeProxyUrl(explicit ?? ambient ?? firstNonEmpty(env.all_proxy, env.ALL_PROXY));
+  const noProxy = env.no_proxy ?? env.NO_PROXY ?? (explicit !== undefined ? '' : 'localhost,127.0.0.1,::1');
+  return { proxy, noProxy: proxy === '' ? '' : noProxy };
 }
 
 /**
@@ -457,20 +447,21 @@ export class Gr8rClient {
   constructor(options = {}) {
     const { url, token, proxy, agent, env = process.env, sessionId = resolveSessionId(env), signal, transports } = options;
     const cfg = readUserConfig(env);
-    this.apiBase = normalizeApiBase(firstNonEmpty(url, env.GR8R_URL, optStr(cfg, 'url'), DEFAULT_URL));
-    this.explicitToken = firstNonEmpty(token, env.GR8R_TOKEN, optStr(cfg, 'token'), '');
+    const configuredUrl = firstNonEmpty(optStr(cfg, 'url'));
+    const override = url ?? firstNonEmpty(env.GR8R_URL);
+    this.apiBase = normalizeApiBase(override ?? configuredUrl);
+    this.explicitToken = firstNonEmpty(token, env.GR8R_TOKEN) ?? '';
+    if (this.explicitToken === '' && (override === undefined || (configuredUrl !== undefined && this.apiBase === parseApiBase(configuredUrl)))) {
+      this.explicitToken = optStr(cfg, 'token') ?? '';
+    }
     this.agent = resolveDefaultAgent(agent, env);
     this.sessionId = sessionId;
     this.signal = signal;
     this.#ownsTransports = !transports;
     this.transports = transports ?? new Gr8rTransports();
-    const explicitProxy = proxy ?? env.GR8R_PROXY ?? optStr(cfg, 'proxy');
-    const ambientProxy = env.HTTPS_PROXY ?? env.HTTP_PROXY ?? env.ALL_PROXY ?? '';
-    const rawProxy = explicitProxy !== undefined ? explicitProxy : ambientProxy;
-    const proxyUrl = normalizeProxyUrl(rawProxy);
-    const noProxy = env.NO_PROXY ?? env.no_proxy ?? (explicitProxy !== undefined ? '' : 'localhost,127.0.0.1,::1');
-    this.proxy = proxyUrl;
-    this.transport = this.transports.get(this.apiBase, proxyUrl, proxyUrl !== '' ? noProxy : '');
+    const route = resolveProxy(this.apiBase, proxy ?? env.GR8R_PROXY ?? optStr(cfg, 'proxy'), env);
+    this.proxy = route.proxy;
+    this.transport = this.transports.get(this.apiBase, route.proxy, route.noProxy);
     /** @type {TransportAuthState | undefined} */
     this.auth = this.#initAuth(this.transport);
   }
@@ -579,17 +570,23 @@ export class Gr8rClient {
    */
   async fetchToken(signal) {
     const res = await this.sendRaw('/config', {}, signal);
-    const body = asRecord(res.json);
+    if (res.status !== 200) {
+      throw new Error(`Failed to obtain token from ${this.apiBase}/config: ${httpErrorDetail(res)}`);
+    }
+    const body = assertJsonRecordResponse(res, 'GET', `${this.apiBase}/config`);
     const token = optStr(body, 'token');
-    if (res.status === 200 && body.authRequired === true && (token === undefined || token === '')) {
+    if (token !== undefined && token !== '') {
+      return token;
+    }
+    if (body.authRequired === true) {
+      if (this.explicitToken !== '') {
+        throw new Error(`Server at ${this.apiBase} requires an explicit token and rejected the configured one. Check GR8R_TOKEN or --token.`);
+      }
       throw new Error(
         `Server at ${this.apiBase} requires an explicit token on non-Tailscale routes. Set GR8R_TOKEN, pass --token, or run "gr8r config set --token <token>".`,
       );
     }
-    if (res.status !== 200 || token === undefined || token === '') {
-      throw new Error(`Failed to obtain token from ${this.apiBase}/config (HTTP ${res.status})`);
-    }
-    return token;
+    throw new Error(`No token returned by ${this.apiBase}/config`);
   }
 
   /**

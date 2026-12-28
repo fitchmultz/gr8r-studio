@@ -9,9 +9,12 @@ browser keeps its own standalone copy (no sync).
 
 Keep the server behind a private network or an authenticated reverse proxy. By
 default (`GR8R_TRUST_BOOTSTRAP=tailnet`), `GET /api/config` bootstraps
-`GR8R_TOKEN` only for direct loopback clients and Tailscale Serve requests
-carrying `Tailscale-User-Login`. Requests arriving through Tailscale Funnel,
-Cloudflare Tunnel, or forwarding reverse proxies receive
+`GR8R_TOKEN` only for direct loopback or tailnet sockets (including the Docker
+loopback gateway when `GR8R_DOCKER_LOOPBACK=1`) with a loopback, `localhost`, or
+tailnet IP `Host` and no forwarding or public edge headers, and for Tailscale
+Serve requests on a `.ts.net` `Host` carrying `Tailscale-User-Login` over a
+single tailnet hop. Requests arriving through Tailscale Funnel, Cloudflare
+Tunnel, or forwarding reverse proxies receive
 `{ token: null, authRequired: true }` and must authenticate explicitly with
 `GR8R_TOKEN` (`POST /api/auth` in the browser or `Authorization: Bearer` in API
 clients). If you place a non-Tailscale reverse proxy on loopback (especially one
@@ -100,5 +103,5 @@ ssh m1-mbp '
 - `server/server.js` serves `dist/` directly from disk, so frontend-only rebuilds apply immediately.
 - Restart the server when `server/` or Node-shared `src/` modules (`SHARED_CORE` in `eslint.config.js`) change:
   `ssh m1-mbp 'launchctl kickstart -k user/$(id -u)/com.fitchmultz.gr8r'`
-- Verify after deploy: `gr8r status` reports `connected`, `https://m1-mbp.tail854973.ts.net:8443/` returns HTTP `200`, and frontend changes render live projects (not seed data) in a browser.
+- Verify after deploy: `gr8r config show` reports `Status: connected` (and `gr8r status` returns live workspace rows), `https://m1-mbp.tail854973.ts.net:8443/` returns HTTP `200`, and frontend changes render live projects (not seed data) in a browser.
 - Roll out changes to `cli/gr8r.js`, `extensions/gr8r.js`, or `skills/gr8r-studio/SKILL.md` to all managed Pi devices using the default targets of `pi-package-rollout` in `mitch-devices`.

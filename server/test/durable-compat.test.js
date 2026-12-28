@@ -20,6 +20,7 @@ import { startServer } from '../server.js';
 const { BACKGROUND_CONTEXT: context } = await import('@earendil-works/chord/context');
 const { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } = await import('@earendil-works/pi-ai');
 const { Harness, ProviderDoc, createRegistry } = await import('@earendil-works/pi-durable');
+const { FileError } = await import('@earendil-works/pi-durable/env');
 const { NodeExecutionEnv } = await import('@earendil-works/pi-durable/env/node');
 const { openNodeSqliteStorage } = await import('@earendil-works/pi-durable/storage/sqlite/node');
 
@@ -796,6 +797,24 @@ await test('fetch rejects an HTML write response even with HTTP 200, distinguish
   await assert.rejects(client.request('POST', '/tasks', {}, AbortSignal.abort()), error => !isOutcomeUnknown(error));
 });
 
+await test('config failures report access, endpoint, and timeout problems without blaming tool inputs', async t => {
+  const fixture = await workspace(t);
+  const responses = [
+    () => Promise.resolve(Response.json({ authRequired: true })),
+    () => Promise.resolve(new Response('<html>', { headers: { 'content-type': 'text/html' } })),
+    () => Promise.reject(new DOMException('Timed out', 'TimeoutError')),
+  ];
+  const { root } = await fixture.open(createGr8rDurableExtension({ env: {}, url: fixture.options.url, fetch: () => responses.shift()?.() ?? assert.fail() }));
+  for (const expected of [/GR8R_TOKEN/u, /text\/html.*GR8R_URL/su, /Timed out.*gr8r status/su]) {
+    const submission = await fixture.submit(root, { action: 'projects' });
+    await submission.wait(context);
+    const result = await lastToolResult(root);
+    assert.equal(result.isError, true);
+    assert.match(result.text, expected);
+    assert.doesNotMatch(result.text, /Correct the inputs/u);
+  }
+});
+
 await test('worker config keeps URL/token pairs isolated and fails closed on token-only worker env', async t => {
   const fixture = await workspace(t);
   /** @type {string[]} */
@@ -842,6 +861,84 @@ await test('worker config keeps URL/token pairs isolated and fails closed on tok
   const override = await FetchGr8rClient.create({ env: { GR8R_URL: 'https://override.invalid' } }, executionEnv, context);
   assert.equal(override.apiBase, 'https://override.invalid/api');
   assert.deepEqual(calls, ['~/.config/gr8r/config.json']);
+});
+
+await test('only a missing worker config falls back to the default server', async () => {
+  const executionEnv = new NodeExecutionEnv({ cwd: process.cwd() });
+  const options = { env: { GR8R_CONFIG: '/config/gr8r.json' }, defaultUrl: 'https://fallback.invalid' };
+  executionEnv.readTextFile = () => Promise.resolve({ ok: false, error: new FileError('not_found', 'Missing') });
+  assert.equal((await FetchGr8rClient.create(options, executionEnv, context)).apiBase, 'https://fallback.invalid/api');
+  executionEnv.readTextFile = () => Promise.resolve({ ok: false, error: new FileError('permission_denied', 'Permission denied') });
+  await assert.rejects(FetchGr8rClient.create(options, executionEnv, context), /\/config\/gr8r.json: Permission denied/u);
+});
+
+await test('gr8r tool subject keeps partial and oversized arguments clean and bounded', () => {
+  const extension = createGr8rDurableExtension({ url: 'https://example.invalid', token: 'test', env: {} });
+  const tool = extension.tools?.[0];
+  assert.ok(tool);
+  if (typeof tool.subject !== 'function') {
+    throw new Error('gr8r tool subject is missing');
+  }
+  const partial = tool.subject({ action: 'doc_upsert', project: 'AA', title: 'Guide', body: 'x'.repeat(500) });
+  assert.equal(partial.action, 'doc_upsert');
+  assert.equal(partial.project, 'AA');
+  assert.equal(partial.title, 'Guide');
+  assert.ok(typeof partial.body === 'string' && partial.body.length < 500);
+  assert.equal('query' in partial, false);
+  assert.ok(JSON.stringify(partial).length < 1024);
+  const keys = Array.from({ length: 12 }, (_, index) => `AA-${index + 1}`);
+  assert.deepEqual(tool.subject({ action: 'task_update', keys, priority: 'high' }).keys, keys);
+  const largeBatch = keys.map(key => key + '1'.repeat(100));
+  const oversized = tool.subject({ action: 'task_update', keys: largeBatch, description: 'b'.repeat(5000) });
+  assert.ok(JSON.stringify(oversized).length <= 1024);
+  assert.equal(oversized.action, 'task_update');
+  assert.equal(oversized.keyCount, largeBatch.length);
+});
+
+await test('durable replay envelopes use the canonical /api path under prefixed base URLs', async () => {
+  /** @type {{ url: string; body: Record<string, unknown> } | undefined} */
+  let captured;
+  const client = new FetchGr8rClient({
+    url: 'https://host.example/gr8r',
+    token: 'test',
+    env: {},
+    fetch: (input, init) => {
+      captured = { url: inputUrl(input), body: asRecord(parseJson(typeof init?.body === 'string' ? init.body : '{}')) };
+      return Promise.resolve(Response.json({ rev: 1, task: { key: 'AA-201' } }));
+    },
+  });
+  await client.request('PATCH', '/tasks/AA-201', { title: 'Updated' }, undefined, { idempotencyKey: 'idem-prefix', replayOnly: true });
+  assert.ok(captured);
+  assert.equal(captured.url, 'https://host.example/gr8r/api/idempotency/replay');
+  assert.equal(captured.body.path, '/api/tasks/AA-201');
+  assert.equal(captured.body.method, 'PATCH');
+});
+
+await test('prompt sections follow config changes and rethrow aborts', async t => {
+  const fixture = await workspace(t);
+  const beta = await workspace(t, 'BB');
+  let current = fixture.options;
+  const executionEnv = new NodeExecutionEnv({ cwd: fixture.directory });
+  executionEnv.readTextFile = () => Promise.resolve({ ok: true, value: JSON.stringify(current) });
+  const { harness, root } = await fixture.open(createGr8rDurableExtension({ env: {}, defaultUrl: 'https://example.invalid' }), executionEnv);
+  await fixture.call(root, { action: 'task_create', project: 'AA', title: 'Recent for prompt' });
+  const agent = await root.agent(context);
+  const section = agent.sections.find(item => item.key === GR8R_SECTION_KEY);
+  assert.ok(section);
+  const baseInput = { read: harness, conversationId: root.id, agent, shown: {}, env: executionEnv };
+  const first = await section.render(baseInput, context);
+  assert.match(first ?? '', /Recent for prompt/u);
+  current = beta.options;
+  const second = await section.render(baseInput, context);
+  assert.doesNotMatch(second ?? '', /Recent for prompt/u);
+  const abortEnv = new NodeExecutionEnv({ cwd: fixture.directory });
+  abortEnv.readTextFile = () => Promise.resolve({ ok: false, error: new FileError('aborted', 'Aborted') });
+  await assert.rejects(
+    async () => {
+      await section.render({ ...baseInput, env: abortEnv }, context);
+    },
+    { name: 'AbortError' },
+  );
 });
 
 await test('failed token refresh retains the explicit token and original authorization response', async () => {

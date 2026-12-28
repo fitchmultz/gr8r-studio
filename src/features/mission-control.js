@@ -1,5 +1,5 @@
 import { PR, isClosedStatus } from '../core/constants.js';
-import { isClaimActive, isTaskReady, projectLastAt, queryInbox, visibleProjectsOf } from '../core/domain.js';
+import { completedTime, isClaimActive, isTaskReady, projectLastAt, queryInbox, visibleProjectsOf } from '../core/domain.js';
 
 /**
  * @typedef {import('../../types/fork-domain.js').WorkspaceData} WorkspaceData
@@ -18,16 +18,7 @@ import { isClaimActive, isTaskReady, projectLastAt, queryInbox, visibleProjectsO
  * }} NeedsInboxControllerOptions
  */
 
-/**
- * @param {WorkspaceTask} t
- * @returns {number}
- */
-export const completedTime = t => {
-  if (typeof t.completedAt === 'number' && t.completedAt !== 0) {
-    return t.completedAt;
-  }
-  return t.updated ?? 0;
-};
+export { completedTime };
 
 /**
  * @param {WorkspaceProject} p

@@ -637,7 +637,7 @@ export function resolveVanillaCodingAgentHost(repoRoot, explicitVanillaDir) {
     assert.ok(existsSync(join(explicit, 'dist/index.js')), `Explicit --vanilla-dir lacks dist/index.js: ${explicit}`);
     return { baseRoot: realpathSync(explicit) };
   }
-  const candidates = [DEFAULT_VANILLA_DIR, join(repoRoot, 'node_modules/@earendil-works/pi-coding-agent')];
+  const candidates = [join(repoRoot, 'node_modules/@earendil-works/pi-coding-agent'), DEFAULT_VANILLA_DIR];
   for (const candidate of candidates) {
     if (existsSync(join(candidate, 'dist/index.js'))) {
       return { baseRoot: realpathSync(candidate) };
@@ -658,7 +658,7 @@ export function resolveFitchCodingAgentHost(hostsDir, explicitFitchDir) {
     assert.ok(existsSync(join(explicit, 'dist/index.js')), `Explicit --fitch-dir lacks dist/index.js: ${explicit}`);
     return { baseRoot: realpathSync(explicit) };
   }
-  const candidates = [DEFAULT_FITCH_DIR, join(hostsDir, 'fitch-fork/packages/coding-agent')];
+  const candidates = [join(hostsDir, 'fitch-fork/packages/coding-agent'), DEFAULT_FITCH_DIR];
   for (const candidate of candidates) {
     if (existsSync(join(candidate, 'dist/index.js'))) {
       return { baseRoot: realpathSync(candidate) };

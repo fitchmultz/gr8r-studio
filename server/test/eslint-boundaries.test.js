@@ -76,6 +76,17 @@ await test('eslint enforces SHARED_CORE browser-free boundary and nested server/
       expectRestricted: true,
     },
     {
+      filePath: 'src/core/inbox-pages.js',
+      code: "import fs from 'node:fs';\nexport const bad = fs;\n",
+      expectRestricted: true,
+    },
+    {
+      filePath: 'src/pages/overview.js',
+      code: 'export const allowed = window.location.pathname;\n',
+      expectRestricted: false,
+      expectUndef: false,
+    },
+    {
       filePath: 'server/nested/helper.js',
       code: "import fs from 'node:fs';\nimport { createDefaultState } from '../../src/core/domain.js';\nexport const ok = [fs, createDefaultState];\n",
       expectRestricted: false,
@@ -95,6 +106,24 @@ await test('eslint enforces SHARED_CORE browser-free boundary and nested server/
       code: "import { createIcons } from 'lucide';\nexport const bad = createIcons;\n",
       expectRestricted: true,
     },
+    {
+      filePath: 'server/nested/helper.js',
+      code: 'export const bad = window;\n',
+      expectRestricted: false,
+      expectUndef: true,
+    },
+    {
+      filePath: 'cli/nested/helper.js',
+      code: 'export const bad = window;\n',
+      expectRestricted: false,
+      expectUndef: true,
+    },
+    {
+      filePath: 'extensions/nested/helper.js',
+      code: 'export const bad = window;\n',
+      expectRestricted: false,
+      expectUndef: true,
+    },
   ];
 
   const runner = [
@@ -108,6 +137,7 @@ await test('eslint enforces SHARED_CORE browser-free boundary and nested server/
     '  out.push({',
     '    filePath: item.filePath,',
     '    restricted: res.messages.some((m) => boundaryRules.has(m.ruleId)),',
+    '    undef: res.messages.some((m) => m.ruleId === "no-undef"),',
     '    messages: res.messages.map((m) => `${m.ruleId}:${m.message}`),',
     '  });',
     '}',
@@ -126,11 +156,18 @@ await test('eslint enforces SHARED_CORE browser-free boundary and nested server/
   for (const [i, item] of cases.entries()) {
     /** @type {unknown} */
     const result = results[i];
-    assert.ok(result !== null && typeof result === 'object' && 'restricted' in result && 'messages' in result);
+    assert.ok(result !== null && typeof result === 'object' && 'restricted' in result && 'undef' in result && 'messages' in result);
     assert.equal(
       result.restricted,
       item.expectRestricted,
       `case ${String(i)} (${item.filePath}): expected restricted=${String(item.expectRestricted)}, got messages=${JSON.stringify(result.messages)}`,
     );
+    if (item.expectUndef !== undefined) {
+      assert.equal(
+        result.undef,
+        item.expectUndef,
+        `case ${String(i)} (${item.filePath}): expected undef=${String(item.expectUndef)}, got messages=${JSON.stringify(result.messages)}`,
+      );
+    }
   }
 });

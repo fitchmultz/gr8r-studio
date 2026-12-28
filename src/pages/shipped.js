@@ -1,6 +1,6 @@
 import { dayBucket, esc, workspaceDate } from '../core/utils.js';
 import { ic } from '../core/icons.js';
-import { visibleProjectsOf } from '../core/domain.js';
+import { isTaskPrUrl, visibleProjectsOf } from '../core/domain.js';
 import { D, S } from '../core/store.js';
 import { activeFilter, filterSelect, taskLink } from '../ui/execution.js';
 import { empty } from '../ui/helpers.js';
@@ -74,6 +74,27 @@ function groupShippedByDay(tasks) {
 }
 
 /**
+ * @param {string} pr
+ * @returns {string}
+ */
+function receiptPrUrl(pr) {
+  if (isTaskPrUrl(pr)) {
+    return pr;
+  }
+  const match = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(pr.trim());
+  if (!match) {
+    return '';
+  }
+  const repo = match[1];
+  const number = match[2];
+  if (repo === undefined || number === undefined) {
+    return '';
+  }
+  const url = `https://github.com/${repo}/pull/${number}`;
+  return isTaskPrUrl(url) ? url : '';
+}
+
+/**
  * @param {WorkspaceTask} t
  * @param {Map<string, WorkspaceTask[]>} followUps
  * @returns {string}
@@ -85,7 +106,13 @@ function shippedRowExtra(t, followUps) {
   const follows = followUps.get(t.id) ?? [];
   const commitHtml = commit.length > 0 ? `<code title="Commit: ${esc(commit)}">${ic('git-commit-horizontal', 12)}${esc(commit.slice(0, 12))}</code>` : '';
   const verifiedHtml = verified.length > 0 ? `<span>${ic('check-check', 12)} ${esc(verified)}</span>` : '';
-  const prHtml = pr.length > 0 ? `<span>PR ${esc(pr)}</span>` : '';
+  const prUrl = pr.length > 0 ? receiptPrUrl(pr) : '';
+  let prHtml = '';
+  if (prUrl.length > 0) {
+    prHtml = `<span><a class="link" href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">PR ${esc(pr)}</a></span>`;
+  } else if (pr.length > 0) {
+    prHtml = `<span>PR ${esc(pr)}</span>`;
+  }
   const followsHtml = follows.length > 0 ? `Follow-ups: ${follows.map(taskLink).join(' ')}` : '';
   return `<div class="receipt-facts">${commitHtml}${verifiedHtml}${prHtml}${followsHtml}</div>`;
 }

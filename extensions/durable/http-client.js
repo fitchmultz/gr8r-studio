@@ -11,7 +11,7 @@ import {
   patchTasksBatch,
   resolveSessionAgentIdentity,
 } from '../../cli/client-helpers.js';
-import { asRecord, errorMessage, optStr, parseJson } from '../../cli/json.js';
+import { asRecord, errorCode, errorMessage, optStr, parseJson } from '../../cli/json.js';
 
 /** @import { MarkSubtasksDoneOptions, RequestWriteOptions } from '../../cli/client-helpers.js' */
 /** @import { JsonRecord } from '../../cli/json.js' */
@@ -42,21 +42,33 @@ function readGlobalProcessEnv() {
 
 /**
  * @param {RemoteEnv | undefined} executionEnv
+ * @param {Record<string, string | undefined>} env
  * @param {CallContext} [context]
  * @returns {Promise<JsonRecord>}
  */
-async function resolveRemoteConfig(executionEnv, context) {
-  if (typeof executionEnv?.readTextFile !== 'function') {
+async function resolveRemoteConfig(executionEnv, env, context) {
+  if (!executionEnv?.readTextFile) {
     return {};
   }
+  const root = first(env.XDG_CONFIG_HOME) ?? '~/.config';
+  const path = first(env.GR8R_CONFIG) ?? `${root.replace(/[\\/]+$/u, '')}/gr8r/config.json`;
+  const result = await executionEnv.readTextFile(path, context);
+  context?.abortSignal?.throwIfAborted();
+  const file = asRecord(result);
+  if (file.ok === false) {
+    if (errorCode(file.error) === 'not_found') {
+      return {};
+    }
+    if (errorCode(file.error) === 'aborted') {
+      throw new DOMException('Reading Gr8r config was aborted.', 'AbortError');
+    }
+    throw new Error(`Could not read Gr8r config at ${path}: ${errorMessage(file.error)}`, { cause: file.error });
+  }
+  const text = typeof result === 'string' ? result : optStr(file, 'value');
   try {
-    const result = await executionEnv.readTextFile('~/.config/gr8r/config.json', context);
-    const file = asRecord(result);
-    const text = typeof result === 'string' ? result : optStr(file, 'value');
-    return text === undefined || file.ok === false ? {} : asRecord(parseJson(text));
-  } catch {
-    context?.abortSignal?.throwIfAborted();
-    return {};
+    return text === undefined ? {} : asRecord(parseJson(text));
+  } catch (error) {
+    throw new Error(`Invalid JSON in Gr8r config at ${path}.`, { cause: error });
   }
 }
 
@@ -72,20 +84,6 @@ function parseBody(text) {
 /** @param {...(string | undefined)} values */
 function first(...values) {
   return values.find(value => value !== undefined && value !== '');
-}
-
-/** @param {string} url */
-function fetchApiBase(url) {
-  const endpoint = URL.parse(url);
-  if (endpoint && (endpoint.username !== '' || endpoint.password !== '')) {
-    throw new Error('Remove credentials from the Gr8r server URL and use GR8R_TOKEN instead.');
-  }
-  if (!endpoint || (endpoint.protocol !== 'http:' && endpoint.protocol !== 'https:') || endpoint.search !== '') {
-    throw new Error('Invalid Gr8r server URL. Set GR8R_URL or the config URL to an absolute http:// or https:// address and omit query strings.');
-  }
-  endpoint.hash = '';
-  endpoint.search = '';
-  return normalizeApiBase(endpoint.toString());
 }
 
 export class FetchGr8rClient {
@@ -108,7 +106,7 @@ export class FetchGr8rClient {
     const env = options.env ?? readGlobalProcessEnv();
     const url = first(options.url, env.GR8R_URL);
     const token = first(options.token, env.GR8R_TOKEN);
-    const config = url === undefined && token === undefined ? await resolveRemoteConfig(executionEnv, context) : {};
+    const config = url === undefined && token === undefined ? await resolveRemoteConfig(executionEnv, env, context) : {};
     return new FetchGr8rClient({ ...options, env, url: url ?? optStr(config, 'url'), token: token ?? optStr(config, 'token') });
   }
 
@@ -120,7 +118,7 @@ export class FetchGr8rClient {
     if (explicitUrl === undefined && explicitToken !== undefined) {
       throw new Error('Gr8r token has no server URL. Set url alongside token in ~/.config/gr8r/config.json or supply GR8R_URL and GR8R_TOKEN together.');
     }
-    this.apiBase = fetchApiBase(explicitUrl ?? DEFAULT_URL);
+    this.apiBase = normalizeApiBase(explicitUrl ?? DEFAULT_URL);
     this.sessionId = options.sessionId;
     const name = options.sessionName ?? env.PI_SESSION_NAME;
     this.agent = first(options.agent, env.GR8R_AGENT) ?? resolveSessionAgentIdentity({ name, id: options.sessionId }) ?? null;

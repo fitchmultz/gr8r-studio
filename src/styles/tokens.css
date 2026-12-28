@@ -14,6 +14,7 @@
   /* lines */
   --border: #e9e7e2;
   --border-strong: #dad7d0;
+  --border-control: #8c8880;
   --divider: #f0eeea;
   /* text */
   --text: #1d1c1a;
@@ -42,9 +43,9 @@
   --amber-soft: color-mix(in srgb, var(--amber) 12%, transparent);
   --red-soft: color-mix(in srgb, var(--red) 10%, transparent);
   /* status */
-  --st-backlog: #a29e96;
+  --st-backlog: #8a867e;
   --st-todo: #7c7870;
-  --st-progress: #c88a14;
+  --st-progress: #a86f0c;
   --st-review: #7652c2;
   --st-done: #2e8456;
   --st-canceled: #8a867e;
@@ -109,6 +110,7 @@
     --overlay: rgba(0, 0, 0, 0.55);
     --border: #2c2b29;
     --border-strong: #3a3936;
+    --border-control: #76736c;
     --divider: #252523;
     --text: #eceae5;
     --text-2: #b5b2ab;
@@ -150,6 +152,7 @@
   --overlay: rgba(0, 0, 0, 0.55);
   --border: #2c2b29;
   --border-strong: #3a3936;
+  --border-control: #76736c;
   --divider: #252523;
   --text: #eceae5;
   --text-2: #b5b2ab;

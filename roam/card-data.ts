@@ -2,10 +2,12 @@ import type { MessageData } from '@earendil-works/pi-roam/v1';
 import type { CardCall, Label, NestedCall, ToolCall } from '@earendil-works/pi-roam/v1/web/transcript';
 import { asRecord, bool, type JsonRecord, optNum, rec, str, strList } from '../cli/json.js';
 import { actionFields, isMutatingAction } from '../extensions/gr8r-schema.js';
+import { keysOf } from '../extensions/gr8r-shared.js';
 import { type Action, isAction, messages } from './messages.ts';
 
 function argumentsOf(call: CardCall): JsonRecord {
-  return call.args.kind === 'object' ? call.args.value : {};
+  // Settled scripts keep the raw request, but the subject reflects the arguments Durable validated.
+  return call.args.kind === 'object' ? { ...call.args.value, ...call.subject } : asRecord(call.subject);
 }
 
 function actionOf(args: JsonRecord, details?: JsonRecord): Action {
@@ -15,16 +17,6 @@ function actionOf(args: JsonRecord, details?: JsonRecord): Action {
     return recorded;
   }
   return isAction(key) ? key : 'unknown';
-}
-
-function keysOf(record: JsonRecord): string[] {
-  return [
-    ...new Set(
-      strList(record, 'keys')
-        .map(key => key.trim())
-        .filter(key => key !== ''),
-    ),
-  ];
 }
 
 function targetOf(action: Action, args: JsonRecord, keys: readonly string[]): string {
@@ -71,22 +63,27 @@ export function label(call: CardCall, tense: 'describe' | 'running'): Label {
   const action = actionOf(args);
   const keys = keysOf(args);
   const target = targetOf(action, args, keys);
-  const count = target === '' && actionFields[action]?.includes('keys') === true ? keys.length : 0;
-  const verb = messages.message(tense, target, action, count);
+  const count = target === '' && actionFields[action]?.includes('keys') === true ? (optNum(args, 'keyCount') ?? keys.length) : 0;
+  const failedStatus = call.status === 'error' || call.status === 'interrupted' || call.status === 'cancelled';
+  const verb = messages.message(failedStatus && tense === 'describe' ? 'attempted' : tense, target, action, count);
   return { kind: kindOf(action), verb, ...(target === '' ? {} : { object: target }) };
 }
 
 function filters(args: JsonRecord, action: Action): MessageData | undefined {
+  if (action !== 'tasks' && action !== 'inbox' && action !== 'projects') {
+    return undefined;
+  }
   const status = str(args, 'status');
   const priority = str(args, 'priority');
   const assignee = str(args, 'assignee');
-  const ready = bool(args, 'ready');
-  const unread = bool(args, 'unread');
-  const query = action === 'tasks' ? str(args, 'query') : '';
-  if (status === '' && priority === '' && assignee === '' && !ready && !unread && query === '') {
+  const flag = ['ready', 'unread'].find(key => bool(args, key)) ?? '';
+  const type = str(args, 'type');
+  const archived = bool(args, 'archived');
+  const query = str(args, 'query');
+  if (!archived && [status, priority, assignee, flag, type, query].every(value => value === '')) {
     return undefined;
   }
-  return messages.message('filterSummary', status, priority, assignee, ready, unread, query);
+  return messages.message('filterSummary', status, priority, assignee, flag, type, archived, query);
 }
 
 function pageRange(details: JsonRecord): { start: number; end: number; total: number } | undefined {
@@ -171,16 +168,34 @@ export function description(call: ToolCall): MessageData | string | undefined {
   return filters(args, action) ?? pagination(details, action);
 }
 
-type Section = { readonly key: 'comment' | 'description' | 'appendDescription' | 'body'; readonly text: string };
+type Section = {
+  readonly key: 'comment' | 'description' | 'appendDescription' | 'body' | 'note' | 'subtasks';
+  readonly text: string;
+  readonly preview: boolean;
+};
 
-function payload(args: JsonRecord, action: Action, output: string): Section[] {
+function payload(args: JsonRecord, action: Action, output: string, preview: boolean): Section[] {
   const sections: Section[] = [];
-  for (const key of ['comment', 'description', 'appendDescription', 'body'] as const) {
-    const posted = key === 'comment' && (action === 'comment_add' || action === 'comment_update');
-    const text = posted ? str(args, 'text', str(args, key)) : str(args, key);
+  function add(key: Section['key'], text: string) {
     if (text.trim() !== '' && !`\n${output}\n`.includes(`\n${text}\n`)) {
-      sections.push({ key, text });
+      sections.push({ key, text, preview });
     }
+  }
+  const posted = action === 'comment_add' || action === 'comment_update';
+  add('comment', posted ? str(args, 'text', str(args, 'comment')) : str(args, 'comment'));
+  for (const key of ['description', 'appendDescription', 'body'] as const) {
+    add(key, str(args, key));
+  }
+  if (action === 'subtask_done') {
+    add('note', str(args, 'note'));
+  }
+  if (action === 'task_create') {
+    add(
+      'subtasks',
+      strList(args, 'subtasks')
+        .map(title => `- ${title}`)
+        .join('\n'),
+    );
   }
   return sections;
 }
@@ -202,10 +217,10 @@ type CardData = {
   readonly action: Action;
   readonly targets: readonly string[];
   readonly page: MessageData | undefined;
+  readonly filters: MessageData | undefined;
   readonly uncertain: boolean;
   readonly error: boolean;
   readonly apiBase: string;
-  readonly operationId: number | undefined;
   readonly outputNotKept: boolean;
   readonly sections: readonly Section[];
   readonly output: string;
@@ -229,16 +244,16 @@ export function cardData(call: ToolCall | NestedCall): CardData {
   const details = asRecord(call.details);
   const action = actionOf(args, details);
   const output = outputOf(call);
-  const sections = payload(args, action, output);
+  const sections = call.args.kind === 'object' ? payload(call.args.value, action, output, false) : payload(args, action, output, true);
   const isUncertain = uncertain(call, details, output);
   return {
     action,
     targets: targetsOf(action, args, details),
     page: pagination(details, action),
+    filters: filters(args, action),
     uncertain: isUncertain,
     error: failed(call),
     apiBase: isUncertain && call.details === undefined ? originalApiBase(output) : str(details, 'apiBase'),
-    operationId: optNum(details, 'operationId'),
     outputNotKept: 'depth' in call && call.status === 'done' && output === '' && sections.length === 0,
     sections,
     output,

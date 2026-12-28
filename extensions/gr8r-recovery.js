@@ -1,4 +1,4 @@
-import { normalizeApiBase } from '../cli/client-helpers.js';
+import { normalizeApiBase, normalizeTaskStatus } from '../cli/client-helpers.js';
 import { Gr8rClient, resolveEffectiveApiBase } from '../cli/client.js';
 import { isRecord, optStr, parseJson, str } from '../cli/json.js';
 import { isClosedStatus, ST } from '../src/core/constants.js';
@@ -481,7 +481,7 @@ function gr8rToolMutations(rawEvent, input) {
   ) {
     return [];
   }
-  const remove = REMOVE_RECOVERY_ACTIONS.has(action) || isClosedStatus(input?.status);
+  const remove = REMOVE_RECOVERY_ACTIONS.has(action) || isClosedStatus(normalizeTaskStatus(input ? optStr(input, 'status') : undefined));
   return keys.filter(key => typeof key === 'string' && keyPattern.test(key)).map(key => ({ key: String(key), remove }));
 }
 
@@ -1155,7 +1155,7 @@ export function registerRecovery(pi, transports) {
     }
   }
 
-  for (const event of ['session_start', 'session_switch', 'session_tree']) {
+  for (const event of ['session_start', 'session_tree']) {
     pi.on(event, reset);
   }
   pi.on('session_shutdown', async () => {

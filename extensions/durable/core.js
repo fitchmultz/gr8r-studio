@@ -1,4 +1,4 @@
-import { asRecord, errorMessage, errorPayload, errorStatus, isOutcomeUnknown, optStr, str } from '../../cli/json.js';
+import { asRecord, errorMessage, errorPayload, errorStatus, isOutcomeUnknown, optStr, str, strList } from '../../cli/json.js';
 import { isClosedStatus } from '../../src/core/constants.js';
 import { buildErrorResult, executeGr8rAction, formatPageBadge, parseToolArgs, selectCandidateRows, truncateHeadPure } from '../gr8r-action-core.js';
 import {
@@ -9,11 +9,12 @@ import {
   GR8R_TOOL_DESCRIPTION,
   PAGE_SIZE,
   REMOVE_RECOVERY_ACTIONS,
+  actionFields,
   createGr8rOutputSchema,
   createGr8rParameters,
   isMutatingAction,
 } from '../gr8r-schema.js';
-import { keyPattern, short } from '../gr8r-shared.js';
+import { clip, keyPattern, keysOf, PREVIEW_LENGTH, short } from '../gr8r-shared.js';
 import { FetchGr8rClient } from './http-client.js';
 
 /** @import { JsonRecord } from '../../cli/json.js' */
@@ -48,6 +49,39 @@ export const GR8R_SESSION_DOC_NAME = 'fitchmultz.gr8r.session';
 export const GR8R_SECTION_KEY = 'gr8r';
 
 const encoder = new TextEncoder();
+
+// Durable drops a nested subject whole above 1,024 JSON characters (pi-durable/harness/tool).
+/** @param {unknown} rawArgs */
+function gr8rToolSubject(rawArgs) {
+  const args = asRecord(rawArgs);
+  const action = short(args.action);
+  const keys = keysOf(args);
+  /** @type {Record<string, string | number | boolean | string[]>} */
+  const subject = { action };
+  if (keys.length > 0) {
+    if (JSON.stringify({ ...subject, keys }).length <= 1024) {
+      subject.keys = keys;
+    } else {
+      subject.keyCount = keys.length;
+    }
+  }
+  for (const field of actionFields[action] ?? []) {
+    const value = args[field];
+    if (typeof value === 'string') {
+      subject[field] = clip(value, PREVIEW_LENGTH);
+    } else if (typeof value === 'boolean') {
+      subject[field] = value;
+    } else if (field === 'subtasks' && Array.isArray(value)) {
+      subject[field] = strList(args, field);
+    } else {
+      continue;
+    }
+    if (JSON.stringify(subject).length > 1024) {
+      delete subject[field];
+    }
+  }
+  return subject;
+}
 
 /** @param {DurablePrimitives} primitives @returns {SessionDoc} */
 function defineSession(primitives) {
@@ -306,7 +340,7 @@ async function runAction(call, details, intent, recovering = false) {
     context.abortSignal?.throwIfAborted();
     // Only a definitive first-attempt failure can be saved as a receipt.
     if (recovering || (intent && isOutcomeUnknown(error))) {
-      if (args.action === 'subtask_done' && details.count > 0) {
+      if (args.action === 'subtask_done' && changes.size > 0) {
         await updateSession(call, changes);
       }
       throw error;
@@ -314,7 +348,7 @@ async function runAction(call, details, intent, recovering = false) {
     receipt = failure(details, error, context);
   }
   receipt.details.apiBase = client.apiBase;
-  if (intent && details.count > 0) {
+  if (intent && changes.size > 0) {
     await updateSession(call, changes);
   }
   return receipt;
@@ -396,7 +430,11 @@ function promptSection(primitives, sessionDoc, options) {
           const lines = recent.map(task => `${task.key}${task.status === '' ? '' : ` [${task.status}]`} ${task.title}`.trim());
           return [guidance, 'Recent tasks (verify before acting):', ...lines].join('\n');
         }
-      } catch {
+      } catch (error) {
+        context.abortSignal?.throwIfAborted();
+        if (error instanceof Error && error.name === 'AbortError') {
+          throw error;
+        }
         // Prompt guidance is useful even when the conversation has no readable state.
       }
       return guidance;
@@ -425,6 +463,7 @@ export function createGr8rDurableExtensionWithPrimitives(primitives, options = {
     description: GR8R_TOOL_DESCRIPTION,
     parameters: createGr8rParameters(),
     structuredOutputSchema: createGr8rOutputSchema(),
+    subject: gr8rToolSubject,
     replay: 'safe',
     ...placement,
     execute: (rawArgs, api, context) => execute(rawArgs, api, context, resolveSessionId, options, sessionDoc),

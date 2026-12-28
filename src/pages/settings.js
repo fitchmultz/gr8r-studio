@@ -16,7 +16,6 @@ export const SET_NAV = [
     [
       ['workspace', 'Workspace', 'building-2'],
       ['appearance', 'Appearance', 'palette'],
-      ['language', 'Language', 'languages'],
       ['datetime', 'Date & time', 'clock'],
     ],
   ],
@@ -43,13 +42,13 @@ export const SET_NAV = [
     ],
   ],
 ];
-export function srow(t, d, ctl) {
-  return `<div class="srow"><div><div class="t">${t}</div>${d ? `<div class="d">${d}</div>` : ''}</div><div class="row">${ctl}</div></div>`;
+export function srow(t, d, ctl, labelKey = '') {
+  return `<div class="srow"><div><div class="t"${labelKey ? ` id="set-lbl-${labelKey}"` : ''}>${t}</div>${d ? `<div class="d">${d}</div>` : ''}</div><div class="row">${ctl}</div></div>`;
 }
 export const tog = (k, on, src = 'pref') =>
-  `<input type="checkbox" class="toggle" data-in="${src}Toggle" data-k="${k}" ${on ? 'checked' : ''} aria-label="${k}">`;
+  `<input type="checkbox" class="toggle" data-in="${src}Toggle" data-k="${k}" ${on ? 'checked' : ''} aria-labelledby="set-lbl-${k}">`;
 export const sel = (k, opts, v) =>
-  `<select class="select" style="width:auto;min-width:180px" data-in="prefSel" data-k="${k}" aria-label="${k}">${opts
+  `<select class="select" style="width:auto;min-width:180px" data-in="prefSel" data-k="${k}" aria-labelledby="set-lbl-${k}">${opts
     .map(o => {
       const [val, n] = Array.isArray(o) ? o : [o, o];
       return `<option value="${val}" ${String(v) === String(val) ? 'selected' : ''}>${n}</option>`;
@@ -60,7 +59,7 @@ export function pageSettings() {
   const title = SET_NAV.flatMap(g => g[1]).find(x => x[0] === sec) || ['appearance', 'Appearance'];
   return `<div class="set">
     <nav class="set-nav" aria-label="Settings">${SET_NAV.map(([g, items]) => `<div class="gh">${g}</div>${items.map(([k, n, i]) => `<button class="sitem ${sec === k ? 'on' : ''}" data-a="go" data-r="settings" data-sec="${k}">${ic(i, 15)}<span>${n}</span></button>`).join('')}`).join('')}</nav>
-    <div class="set-body" data-keep="set:${sec}"><div class="set-in">${settingsBody(sec, title[1])}</div></div>
+    <div class="set-body" data-keep="set:${esc(sec)}"><div class="set-in">${settingsBody(sec, title[1])}</div></div>
   </div>`;
 }
 export function settingsBody(sec, title) {
@@ -114,8 +113,8 @@ export function settingsBody(sec, title) {
           .join('')}</div>`,
       )}</div>
       <div class="sblock"><h2>Density</h2>
-        ${srow('Sidebar density', 'Compact fits more projects on screen.', `<div class="seg">${['comfortable', 'compact'].map(k => `<button class="${P.side === k ? 'on' : ''}" data-a="setPref" data-k="side" data-v="${k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>`)}
-        ${srow('Task display', 'Row height in lists and card padding on boards.', `<div class="seg">${['comfortable', 'compact'].map(k => `<button class="${P.density === k ? 'on' : ''}" data-a="setPref" data-k="density" data-v="${k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>`)}
+        ${srow('Sidebar density', 'Compact fits more projects on screen.', `<div class="seg" role="group" aria-label="Sidebar density">${['comfortable', 'compact'].map(k => `<button class="${P.side === k ? 'on' : ''}" aria-pressed="${P.side === k}" data-a="setPref" data-k="side" data-v="${k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>`)}
+        ${srow('Task display', 'Row height in lists and card padding on boards.', `<div class="seg" role="group" aria-label="Task display">${['comfortable', 'compact'].map(k => `<button class="${P.density === k ? 'on' : ''}" aria-pressed="${P.density === k}" data-a="setPref" data-k="density" data-v="${k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>`)}
         ${srow(
           'Motion',
           'Reduce animations for drawers, modals, and transitions.',
@@ -127,25 +126,16 @@ export function settingsBody(sec, title) {
             ],
             P.motion,
           ),
+          'motion',
         )}
       </div>`
-      );
-    case 'language':
-      return (
-        H('Language and regional formats.') +
-        srow(
-          'Language',
-          'The language used throughout the interface.',
-          sel('lang', ['English (US)', 'English (UK)', 'Deutsch', 'Español', 'Français', '日本語'], P.lang),
-        ) +
-        srow('Spellcheck', 'Check spelling in descriptions and comments.', tog('spell', P.spell !== false))
       );
     case 'datetime': {
       const tz = timeZoneId(P.tz);
       const zones = TIME_ZONES.some(([id]) => id === tz) ? TIME_ZONES : [...TIME_ZONES, [esc(tz), esc(tz)]];
       return (
         H('How dates and times appear across the workspace.') +
-        srow('Time zone', 'Used for due dates and activity.', sel('tz', zones, tz)) +
+        srow('Time zone', 'Used for due dates and activity.', sel('tz', zones, tz), 'tz') +
         srow(
           'Date format',
           `Preview: <b>${fmtDate(dOff(8))}</b>`,
@@ -159,6 +149,7 @@ export function settingsBody(sec, title) {
             ],
             P.dateFmt,
           ),
+          'dateFmt',
         ) +
         srow(
           'Start week on',
@@ -172,18 +163,7 @@ export function settingsBody(sec, title) {
             ],
             P.weekStart,
           ),
-        ) +
-        srow(
-          'Time format',
-          '',
-          sel(
-            'timeFmt',
-            [
-              ['12', '12-hour (2:30 PM)'],
-              ['24', '24-hour (14:30)'],
-            ],
-            P.timeFmt || '12',
-          ),
+          'weekStart',
         )
       );
     }
@@ -194,7 +174,7 @@ export function settingsBody(sec, title) {
         H('Create, recolor, and manage workspace labels used across tasks and agent workflows.') +
         `<form class="panel" data-submit="createLabelSetting" style="padding:12px;margin-bottom:14px">
           <div class="row" style="gap:10px;flex-wrap:wrap">
-            <input class="input grow" id="set-lbl-name" placeholder="New label name (e.g. Infra, Agent, Security)" aria-label="New label name" style="min-width:200px">
+            <input class="input grow" id="set-lbl-name" data-in="newLabelName" value="${esc(S.ui.newLabelName || '')}" placeholder="New label name (e.g. Infra, Agent, Security)" aria-label="New label name" style="min-width:200px">
             <div class="swatches" role="radiogroup" aria-label="Label color">${Object.entries(PCOLORS)
               .map(
                 ([k, v]) =>
@@ -246,16 +226,16 @@ export function settingsBody(sec, title) {
             ],
             P.defaultTab || 'board',
           ),
+          'defaultTab',
         ) +
-        srow('Show completed tasks on boards', '', tog('showDoneBoard', P.showDoneBoard !== false)) +
         `<div class="sblock"><h2>Archived projects</h2>${arch.length ? arch.map(p => `<div class="srow"><div class="row">${pIcon(p, '', 14)}<b style="font-weight:500">${esc(p.name)}</b></div><div class="row"><button class="btn btn-secondary btn-sm" data-a="restoreProject" data-id="${p.id}">Restore</button><button class="btn btn-danger-ghost btn-sm" data-a="delProject" data-id="${p.id}">Delete</button></div></div>`).join('') : `<p class="faint" style="padding:12px 0">No archived projects. Archived projects are hidden from the sidebar but keep all their tasks.</p>`}<div style="margin-top:12px"><button class="btn btn-secondary btn-sm" data-a="go" data-r="archive">${ic('archive', 13)}Open archive</button></div></div>`
       );
     }
     case 'inbox':
       return (
         H('Choose which agent updates appear in your inbox.') +
-        srow('Mentions in comments', '', tog('push_mention', np.push_mention !== false, 'np')) +
-        srow('Task status changes', '', tog('assign_status', np.assign_status !== false, 'np'))
+        srow('Mentions in comments', '', tog('push_mention', np.push_mention !== false, 'np'), 'push_mention') +
+        srow('Task status changes', '', tog('assign_status', np.assign_status !== false, 'np'), 'assign_status')
       );
     case 'data':
       return (
@@ -268,7 +248,7 @@ export function settingsBody(sec, title) {
         srow(
           'Import workspace',
           'Replace workspace records from a Gr8r JSON export.',
-          '<label class="btn btn-secondary">Import JSON<input type="file" accept=".json,application/json" data-in="importWorkspace" hidden></label>',
+          '<button type="button" class="btn btn-secondary" data-a="pickImport">Import JSON</button><input type="file" id="import-workspace-file" accept=".json,application/json" data-in="importWorkspace" hidden>',
         )
       );
     case 'profile': {
@@ -298,6 +278,7 @@ export function settingsBody(sec, title) {
             ],
             P.home,
           ),
+          'home',
         ) +
         srow(
           'Open tasks in',
@@ -310,8 +291,9 @@ export function settingsBody(sec, title) {
             ],
             P.openTasks,
           ),
+          'openTasks',
         ) +
-        srow('Confirm before deleting tasks', '', tog('confirmDel', P.confirmDel !== false))
+        srow('Confirm before deleting tasks', '', tog('confirmDel', P.confirmDel !== false), 'confirmDel')
       );
     case 'shortcuts':
       return (

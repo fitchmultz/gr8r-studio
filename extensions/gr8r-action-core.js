@@ -4,6 +4,7 @@ import {
   bool,
   displayValue,
   errorCode,
+  errorMessage,
   errorStatus,
   firstNonEmptyField,
   isOutcomeUnknown,
@@ -401,7 +402,7 @@ const row = (text, key) => ({ text, key });
  * @param {string} text
  * @returns {ActionRow[]}
  */
-const lines = text => text.split(/\r?\n/).flatMap(line => (line.match(/.{1,8000}/gsu) ?? ['']).map(chunk => row(chunk)));
+const lines = text => (text === '' ? [] : text.split(/\r?\n/).flatMap(line => (line.match(/.{1,8000}/gsu) ?? ['']).map(chunk => row(chunk))));
 
 /**
  * @param {Gr8rActionArgs} p
@@ -542,11 +543,26 @@ async function handleSearchAction(p, client) {
   const search = searchMatcher(query);
   const res = asRecord(await client.request('GET', queryPath('/search', { q: query })));
   const rev = num(res, 'rev');
+  /** @param {JsonRecord} item @param {string} title @param {string[]} fields */
+  function excerpt(item, title, fields) {
+    const label = str(item, title);
+    const hit = search?.matchFields(fields.map(field => [str(item, field), field]));
+    if (!hit || hit.field === undefined || hit.field === 'key' || hit.field === 'slug') {
+      return short(label);
+    }
+    if (hit.field === title) {
+      return searchExcerpt(hit);
+    }
+    const name = hit.field === 'desc' ? 'description' : hit.field;
+    return `${short(label)} — ${name}: ${searchExcerpt(hit)}`;
+  }
   return pagedList(rev, 'Search results', [
     ...recs(res, 'tasks').map(t => row(`Task ${taskSearchLine(t, search ? search.task(toSearchTask(t)) : null)}`, str(t, 'key'))),
-    ...recs(res, 'projects').map(proj => row(`Project ${str(proj, 'key')}: ${short(str(proj, 'name'))}`, str(proj, 'key'))),
-    ...recs(res, 'docs').map(doc => row(`Doc ${str(doc, 'projectKey')}/${str(doc, 'slug')}: ${short(str(doc, 'title'))}`, str(doc, 'id'))),
-    ...recs(res, 'people').map(person => row(`Person ${str(person, 'id')}: ${short(str(person, 'name'))}`, str(person, 'id'))),
+    ...recs(res, 'projects').map(proj => row(`Project ${str(proj, 'key')}: ${excerpt(proj, 'name', ['desc', 'name', 'key'])}`, str(proj, 'key'))),
+    ...recs(res, 'docs').map(doc =>
+      row(`Doc ${str(doc, 'projectKey')}/${str(doc, 'slug')}: ${excerpt(doc, 'title', ['body', 'title', 'slug'])}`, str(doc, 'id')),
+    ),
+    ...recs(res, 'people').map(person => row(`Person ${str(person, 'id')}: ${excerpt(person, 'name', ['email', 'title', 'name'])}`, str(person, 'id'))),
     ...recs(res, 'comments').map(c => {
       const commentText = str(c, 'text');
       const hit = search ? search.text(commentText) : null;
@@ -619,6 +635,7 @@ async function executeReadAction(p, client) {
           }),
         ),
       );
+      const filtered = p.unread !== undefined || !isBlank(p.project) || !isBlank(p.type);
       const rows = recs(res, 'notifications').map(n => {
         const scope = firstNonEmptyField(n, ['taskKey', 'projectKey'], 'Workspace');
         const snippet = nonEmptyStr(n, 'snippet');
@@ -628,7 +645,7 @@ async function executeReadAction(p, client) {
         );
       });
       return {
-        ...pagedList(num(res, 'rev'), `Inbox (${num(res, 'unreadCount')} unread)`, rows),
+        ...pagedList(num(res, 'rev'), `Inbox (${num(res, 'unreadCount')} unread${filtered ? ' workspace-wide' : ''})`, rows),
         total: num(res, 'total'),
         rowsOffset: p.offset ?? 0,
       };
@@ -771,18 +788,18 @@ async function handleCommentAction(p, client, record, writeOptions) {
  * @returns {Promise<ActionResult>}
  */
 async function handleDocUpsertAction(p, client, record, writeOptions) {
-  if (p.doc === undefined || p.doc === '') {
-    requireText('project', p.project);
-  }
+  const docRef = isBlank(p.doc) ? undefined : p.doc?.trim();
+  const project = isBlank(p.project) ? undefined : p.project?.trim();
   /** @type {JsonRecord} */
   const body = { ...pick(p, ['title', 'slug', 'pinned']), bodyMarkdown: p.body };
   if (Object.values(body).every(value => value === undefined)) {
     throw new Error('No document changes supplied; send a field to update.');
   }
-  if (p.doc === undefined || p.doc === '') {
+  if (docRef === undefined) {
+    requireText('project', p.project);
     body.title = requireText('title', p.title);
   }
-  const raw = await sendWrite(client, 'PUT', '/docs', { ...body, project: p.project, doc: p.doc }, writeOptions);
+  const raw = await sendWrite(client, 'PUT', '/docs', { ...body, project, doc: docRef }, writeOptions);
   const { res, rev, doc, id } = requireConfirmedDoc(raw, 'doc_upsert');
   record(rev, id);
   return {
@@ -920,31 +937,10 @@ export function formatPageBadge(paged, offset, next, shownCount, total) {
   if (!paged) {
     return '';
   }
+  if (total === 0) {
+    return ' [Empty]';
+  }
   return shownCount > 0 ? ` [${offset + 1}-${next} of ${total}]` : ` [End of ${total}]`;
-}
-
-/**
- * @param {unknown} err
- * @returns {string}
- */
-function errToText(err) {
-  if (err instanceof Error) {
-    return err.message;
-  }
-  if (isRecord(err) && typeof err.message === 'string') {
-    return err.message;
-  }
-  return short(err);
-}
-
-/**
- * @param {unknown} err
- * @returns {boolean}
- */
-function isTransportError(err) {
-  const code = errorCode(err);
-  const message = errToText(err);
-  return (code !== undefined && code !== '') || message.startsWith('Failed to obtain token') || message.includes('GR8R_TOKEN');
 }
 
 /**
@@ -965,10 +961,33 @@ function errorHint(action, details, err, status, outcomeUnknown) {
     }
     return 'Use gr8r with action "task_view" to check the affected tasks.';
   }
-  if ((status !== undefined && status !== 0) || isTransportError(err)) {
-    return 'Check task or project keys with gr8r search, or check connectivity with gr8r status.';
+  return requestHint(err, status);
+}
+
+/** @param {unknown} err @param {number | undefined} status */
+function requestHint(err, status = 0) {
+  if (status >= 200 && status < 300) {
+    return 'Check that GR8R_URL points to your Gr8r server.';
   }
-  return 'Correct the inputs and call gr8r again if still needed.';
+  if (status === 401 || status === 403) {
+    return 'Check Gr8r access and credentials with gr8r config show.';
+  }
+  if (status === 404) {
+    return 'Check the requested item with gr8r search.';
+  }
+  if (status === 409) {
+    return 'Check the current state before retrying.';
+  }
+  if (status >= 500) {
+    return 'The server could not handle the request. Try again later.';
+  }
+  if (err instanceof Error && err.name === 'TimeoutError') {
+    return 'The request timed out. Check connectivity with gr8r status.';
+  }
+  if (errorCode(err) !== undefined || (err instanceof TypeError && errorCode(err.cause) !== undefined)) {
+    return 'Check connectivity with gr8r status.';
+  }
+  return '';
 }
 
 /**
@@ -991,8 +1010,8 @@ export function buildErrorResult(action, details, err, signal) {
   const uncertain = outcomeUnknown ? ' The last write has an unknown outcome; inspect state before retrying.' : '';
   const hint = errorHint(action, details, err, status, outcomeUnknown);
 
-  const problem = signal?.aborted === true ? 'Cancelled' : short(errToText(err), 500);
-  const text = `${action} failed: ${problem}\n${applied}${uncertain}\n${hint}`;
+  const problem = signal?.aborted === true ? 'Cancelled' : short(errorMessage(err), 500);
+  const text = [`${action} failed: ${problem}`, applied + uncertain, hint].filter(Boolean).join('\n');
   // Codemode rejects failed calls only when there is no structured payload.
   return { isError: true, content: [{ type: 'text', text }], details };
 }

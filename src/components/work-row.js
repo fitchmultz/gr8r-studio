@@ -2,7 +2,7 @@ import { ago, esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { isClaimActive } from '../core/domain.js';
 import { pColor, proj } from '../core/store.js';
-import { agentBadge, prPill, stPill } from '../ui/helpers.js';
+import { agentBadge, av, dueHtml, prPill, stPill } from '../ui/helpers.js';
 import { prLink } from '../ui/execution.js';
 import { completedTime } from '../features/mission-control.js';
 
@@ -30,7 +30,7 @@ function workMetaHtml(t, lane, agent) {
   const shippedAtHtml = shipped ? `<time>${ago(completedTime(t))}</time>` : '';
   const readyHtml =
     lane === 'ready'
-      ? `<span class="work-status">${prPill(t.priority)}</span><button class="btn btn-secondary btn-sm" data-a="copyClaim" data-id="${esc(t.id)}" title="Copy claim command">${ic('copy', 12)}Claim</button>`
+      ? `<span class="work-status">${prPill(t.priority)}</span>${typeof t.assignee === 'string' && t.assignee.length > 0 ? av(t.assignee, 'sm') : ''}${dueHtml(t)}<button class="btn btn-secondary btn-sm" data-a="copyClaim" data-id="${esc(t.id)}" title="Copy claim command" aria-label="Copy claim command for ${esc(t.key)}">${ic('copy', 12)}Copy command</button>`
       : '';
   return `<div class="work-meta">${agentBadge(agent)}${claimedAtHtml}${statusHtml}${prsHtml}${subtasksHtml}${shippedAtHtml}${readyHtml}</div>`;
 }

@@ -33,10 +33,13 @@ export function renderShell() {
       ${renderTopbar()}
       ${u.syncError ? `<div class="offline-bar" role="alert">${ic('wifi-off', 15)}<span><b>Sync paused.</b> ${esc(u.syncError)}</span><span class="sp"></span><button class="btn btn-sm btn-secondary${u.retryingSync ? ' is-loading' : ''}" data-a="retryOnline"${u.retryingSync ? ' disabled aria-busy="true"' : ''}>Try again</button></div>` : ''}
       ${u.persistError ? `<div class="offline-bar" role="alert">${ic('circle-alert', 15)}<span><b>Changes not saved locally.</b> ${esc(u.persistError)} Reloading may lose unsaved edits.</span></div>` : ''}
-      <div class="content ${u.fx.route ? 'fx-route' : ''}" id="main-content" tabindex="-1" data-keep="c:${u.route}:${u.params.id || ''}:${u.params.tab || ''}:${u.params.sec || ''}">${u.loading ? skeleton() : renderPage()}</div>
+      <div class="content ${u.fx.route ? 'fx-route' : ''}" id="main-content" tabindex="-1" data-keep="${esc(`c:${u.route}:${u.params.id || ''}:${u.params.tab || ''}:${u.params.sec || ''}`)}">${u.loading ? skeleton() : u.pendingHash ? renderPendingRoute() : renderPage()}</div>
     </main>
     ${renderBottomNav()}
   </div>`;
+}
+function renderPendingRoute() {
+  return `<div class="fullstate"><div class="box"><div class="empty-state err" style="padding:0"><div class="glyph">${ic('cloud-alert', 20)}</div></div><h1>This link hasn't loaded yet.</h1><p>Your workspace sync hasn't finished. Check your connection and try again.</p><div class="row"><button class="btn btn-secondary" data-a="go" data-r="home">${ic('arrow-left', 14)}Go to Home</button><button class="btn btn-primary${S.ui.retryingSync ? ' is-loading' : ''}" data-a="retryOnline"${S.ui.retryingSync ? ' disabled aria-busy="true"' : ''}>${ic('refresh-cw', 14)}Try again</button></div></div></div>`;
 }
 export function renderPage() {
   const r = S.ui.route;
@@ -94,7 +97,7 @@ export function renderSidebar() {
       </div>
     </div>
     <div class="side-scroll" data-keep="side">
-      ${u.collapsed ? `<button class="sitem" data-a="toggleSide" data-tip="Expand sidebar" data-tip-pos="right" aria-label="Expand sidebar">${ic('panel-left', 16)}</button>` : ''}
+      ${u.collapsed ? `<button class="sitem hide-m" data-a="toggleSide" data-tip="Expand sidebar" data-tip-pos="right" aria-label="Expand sidebar">${ic('panel-left', 16)}</button>` : ''}
       ${sItem('home', 'Home', 'house')}
       ${sItem('inbox', 'Inbox', 'inbox', { ct: unreadInbox || '', dot: true })}
       ${sItem('shipped', 'Shipped', 'circle-check')}

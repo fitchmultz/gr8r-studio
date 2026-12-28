@@ -1,12 +1,12 @@
 import { PCOLORS, PICONS, PSTAT } from '../constants.js';
 import { dOff, todayDate, uid } from '../dates.js';
 import { DomainError, isPlainObject, hasText, nonEmpty, rowsOf } from './base.js';
-import { tasksOfProject, requireProject, resolveMember, validMemberId } from './lookups.js';
+import { tasksOfProject, requireProject, resolveMember, scrubViewFilters, validMemberId } from './lookups.js';
 import { validateOptionalDate, validateMilestone, clearClaim } from './validation.js';
 import { logActivity } from './activity.js';
 import { docsOfProject, createDoc } from './files.js';
 import { createTask, duplicateTask, deleteTasks } from './tasks.js';
-/** @import { WorkspaceProject, WorkspaceTask, WorkspaceData, ProjectRef, MutationOptions, ProjectInput } from '../../../types/fork-domain.js' */
+/** @import { WorkspaceProject, WorkspaceTask, WorkspaceData, WorkspaceState, ProjectRef, MutationOptions, ProjectInput } from '../../../types/fork-domain.js' */
 
 /* ---------- projects ---------- */
 /** @param {WorkspaceData} data @param {string} name @param {string} [preferredKey] */
@@ -134,7 +134,8 @@ export function createProject(data, fields = {}, opts = {}) {
 export function updateProject(data, projectOrRef, patch = {}, opts = {}) {
   const now = opts.now ?? Date.now();
   const by = opts.by ?? data.me;
-  const p = requireProject(data, projectOrRef);
+  const project = requireProject(data, projectOrRef);
+  const p = { ...project };
   updateProjectDetails();
   updateProjectSettings();
   updateMilestones();
@@ -149,7 +150,12 @@ export function updateProject(data, projectOrRef, patch = {}, opts = {}) {
       }
     }
   }
-  return p;
+  const previousStatus = project.status;
+  Object.assign(project, p);
+  if (p.status !== undefined && p.status !== previousStatus) {
+    logActivity(data, 'changed status of project', null, 'to ' + (PSTAT[p.status]?.name ?? p.status), { by, projectId: p.id, now });
+  }
+  return project;
   function updateMilestones() {
     if (patch.milestones !== undefined || patch.addMilestones !== undefined || patch.removeMilestones !== undefined) {
       let next =
@@ -239,13 +245,12 @@ export function updateProject(data, projectOrRef, patch = {}, opts = {}) {
         throw new DomainError(`Invalid project status "${patch.status}". Expected one of: ${Object.keys(PSTAT).join(', ')}`);
       }
       p.status = patch.status;
-      logActivity(data, 'changed status of project', null, 'to ' + (PSTAT[patch.status]?.name ?? patch.status), { by, projectId: p.id, now });
     }
   }
 }
 
-/** @param {WorkspaceData} data @param {ProjectRef} projectOrRef */
-export function deleteProject(data, projectOrRef) {
+/** @param {WorkspaceData} data @param {ProjectRef} projectOrRef @param {{views?: WorkspaceState["views"]}} opts */
+export function deleteProject(data, projectOrRef, opts = {}) {
   const p = requireProject(data, projectOrRef);
   const taskIds = data.tasks.filter(t => t.project === p.id).map(t => t.id);
   deleteTasks(data, taskIds);
@@ -254,9 +259,11 @@ export function deleteProject(data, projectOrRef) {
   data.files = rowsOf(data.files).filter(f => isPlainObject(f) && f.project !== p.id);
   data.docs = rowsOf(data.docs).filter(doc => isPlainObject(doc) && doc.project !== p.id);
   data.notifs = rowsOf(data.notifs).filter(n => isPlainObject(n) && n.project !== p.id);
+  data.events = rowsOf(data.events).filter(e => e.project !== p.id);
   if (Array.isArray(data.savedViews)) {
     data.savedViews = data.savedViews.filter(v => isPlainObject(v) && v.project !== p.id);
   }
+  scrubViewFilters(data.savedViews, opts.views, 'project', new Set(data.projects.map(x => x.id)));
   return p;
 }
 

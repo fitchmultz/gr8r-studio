@@ -5,6 +5,60 @@ import { validateWorkspaceImport } from '../core/domain.js';
 import { go } from '../shell/render.js';
 import { toast } from '../ui/toast.js';
 
+const IMPORT_NOTICE_KEY = 'gr8r.importNotice';
+
+/** @param {unknown} value @returns {string[]} */
+function stringList(value) {
+  /** @type {string[]} */
+  const out = [];
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string' && item.length > 0) {
+        out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
+/** @returns {string[]} */
+function takeImportNotice() {
+  try {
+    if (typeof sessionStorage === 'undefined') {
+      return [];
+    }
+    const raw = sessionStorage.getItem(IMPORT_NOTICE_KEY) ?? '';
+    if (raw.length === 0) {
+      return [];
+    }
+    sessionStorage.removeItem(IMPORT_NOTICE_KEY);
+    return stringList(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+/** @param {string[]} dropped */
+function rememberImportNotice(dropped) {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(IMPORT_NOTICE_KEY, JSON.stringify(dropped));
+    }
+  } catch {
+    /* storage blocked */
+  }
+}
+
+const restoredNotice = takeImportNotice();
+if (restoredNotice.length > 0) {
+  setTimeout(() => {
+    toast(
+      `Workspace imported, but ${restoredNotice.length} attachment${restoredNotice.length === 1 ? '' : 's'} could not be restored: ${restoredNotice.join(', ')}. Re-attach them to restore access.`,
+      { kind: 'err', ms: 10000 },
+    );
+  }, 0);
+}
+
 /**
  * @typedef {{ rev: number; state: unknown; headers: { authorization: string } }} ServerSnapshot
  */
@@ -40,7 +94,8 @@ async function serverSnapshot() {
 
 A.exportWorkspace = async () => {
   try {
-    const state = base.length > 0 ? (await serverSnapshot()).state : { data: D(), prefs: S.prefs, views: S.views, collapsed: S.ui.collapsed };
+    const snapshot = base.length > 0 ? await serverSnapshot() : null;
+    const state = snapshot?.state ?? { data: D(), prefs: S.prefs, views: S.views, collapsed: S.ui.collapsed };
     const url = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }));
     const a = document.createElement('a');
     a.href = url;
@@ -67,7 +122,11 @@ IN.importWorkspace = async el => {
     const current = base.length > 0 ? await serverSnapshot() : null;
     confirmDlg({
       title: 'Replace workspace records?',
-      body: `Import ${state.data.projects.length} projects and ${state.data.tasks.length} tasks. Existing records will be replaced.`,
+      body: `Import ${state.data.projects.length} projects and ${state.data.tasks.length} tasks. This replaces ${
+        current
+          ? 'the entire shared workspace, including members, teams, labels, docs, comments, file records, activity, notifications, saved views, and preferences'
+          : 'all local records, preferences, and saved views'
+      }. Attachment files are not included in JSON exports and must be stored separately.`,
       danger: true,
       ok: 'Import JSON',
       run: async () => {
@@ -80,6 +139,13 @@ IN.importWorkspace = async el => {
             });
             if (!r.ok) {
               throw new Error(r.status === 409 ? 'The workspace changed. Select the file again.' : 'Workspace import failed.');
+            }
+            /** @type {unknown} */
+            const result = await r.json().catch(() => null);
+            const resultRecord = typeof result === 'object' && result !== null ? result : null;
+            const dropped = resultRecord && 'droppedFiles' in resultRecord ? stringList(resultRecord.droppedFiles) : [];
+            if (dropped.length > 0) {
+              rememberImportNotice(dropped);
             }
             location.reload();
           } else {

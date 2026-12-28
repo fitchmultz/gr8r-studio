@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { seed } from '../../src/data/seed.js';
-import { VIEW_GROUP_OPTIONS, VIEW_SORT_OPTIONS, sortableColumnField } from '../../src/core/constants.js';
+import { VIEW_GROUP_OPTIONS, VIEW_SORT_LABELS, VIEW_SORT_OPTIONS } from '../../src/core/constants.js';
 import { createDefaultState, isTaskPrUrl, validateWorkspaceImport } from '../../src/core/domain.js';
 import {
   activeHiddenMissionProjectIds,
@@ -292,14 +292,19 @@ await test('recentProject normalizes legacy minutes-ago last values and validate
     assert.equal(imported.views.tasks.group, groupField);
   }
   for (const col of ['title', 'status', 'priority', 'assignee', 'due', 'start', 'labels', 'deps', 'estimate', 'created', 'project']) {
+    const sortable = Object.hasOwn(VIEW_SORT_LABELS, col);
+    assert.equal(sortable, col !== 'labels' && col !== 'deps');
+    if (!sortable) {
+      continue;
+    }
     const roundTrip = structuredClone(valid);
-    roundTrip.views = { 'p:p1': { filters: [], sort: { f: sortableColumnField(col), dir: 1 }, group: 'status', hidden: [], colW: {} } };
+    roundTrip.views = { 'p:p1': { filters: [], sort: { f: col, dir: 1 }, group: 'status', hidden: [], colW: {} } };
     /** @type {unknown} */
     const imported = validateWorkspaceImport(roundTrip);
     assert.ok(isRecord(imported) && isRecord(imported.views) && isRecord(imported.views['p:p1']));
     const view = imported.views['p:p1'];
     assert.ok(isRecord(view.sort));
-    assert.equal(view.sort.f, col === 'labels' || col === 'deps' ? 'manual' : col);
+    assert.equal(view.sort.f, col);
   }
 });
 

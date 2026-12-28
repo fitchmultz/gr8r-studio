@@ -68,8 +68,14 @@
   right: 5px;
   opacity: 0;
 }
-.cday:hover .add {
+.cday:hover .add,
+.cday:focus-within .add {
   opacity: 1;
+}
+@media (hover: none) {
+  .cday .add {
+    opacity: 1;
+  }
 }
 .cev {
   display: flex;

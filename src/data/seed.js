@@ -85,7 +85,7 @@ export function seed(now = Date.now()) {
     ],
   });
   t('Star the projects you check daily', 'backlog', 'low', null);
-  t('Open the command palette with ⌘K', 'done', 'low', -1, { est: '2m', len: 1 });
+  t('Open the command palette with Cmd/Ctrl+K', 'done', 'low', -1, { est: '2m', len: 1 });
   T.find(x => x.status === 'done').completedAt = minsAgo(45, now);
   return {
     ws: { name: 'Personal', url: 'personal', c: '#1D1C1A', brand: true },

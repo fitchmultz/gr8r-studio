@@ -19,7 +19,7 @@ for (const viewport of [PHONE, DESKTOP]) {
           toolCall: 'task-1',
           status: 'done',
           args: { kind: 'object', value: { action: 'task_update', keys: ['AA-12'], description, comment: 'Ready' } },
-          output: `Saved ${'a'.repeat(200)}`,
+          output: `Saved ${'a'.repeat(2000)}`,
           diagnostics: [],
           images: [],
         }}
@@ -32,7 +32,7 @@ for (const viewport of [PHONE, DESKTOP]) {
     const output = document.querySelector('[data-gr8r-output] code');
     assert.ok(body instanceof HTMLElement && output instanceof HTMLElement);
     assert.equal(body.innerText, description.slice(0, description.lastIndexOf('\n')));
-    const copy = body.closest('section')?.querySelector('button[aria-label="Copy"]');
+    const copy = body.closest('section')?.querySelector('button[aria-label="Copy Description"]');
     assert.ok(copy instanceof HTMLElement);
     const section = body.closest('section');
     const header = fold.parentElement;
@@ -46,7 +46,7 @@ for (const viewport of [PHONE, DESKTOP]) {
       measure.remove();
       assert.ok(target > 0);
       assert.ok(header.offsetHeight < target && copy.offsetWidth < target);
-      assert.ok((await button('Show more')).offsetHeight >= target);
+      assert.ok((await button('Show more Description')).offsetHeight >= target);
       for (const control of [fold, copy]) {
         const rect = control.getBoundingClientRect();
         const x = control === copy ? rect.right - target + 1 : rect.left + 1;
@@ -66,9 +66,9 @@ for (const viewport of [PHONE, DESKTOP]) {
     fold.focus();
     await user.keyboard('{Enter}');
     assert.equal(fold.getAttribute('aria-expanded'), 'true');
-    await user.click(await button('Show more'));
+    await user.click(await button('Show more Description'));
     assert.equal(body.innerText, description);
-    await user.click(await button('Show less'));
+    await user.click(await button('Show less Description'));
     assert.doesNotMatch(body.innerText, /Step 13/u);
     await user.click(await button('Comment'));
     assert.equal((await button('Comment')).getAttribute('aria-expanded'), 'false');
@@ -77,6 +77,12 @@ for (const viewport of [PHONE, DESKTOP]) {
     assert.equal(getComputedStyle(output).userSelect, 'text');
     const scroller = output.closest('pre')?.parentElement;
     assert.ok(scroller && scroller.scrollWidth <= scroller.clientWidth);
+    const collapsed = output.closest('section');
+    assert.ok(collapsed);
+    const height = collapsed.offsetHeight;
+    await user.click(await button('Show more Output'));
+    assert.ok(collapsed.offsetHeight > height);
+    await user.click(await button('Show less Output'));
 
     const Nested = gr8rToolCard.callDetail;
     const apiBase = `https://original.example/${'a'.repeat(120)}/api`;

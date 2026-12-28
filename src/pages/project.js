@@ -24,18 +24,31 @@ export const PTABS = [
   ['docs', 'Docs', 'file-text'],
   ['files', 'Files', 'paperclip'],
 ];
+const PROJECT_VIEW_LABELS = {
+  ...Object.fromEntries(PTABS.map(([id, label]) => [id, label])),
+  table: 'Table',
+  calendar: 'Calendar',
+  timeline: 'Timeline',
+  activity: 'Activity',
+};
+export function projectViewLabel(tab) {
+  if (typeof tab === 'string' && tab.startsWith('v:')) return D().savedViews.find(v => 'v:' + v.id === tab)?.name || 'Saved view';
+  return PROJECT_VIEW_LABELS[tab] || 'Saved view';
+}
 
 export function pageProject() {
   const p = proj(S.ui.params.id);
   if (!p) return page404();
   if (!canSee(p)) return stateDenied(p);
-  const tab = S.ui.params.tab || 'board';
+  const tab = S.ui.params.tab || S.prefs.defaultTab || 'board';
   const views = D().savedViews.filter(v => v.project === p.id);
   let body;
+  let activeView = null;
   const key = 'p:' + p.id;
   const ts = tasksOf(p.id);
   if (tab.startsWith('v:')) {
     const sv = views.find(v => 'v:' + v.id === tab);
+    activeView = sv || null;
     if (!sv) body = page404();
     else {
       const k = 'sv:' + sv.id;
@@ -50,6 +63,9 @@ export function pageProject() {
   else if (tab === 'files') body = filesHtml(p.id);
   else if (tab === 'activity') body = projActivity(p);
   else body = taskViewBody(tab, applyView(ts, viewOf(key)), key, p);
+  const layout = activeView ? activeView.type : tab;
+  const canSave = ['list', 'board', 'table'].includes(layout) && (!tab.startsWith('v:') || Boolean(activeView));
+  const saveKey = activeView ? 'sv:' + activeView.id : key;
 
   return `<div class="page flush">
     <div class="proj-h">
@@ -66,8 +82,13 @@ export function pageProject() {
       </div>
       <nav class="tabs" aria-label="Project views">
         ${PTABS.map(([k, n, i]) => `<button ${tab === k ? 'aria-current="page"' : ''} class="tab ${tab === k ? 'on' : ''}" data-a="go" data-r="project" data-id="${p.id}" data-tab="${k}">${ic(i, 14)}${n}</button>`).join('')}
-        ${views.map(v => `<button ${tab === 'v:' + v.id ? 'aria-current="page"' : ''} class="tab ${tab === 'v:' + v.id ? 'on' : ''}" data-a="go" data-r="project" data-id="${p.id}" data-tab="v:${v.id}" data-ctx="savedview" data-vid="${v.id}">${ic('list-filter', 14)}${esc(v.name)}</button>`).join('')}
-        <button class="tab" data-a="saveView" data-id="${p.id}" data-tip="Save current filters as a view" aria-label="Save view">${ic('plus', 14)}</button>
+        ${views
+          .map(
+            v =>
+              `<button ${tab === 'v:' + v.id ? 'aria-current="page"' : ''} class="tab ${tab === 'v:' + v.id ? 'on' : ''}" data-a="go" data-r="project" data-id="${p.id}" data-tab="v:${v.id}" data-ctx="savedview" data-vid="${v.id}">${ic('list-filter', 14)}${esc(v.name)}</button><button class="tab" data-a="ctxBtn" data-ctx="savedview" data-id="${v.id}" data-vid="${v.id}" aria-label="${esc(v.name)} options" title="Rename or delete view" aria-haspopup="menu" style="padding:0 4px;margin-left:-2px">${ic('ellipsis', 14)}</button>`,
+          )
+          .join('')}
+        ${canSave ? `<button class="tab" data-a="saveView" data-id="${p.id}" data-key="${saveKey}" data-layout="${layout}" data-tip="Save current filters as a view" aria-label="Save view">${ic('plus', 14)}</button>` : ''}
       </nav>
     </div>
     <div class="pbody${S.ui.fx.tab ? ' fx-tab' : ''}">${body}</div>
@@ -97,6 +118,6 @@ export function taskViewBody(type, ts, key, p) {
     );
   if (type === 'table') return viewToolbar(key, { cols: true, right: addBtn }) + (noTasks ? emptyAll : tableHtml(ts, key, p));
   if (type === 'calendar') return viewToolbar(key, { group: false, right: addBtn }) + calendarHtml(ts, { key, project: p.id, events: true });
-  if (type === 'timeline') return viewToolbar(key, { group: false, right: addBtn, extra: tlControls(key) }) + timelineHtml(ts, key, p);
+  if (type === 'timeline') return viewToolbar(key, { group: false, right: addBtn, extra: tlControls(key), sort: false }) + timelineHtml(ts, key, p);
   return page404();
 }

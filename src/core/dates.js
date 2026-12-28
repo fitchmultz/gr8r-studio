@@ -54,7 +54,7 @@ export const sod = d => {
 export const DEFAULT_TIME_ZONE = 'America/Los_Angeles';
 
 /** @type {ReadonlyArray<readonly [string, string]>} */
-export const TIME_ZONES = [
+const PRESET_ZONES = [
   [DEFAULT_TIME_ZONE, 'Pacific Time'],
   ['America/Boise', 'Mountain Time (Boise, ID)'],
   ['America/New_York', 'Eastern Time'],
@@ -63,6 +63,11 @@ export const TIME_ZONES = [
   ['Asia/Singapore', 'Singapore'],
 ];
 
+const zoneLabels = new Map(PRESET_ZONES);
+const zoneIds = new Set([...zoneLabels.keys(), 'UTC', ...Intl.supportedValuesOf('timeZone')]);
+/** @type {ReadonlyArray<readonly [string, string]>} */
+export const TIME_ZONES = [...zoneIds].map(id => [id, zoneLabels.get(id) ?? id.replaceAll('_', ' ').replaceAll('/', ' · ')]);
+
 /** @typedef {{ id: string; formatter: Intl.DateTimeFormat }} ZoneEntry */
 
 /** @type {ZoneEntry} */
@@ -70,7 +75,7 @@ const defaultZone = { id: DEFAULT_TIME_ZONE, formatter: new Intl.DateTimeFormat(
 
 /** @type {Map<string, ZoneEntry>} */
 const KNOWN_ZONES = new Map();
-for (const [id, label] of TIME_ZONES) {
+for (const [id, label] of PRESET_ZONES) {
   const entry = id === DEFAULT_TIME_ZONE ? defaultZone : { id, formatter: new Intl.DateTimeFormat('en-US', { timeZone: id }) };
   KNOWN_ZONES.set(id, entry);
   KNOWN_ZONES.set(label, entry);
@@ -98,7 +103,9 @@ function resolveZone(value) {
     return defaultZone;
   }
   try {
-    return { id: value, formatter: new Intl.DateTimeFormat('en-US', { timeZone: value }) };
+    const entry = { id: value, formatter: new Intl.DateTimeFormat('en-US', { timeZone: value }) };
+    KNOWN_ZONES.set(value, entry);
+    return entry;
   } catch (error) {
     if (!(error instanceof RangeError)) {
       throw error;

@@ -1,4 +1,4 @@
-import { htmlToMarkdown, markdownToHtml } from '../markdown.js';
+import { htmlToMarkdown, markdownToHtml, stripMarkdownCodeAndComments } from '../markdown.js';
 import { isPlainObject, hasNumber } from './base.js';
 import { taskDescription } from './validation.js';
 /** @import { TaskPrLink, WorkspaceTask } from '../../../types/fork-domain.js' */
@@ -74,8 +74,9 @@ export const pullRequestKey = (repo, number) => `${repo.toLowerCase()}#${number}
 
 /** @param {unknown} text */
 export function* mentionedPullRequests(text) {
+  const clean = stripMarkdownCodeAndComments(text);
   const urls = /(?<![\w/:.])https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)(?![\w-])/gi;
-  for (const [, repo = '', digits] of String(text).matchAll(urls)) {
+  for (const [, repo = '', digits] of clean.matchAll(urls)) {
     const number = Number(digits);
     yield { key: pullRequestKey(repo, number), repo, number };
   }
@@ -117,7 +118,7 @@ export function mergeMentionStubs(previous, incoming) {
     if (!next) {
       merged.set(key, pr);
     } else if ((isMentionStub(next) && !isMentionStub(pr)) || (pr.updatedAt ?? 0) > (next.updatedAt ?? 0)) {
-      merged.set(key, next.source === 'mention' ? { ...pr, source: 'mention' } : pr);
+      merged.set(key, next.source === 'mention' && pr.closing === true ? { ...pr, source: 'mention' } : pr);
     }
   }
   return [...merged.values()];

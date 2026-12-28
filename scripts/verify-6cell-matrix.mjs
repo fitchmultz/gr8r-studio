@@ -45,10 +45,10 @@ Verify gr8r-studio across all 6 real Pi 1.12.0 host/companion cells:
   6  Fitch Roam 1.12.0 (fitchmultz/pi apps/roam)
 
 Options:
-  --cells <list>        Comma-separated cell numbers 1-6 (default: 1,2,3,4,5,6)
+  --cells <list>        Comma-separated cell numbers 1-6, or "all" (default: all cells)
   --hosts-dir <path>    Provisioned hosts directory (default: ${DEFAULT_HOSTS_DIR})
-  --vanilla-dir <path>  Official Pi coding-agent dir (default: ${DEFAULT_VANILLA_DIR})
-  --fitch-dir <path>    Fitch Pi coding-agent dir (default: ${DEFAULT_FITCH_DIR})
+  --vanilla-dir <path>  Official Pi coding-agent dir (default: repo node_modules/@earendil-works/pi-coding-agent, then ${DEFAULT_VANILLA_DIR})
+  --fitch-dir <path>    Fitch Pi coding-agent dir (default: <hosts-dir>/fitch-fork/packages/coding-agent, then ${DEFAULT_FITCH_DIR})
   --json                Emit machine-readable JSON summary to stdout
   --keep-temp           Preserve temporary fixture directories for debugging
   -h, --help            Show this help

@@ -3,10 +3,11 @@ import { ic } from '../core/icons.js';
 import { ST, isClosedStatus } from '../core/constants.js';
 import { S, proj, task, visibleProjects } from '../core/store.js';
 import { activeHiddenMissionProjectIds } from '../features/mission-control.js';
+import { manualColumn } from '../views/board.js';
 
 export function ctxMenu(p) {
   const I = (act, icon, label, extra = '', r = '') =>
-    `<button class="mi ${extra}" data-a="${act}" data-id="${p.id}" data-key="${p.key || ''}">${ic(icon, 15)}${label}${r ? `<span class="r">${r}</span>` : ''}</button>`;
+    `<button class="mi ${extra}" role="menuitem" data-a="${act}" data-id="${p.id}" data-key="${p.key || ''}">${ic(icon, 15)}${label}${r ? `<span class="r">${r}</span>` : ''}</button>`;
   const sep = '<div class="msep"></div>';
   if (p.ctx === 'task') {
     const t = task(p.id);
@@ -56,7 +57,7 @@ export function ctxMenu(p) {
         : p.id === 'canceled'
           ? I('colArchive', 'archive', 'Archive canceled')
           : I('colDoneAll', 'check-check', 'Mark all as done')) +
-      I('colSortPrio', 'arrow-down-wide-narrow', 'Sort by priority')
+      (manualColumn(p.key, p.id) ? I('colSortPrio', 'arrow-down-wide-narrow', 'Sort by priority') : '')
     );
   }
   if (p.ctx === 'file') {
@@ -70,7 +71,7 @@ export function ctxMenu(p) {
     );
   }
   if (p.ctx === 'savedview') {
-    return `<button class="mi" data-a="renameView" data-id="${p.vid}">${ic('pencil', 15)}Rename view</button><button class="mi danger" data-a="delView" data-id="${p.vid}">${ic('trash-2', 15)}Delete view</button>`;
+    return `<button class="mi" role="menuitem" data-a="renameView" data-id="${p.vid}">${ic('pencil', 15)}Rename view</button><button class="mi danger" role="menuitem" data-a="delView" data-id="${p.vid}">${ic('trash-2', 15)}Delete view</button>`;
   }
   return '';
 }

@@ -1,4 +1,7 @@
+import { strList } from '../cli/json.js';
+
 /**
+ * @import { JsonRecord } from '../cli/json.js'
  * @typedef {{ title: string; done?: boolean | undefined }} PreviewSubtask
  * @typedef {{ subtasks?: PreviewSubtask[] | undefined }} PreviewTask
  */
@@ -18,6 +21,17 @@ export const TASK_BODY_FIELDS = /** @type {const} */ ([
   'discoveredFrom',
   'needsOwner',
 ]);
+
+/** @param {JsonRecord} record */
+export function keysOf(record) {
+  return [
+    ...new Set(
+      strList(record, 'keys')
+        .map(key => key.trim())
+        .filter(key => key !== ''),
+    ),
+  ];
+}
 
 /**
  * @param {unknown} value

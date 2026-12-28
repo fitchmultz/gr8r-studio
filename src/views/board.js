@@ -3,12 +3,15 @@ import { esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { PR, STATUSES, isClosedStatus } from '../core/constants.js';
 import { openDepsOfTask } from '../core/domain.js';
-import { D, S, childrenOf, commentsOf, pColor, proj, task } from '../core/store.js';
+import { D, S, canSee, childrenOf, commentsOf, pColor, proj, task, visibleProjects } from '../core/store.js';
 import { av, dueHtml, lbl, prIcon, progBar, stIcon } from '../ui/helpers.js';
 import { boardColumn } from '../features/mission-control.js';
 import { soloAssignee, taskSignals } from '../ui/execution.js';
 import { fxc } from '../shell/render.js';
 
+export function manualColumn(key, status) {
+  return status !== 'done' && S.views[key]?.sort.f === 'manual';
+}
 export function kcard(t, opt = {}) {
   const cc = commentsOf(t.id).length;
   const ac = t.attachments.length;
@@ -41,6 +44,7 @@ export function kcard(t, opt = {}) {
   </div>`;
 }
 export function boardHtml(ts, key, opt = {}) {
+  const dest = opt.project ? proj(opt.project) : key === 'tasks' || key === 'mytasks' ? visibleProjects().filter(canSee)[0] : null;
   return `<div class="board" data-keep="board:${key}">${STATUSES.map(s => {
     const col = boardColumn(ts, s.id, S.views[key]?.sort.f);
     const ck = key + ':' + s.id;
@@ -55,7 +59,7 @@ export function boardHtml(ts, key, opt = {}) {
         ${col.map(t => kcard(t, { showProj: !opt.project })).join('')}
         ${
           comp
-            ? `<div class="composer"><textarea id="composer-in" data-key-enter="commitComposer" placeholder="Task name" rows="2" aria-label="New task name"></textarea><div class="row"><span class="faint" style="font-size:11px">Enter to add · Esc to cancel</span><span class="sp"></span><button class="btn btn-sm btn-ghost" data-a="cancelComposer">Cancel</button><button class="btn btn-sm btn-primary" data-a="commitComposer">Add</button></div></div>`
+            ? `<div class="composer"><textarea id="composer-in" data-key-enter="commitComposer" placeholder="Task name${dest ? ` — adds to ${esc(dest.name)}` : ''}" rows="2" aria-label="New task name"></textarea><div class="row"><span class="faint" style="font-size:11px">Enter to add · Esc to cancel</span><span class="sp"></span><button class="btn btn-sm btn-ghost" data-a="cancelComposer">Cancel</button><button class="btn btn-sm btn-primary" data-a="commitComposer">Add</button></div></div>`
             : `<button class="addcard" data-a="startComposer" data-ctx="${key}" data-group="${s.id}" data-gb='${JSON.stringify({ status: s.id, ...(opt.project ? { project: opt.project } : {}) })}'>${ic('plus', 14)}Add task</button>`
         }
       </div>

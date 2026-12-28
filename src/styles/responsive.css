@@ -24,25 +24,37 @@
     top: 0;
     bottom: 0;
     width: 280px;
-    z-index: 70;
+    z-index: 55;
     transform: translateX(-100%);
+    visibility: hidden;
     transition: transform 0.22s var(--ease);
     box-shadow: var(--shadow-pop);
   }
   .shell.mnav .side {
     transform: none;
+    visibility: visible;
   }
-  .shell.collapsed .side .sitem {
-    justify-content: flex-start;
-    padding: 0 8px;
+  .side [data-a='toggleSide'] {
+    display: none;
   }
   .side-scrim {
     display: block;
     position: fixed;
     inset: 0;
     background: var(--overlay);
-    z-index: 69;
+    z-index: 54;
     animation: fade 0.14s both;
+  }
+  .drawer-h .btn .hide-m {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .drawer-h .ibtn.hide-m {
+    display: none;
   }
   :root {
     --gutter: 16px;
@@ -136,6 +148,14 @@
   .hide-m {
     display: none !important;
   }
+  .drawer-h .btn .hide-m {
+    display: inline !important;
+  }
+  .page.flush {
+    height: auto;
+    min-height: 100%;
+    padding-bottom: calc(60px + env(safe-area-inset-bottom, 0px));
+  }
   .ph h1 {
     font-size: var(--fs-xl);
   }
@@ -167,17 +187,35 @@
     display: none;
   }
   .tlist .trow .ttl {
-    flex: 1 1 calc(100% - 30px);
+    flex: 1 1 calc(100% - 60px);
     order: 1;
   }
   .tlist .trow .c-check {
     order: 0;
+  }
+  .tlist .trow .c-more {
+    order: 1;
   }
   .tlist .trow .c-meta {
     order: 2;
   }
   .tlist .trow > div.c-lbl:empty {
     display: none;
+  }
+  .subrow {
+    padding: 5px 10px 5px 36px;
+  }
+  .bulkbar {
+    left: 8px;
+    right: 8px;
+    bottom: calc(66px + env(safe-area-inset-bottom, 0px));
+    transform: none;
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 6px 8px 6px 12px;
+  }
+  .bulkbar.enter {
+    animation-name: riseIn;
   }
   .drawer,
   .drawer.full {
@@ -218,18 +256,15 @@
   .frow .conj {
     display: none;
   }
-  .cal-g {
-    grid-auto-rows: minmax(72px, 1fr);
-  }
-  .cev .trunc,
-  .cev .av {
+  .cev .av,
+  .cev > svg,
+  .cev > .num {
     display: none;
   }
   .cev {
-    height: 8px;
-    padding: 0;
-    border-radius: 3px;
-    background: var(--c);
+    height: 24px;
+    padding: 0 5px;
+    font-size: 11px;
   }
   .week {
     grid-template-columns: minmax(0, 1fr);
@@ -292,64 +327,4 @@
   .palette {
     top: 8px;
   }
-}
-@media (prefers-reduced-motion: reduce) {
-  :root:not([data-motion='full']) {
-    --reduce: 1;
-  }
-}
-:root[data-motion='reduce'] {
-  --reduce: 1;
-}
-@keyframes fadeOnly {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .modal,
-  .drawer,
-  .pop,
-  .toast,
-  .bulkbar,
-  .tab.on::after {
-    animation-name: fadeOnly !important;
-    animation-duration: 0.12s !important;
-  }
-  .btn:active:not(:disabled) {
-    transform: none;
-  }
-  .prog > i,
-  .toggle::after,
-  .sitem .chev,
-  .skip {
-    transition: none;
-  }
-  .sk {
-    animation: none;
-    opacity: 0.85;
-  }
-}
-:root[data-motion='reduce'] .modal,
-:root[data-motion='reduce'] .drawer,
-:root[data-motion='reduce'] .pop,
-:root[data-motion='reduce'] .toast,
-:root[data-motion='reduce'] .bulkbar,
-:root[data-motion='reduce'] .tab.on::after {
-  animation-name: fadeOnly !important;
-  animation-duration: 0.12s !important;
-}
-:root[data-motion='reduce'] .btn:active:not(:disabled) {
-  transform: none;
-}
-:root[data-motion='reduce'] .prog > i,
-:root[data-motion='reduce'] .toggle::after {
-  transition: none;
-}
-:root[data-motion='reduce'] .sk {
-  animation: none;
-  opacity: 0.85;
 }

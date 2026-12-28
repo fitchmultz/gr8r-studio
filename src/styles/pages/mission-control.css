@@ -84,6 +84,10 @@
 .mc-section h2 > svg {
   color: var(--text-3);
 }
+.mc-section .cnt {
+  color: var(--text-3);
+  font-weight: 500;
+}
 .mc-section.attention {
   border-color: color-mix(in srgb, var(--amber) 42%, var(--border));
 }

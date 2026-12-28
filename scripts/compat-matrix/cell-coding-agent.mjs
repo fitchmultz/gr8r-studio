@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as ai from '@earendil-works/pi-ai';
 import * as sdk from '@earendil-works/pi-coding-agent';
@@ -20,6 +20,7 @@ import {
   removeTempDir,
   runCheck,
   startEphemeralGr8rServer,
+  verifyPackageGraph,
   writeReportFile,
 } from './common.mjs';
 
@@ -67,6 +68,14 @@ function verifyHostProvenance(cell, hostRoot) {
   strictEqual(resolvedEntry, expectedEntry, `Cell ${cell} expected ${expectedEntry}, got ${resolvedEntry}`);
   const version = readPackageVersion(expectedRoot);
   assert.strictEqual(version, '1.12.0', `Cell ${cell} expected Pi 1.12.0, got ${version}`);
+  const expectedAncestor = cell === 1 ? realpathSync(dirname(expectedRoot)) : realpathSync(join(expectedRoot, '../..'));
+  const packageGraph = verifyPackageGraph(
+    join(expectedRoot, 'package.json'),
+    expectedAncestor,
+    ['@earendil-works/pi-coding-agent'],
+    '1.12.0',
+    cell === 2 ? expectedAncestor : undefined,
+  );
 
   const info = probeCodingAgentBuildInfo(expectedRoot);
   if (cell === 1) {
@@ -76,7 +85,7 @@ function verifyHostProvenance(cell, hostRoot) {
     assert.ok(info.isFitch || info.hasForkChangelog, 'Cell 2 must be a Fitch Pi build (--build-info or FORK_CHANGELOG.md)');
   }
   return {
-    '@earendil-works/pi-coding-agent': `${version}@${expectedRoot}`,
+    ...packageGraph,
     cli: info.cli,
     fitchBuild: String(info.isFitch),
     hasForkChangelog: String(info.hasForkChangelog),
@@ -499,6 +508,8 @@ async function checkUuidV7DistinctSessions(checks, repoRoot, server, keepTemp) {
       const fetched2 = await server.api('GET', `/tasks/${encodeURIComponent(key2)}`);
       const claimedBy2 = assertString(assertRecord(fetched2.task, 'fetched2.task').claimedBy, 'task2.claimedBy');
       strictEqual(claimedBy2, expected2, `Expected session 2 claimedBy=${expected2}, got ${claimedBy2}`);
+      assert.deepEqual(fix1.errors, [], `unexpected fixture 1 extension errors: ${JSON.stringify(fix1.errors)}`);
+      assert.deepEqual(fix2.errors, [], `unexpected fixture 2 extension errors: ${JSON.stringify(fix2.errors)}`);
       return `session1=${claimedBy1}, session2=${claimedBy2}, 409 conflict verified`;
     } finally {
       await runCleanups(cleanups);
@@ -622,6 +633,7 @@ async function checkCrossWorkspaceRecoveryIsolation(checks, repoRoot, keepTemp) 
         [],
         `Beta server must receive ZERO task lookup requests for ${alphaKey} after switch; saw ${JSON.stringify(leakedTaskLookups)}`,
       );
+      assert.deepEqual(fixture.errors, [], `unexpected extension errors: ${JSON.stringify(fixture.errors)}`);
       return `colliding key ${alphaKey}: Alpha recovery verified; Beta barrier ${sentinelKey} refreshed with 0 ${alphaKey} lookups & 0 leaks`;
     } finally {
       await runCleanups(cleanups);
