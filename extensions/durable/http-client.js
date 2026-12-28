@@ -115,14 +115,19 @@ export class FetchGr8rClient {
   /** @param {FetchOptions} [options] */
   constructor(options = {}) {
     const env = options.env ?? readGlobalProcessEnv();
-    this.apiBase = fetchApiBase(first(options.url, env.GR8R_URL, options.defaultUrl) ?? DEFAULT_URL);
+    const explicitUrl = first(options.url, env.GR8R_URL, options.defaultUrl);
+    const explicitToken = first(options.token, env.GR8R_TOKEN);
+    if (explicitUrl === undefined && explicitToken !== undefined) {
+      throw new Error('Gr8r token has no server URL. Set url alongside token in ~/.config/gr8r/config.json or supply GR8R_URL and GR8R_TOKEN together.');
+    }
+    this.apiBase = fetchApiBase(explicitUrl ?? DEFAULT_URL);
     this.sessionId = options.sessionId;
     const name = options.sessionName ?? env.PI_SESSION_NAME;
     this.agent = first(options.agent, env.GR8R_AGENT) ?? resolveSessionAgentIdentity({ name, id: options.sessionId }) ?? null;
     this.signal = options.signal;
     this.fetch = options.fetch ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.#token = first(options.token, env.GR8R_TOKEN);
+    this.#token = explicitToken;
   }
 
   /**
