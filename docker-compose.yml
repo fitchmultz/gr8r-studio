@@ -12,8 +12,6 @@ services:
       GR8R_TRUST_BOOTSTRAP: ${GR8R_TRUST_BOOTSTRAP:-tailnet}
       GR8R_GITHUB_WEBHOOK_SECRET: ${GR8R_GITHUB_WEBHOOK_SECRET:-}
       GR8R_DOCKER_LOOPBACK: '1'
-      GR8R_DATA: ${GR8R_DATA:-}
-      DIST: ${DIST:-}
       PORT: 4180
     ports:
       - '127.0.0.1:4180:4180'

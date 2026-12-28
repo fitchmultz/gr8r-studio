@@ -118,7 +118,7 @@ export function mergeMentionStubs(previous, incoming) {
     if (!next) {
       merged.set(key, pr);
     } else if ((isMentionStub(next) && !isMentionStub(pr)) || (pr.updatedAt ?? 0) > (next.updatedAt ?? 0)) {
-      merged.set(key, pr);
+      merged.set(key, next.source === 'mention' && pr.closing === true ? { ...pr, source: 'mention' } : pr);
     }
   }
   return [...merged.values()];

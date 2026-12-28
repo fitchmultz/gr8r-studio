@@ -2430,3 +2430,31 @@ await test('task sorting compares durations and keeps missing values last in eit
     assert.equal(queryTasks(data, { project: p.id, sort: 'completed', dir })[0], done);
   }
 });
+
+await test('offline recurring merge deduplicates untouched follow-ups without dropping edited or chained follow-ups', () => {
+  const base = createDefaultState(FIXED_NOW);
+  const p = createProject(base.data, { name: 'Ops', key: 'OPS' }, { now: FIXED_NOW });
+  const recurTask = createTask(base.data, { project: p.id, title: 'Weekly sync', recur: 'Weekly', due: '2026-12-28' }, { now: FIXED_NOW });
+
+  // Case 1: Two browsers complete the same recurring task offline without editing the spawned follow-up -> 1 follow-up
+  const a1 = structuredClone(base);
+  const b1 = structuredClone(base);
+  applyTaskPatch(a1.data, recurTask.id, { status: 'done' }, { now: FIXED_NOW + 1000 });
+  applyTaskPatch(b1.data, recurTask.id, { status: 'done' }, { now: FIXED_NOW + 1500 });
+  applyWorkspacePatch(a1, diffWorkspacePatch(base, b1), { now: FIXED_NOW + 2000 });
+  const untouchedFollowups = a1.data.tasks.filter(t => t.repeatOf === recurTask.id && t.archived !== true && t.status !== 'canceled');
+  assert.equal(untouchedFollowups.length, 1);
+
+  // Case 2: Second browser edits and completes its follow-up (spawning a grandchild) -> edits and grandchild survive intact
+  const a2 = structuredClone(base);
+  const b2 = structuredClone(base);
+  applyTaskPatch(a2.data, recurTask.id, { status: 'done' }, { now: FIXED_NOW + 1000 });
+  const bSpawn = required(applyTaskPatch(b2.data, recurTask.id, { status: 'done' }, { now: FIXED_NOW + 1500 }).spawned);
+  const bGrand = required(applyTaskPatch(b2.data, bSpawn.id, { title: 'Edited follow-up', status: 'done' }, { now: FIXED_NOW + 1600 }).spawned);
+  applyWorkspacePatch(a2, diffWorkspacePatch(base, b2), { now: FIXED_NOW + 2000 });
+  const survivingEdited = required(a2.data.tasks.find(t => t.id === bSpawn.id));
+  const survivingGrand = required(a2.data.tasks.find(t => t.id === bGrand.id));
+  assert.equal(survivingEdited.title, 'Edited follow-up');
+  assert.equal(survivingEdited.status, 'done');
+  assert.equal(survivingGrand.repeatOf, bSpawn.id);
+});

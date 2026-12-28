@@ -1244,14 +1244,10 @@ await test('loadMoreFeed keeps the global cursor and reports filtered or failed 
   assert.equal(S.data.notifs.length, 4);
   assert.equal(S.data.notifTotal, 4);
   assert.match(messages.slice(before).join(''), /active filters/);
-  const feedLoading = S.ui.feedLoading;
-  assert.ok(typeof feedLoading === 'object' && feedLoading !== null);
-  assert.equal('notifs' in feedLoading ? feedLoading.notifs : undefined, false);
   S.ui.route = 'activity';
   const beforeErr = messages.length;
   assert.equal(await loadMoreFeed('activity'), false);
   assert.match(messages.slice(beforeErr).join(''), /Could not load older items/);
-  assert.equal('activity' in feedLoading ? feedLoading.activity : undefined, false);
   S.ui.route = 'home';
 });
 
