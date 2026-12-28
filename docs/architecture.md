@@ -81,11 +81,28 @@ Domain API routes (`/api/workspace`, `/api/projects`, `/api/tasks`,
 `/api/search`, `/api/activity`) apply single-entity mutations atomically on
 the server using the same domain invariants as the browser UI, advancing the
 workspace revision and notifying connected SSE clients. Mutating routes also
-accept an `Idempotency-Key` header persisted in the SQLite `idempotency_keys`
-table inside the same transaction as the workspace commit (24-hour protected
-window), replaying identical retries with `x-idempotent-replay: true` and
-rejecting mismatched payloads with HTTP 409; `GET /api/config` and
-`GET /api/status` advertise `idempotencyKeys: true`.
+accept an `Idempotency-Key` header. SQLite saves the response in
+`idempotency_keys` in the same transaction as the workspace commit. The
+table retains the newest 4,000 receipts (`REV_LOG_WINDOW`) in FIFO order.
+Receipts do not expire while the workspace is idle. Identical retries
+receive the stored response with `x-idempotent-replay: true`. Reusing a key
+for a different request returns HTTP 409.
+
+`GET /api/config` and `GET /api/status` advertise `idempotencyKeys: true`
+and `idempotencyReplayOnly: true`. To recover a response without risking
+another write, send `POST /api/idempotency/replay` with the original
+`Idempotency-Key`, agent, and session headers. The JSON request contains
+the original `method`, `path` (including `/api/` and the query string), and
+`body` as the exact UTF-8 string sent on the wire (omit for an empty body).
+The probe waits for earlier requests with that key, including uploads still
+in progress. If no receipt exists, it returns HTTP 404 with
+`code: "idempotency_miss"`. The replay route never executes a mutation.
+
+SQLite checks the workspace revision under the write lock before changing
+rows. On a competing commit, the server refreshes its cached workspace and
+rebuilds an atomic mutation once, rechecking any explicit `ifRev` guard.
+A second collision returns HTTP 409. Full syncs and partially completed
+unkeyed batches are not retried.
 
 GitHub PR auto-linking (`POST /api/github/pull-requests` with `GR8R_TOKEN` or
 `POST /api/webhooks/github` signed with `GR8R_GITHUB_WEBHOOK_SECRET`) links

@@ -27,13 +27,13 @@ import {
   resolveUploadNameAndMime,
   sanitizeStateBlobs,
 } from './blobs.js';
-import { liteState, SqliteWorkspaceStore, WORKSPACE_TABLES } from './store-sqlite.js';
+import { IdempotencyConflictError, liteState, parseReplayRequest, SqliteWorkspaceStore, StaleRevisionError, WORKSPACE_TABLES } from './store-sqlite.js';
 import { editWorkspace } from './workspace-draft.js';
 
 /**
  * @import { IncomingMessage, Server, ServerResponse } from 'node:http';
  * @import { WorkspaceState } from '../types/fork-domain.js';
- * @import { CommitOptions, CommittedSnapshot, StoreSnapshot } from './store-sqlite.js';
+ * @import { CommitOptions, CommittedSnapshot, IdempotentWrite, Replay, StoreSnapshot } from './store-sqlite.js';
  */
 
 /**
@@ -61,12 +61,15 @@ import { editWorkspace } from './workspace-draft.js';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /* The workspace blob is ~100 KB; 10 MB bounds request memory while leaving room to grow. */
 const MAX_BODY = 10 * 1024 * 1024;
+// Original JSON may double when escaped, plus room for the request path and envelope.
+const MAX_REPLAY_BODY = MAX_BODY * 2 + 64 * 1024;
 /* Binary attachments (screenshots, recordings, PDFs) are stored out-of-line on disk up to 50 MB. */
 const MAX_BLOB_BYTES = 50 * 1024 * 1024;
 const PENDING_BLOB_TTL_MS = 5 * 60 * 1000;
 const DELETE_GRACE_TTL_MS = 30 * 1000;
 const DELIVERY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_DELIVERIES = 2048;
+const idempotencyCapabilities = { idempotencyKeys: true, idempotencyReplayOnly: true };
 const SAFE_KEY_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const VIEW_FILTER_FIELDS = new Set(VIEW_FILTER_FIELD_KEYS);
 const VIEW_MODE_SET = new Set(VIEW_MODES);
@@ -432,8 +435,12 @@ function isValidSyncState(state) {
 
 /** @param {number} bytes @returns {string} */
 const formatByteLimit = bytes => (bytes % (1024 * 1024) === 0 ? `${bytes / (1024 * 1024)} MB` : `${bytes} bytes`);
-/** @param {unknown} err @returns {boolean} */
-const isPayloadTooLarge = err => err !== null && typeof err === 'object' && 'code' in err && err.code === 'PAYLOAD_TOO_LARGE';
+class PayloadTooLargeError extends Error {
+  /** @param {number} limit @param {string} [kind] */
+  constructor(limit, kind = 'Body') {
+    super(`${kind} exceeds ${formatByteLimit(limit)} limit`);
+  }
+}
 /** @param {ServerResponse} res @param {Error | null} err @returns {void} */
 const destroyOnStreamError = (res, err) => {
   if (err && !res.destroyed) {
@@ -441,12 +448,25 @@ const destroyOnStreamError = (res, err) => {
   }
 };
 
-/** @param {unknown} raw @returns {unknown} */
-function parseJson(raw) {
-  if (typeof raw !== 'string') {
-    throw new SyntaxError('Expected JSON string');
-  }
-  return /** @type {unknown} */ (JSON.parse(raw));
+/** @param {string} raw @returns {unknown} */
+const parseJson = raw => /** @type {unknown} */ (JSON.parse(raw));
+
+/** @param {string} method @param {string} requestPath */
+function eligibleForIdempotency(method, requestPath) {
+  const pathname = requestPath.split('?', 1)[0] ?? '';
+  return (
+    ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) &&
+    pathname.startsWith('/api/') &&
+    !pathname.startsWith('/api/blobs/') &&
+    !['/api/sync', '/api/blobs', '/api/idempotency/replay', '/api/config', '/api/auth', '/api/webhooks/github'].includes(pathname)
+  );
+}
+
+/** @param {IncomingMessage} req @param {string} method @param {string} requestPath @param {Buffer} raw */
+function computeIdempotencyHash(req, method, requestPath, raw) {
+  const sessionId = headerString(req.headers['x-gr8r-session']).trim();
+  const scope = JSON.stringify({ method, path: requestPath, agent: resolveRequestAgent(req), sessionId });
+  return createHash('sha256').update(scope).update(raw).digest('hex');
 }
 
 /** @param {Buffer} rawBuf @param {string | string[] | undefined} sigHeader @param {string} secret @returns {boolean} */
@@ -512,6 +532,12 @@ export function startServer({
   const sqliteStore = new SqliteWorkspaceStore(DATA);
   /** @type {StoreSnapshot} */
   let store = sqliteStore.read();
+  function syncStoreFromDisk() {
+    if (sqliteStore.currentRev() !== store.rev) {
+      store = sqliteStore.read();
+    }
+  }
+
   /** @type {Set<ServerResponse>} */
   const subscribers = new Set();
   /** @type {Map<string, number>} */
@@ -540,10 +566,36 @@ export function startServer({
     };
   }
 
-  /** @param {WorkspaceState} state @param {CommitOptions} [opts] @returns {CommittedSnapshot} */
-  const commitState = (state, { isFullSync = false, idempotency } = {}) => {
+  /**
+   * @overload
+   * @param {WorkspaceState} state
+   * @param {{ isFullSync?: boolean; idempotency?: undefined }} [opts]
+   * @returns {CommittedSnapshot}
+   *
+   * @overload
+   * @param {WorkspaceState} state
+   * @param {CommitOptions} opts
+   * @returns {CommittedSnapshot | Replay}
+   *
+   * @param {WorkspaceState} state
+   * @param {CommitOptions} [opts]
+   * @returns {CommittedSnapshot | Replay}
+   */
+  function commitState(state, { isFullSync = false, idempotency } = {}) {
     const prevCounts = blobRefCounts(store.state?.data);
-    const committed = sqliteStore.commit(state, store, { isFullSync, idempotency });
+    let committed;
+    try {
+      committed = sqliteStore.commit(state, store, { isFullSync, idempotency });
+    } catch (err) {
+      if (err instanceof StaleRevisionError) {
+        store = sqliteStore.read();
+      }
+      throw err;
+    }
+    if ('replay' in committed) {
+      syncStoreFromDisk();
+      return committed;
+    }
     store = committed;
     blobs.reconcileCommit(prevCounts, state.data, Date.now(), isFullSync);
     const msg = `event: rev\ndata: ${JSON.stringify({ rev: committed.rev })}\n\n`;
@@ -555,7 +607,7 @@ export function startServer({
       }
     }
     return committed;
-  };
+  }
 
   /** @type {SendFn} */
   const send = (res, code, body, type = 'application/json', extra = {}) => {
@@ -567,9 +619,7 @@ export function startServer({
       if (encoding !== undefined) {
         res.writeHead(code, { 'content-type': type, ...headers, 'content-encoding': encoding });
         const compressor = encoding === 'br' ? createBrotliCompress({ params: { [constants.BROTLI_PARAM_QUALITY]: 4 } }) : createGzip();
-        pipeline(Readable.from([buf]), compressor, res, err => {
-          destroyOnStreamError(res, err);
-        });
+        pipeline(Readable.from([buf]), compressor, res, err => destroyOnStreamError(res, err));
         return;
       }
     }
@@ -577,77 +627,35 @@ export function startServer({
     res.end(buf);
   };
 
-  /** @param {IncomingMessage} req @param {number} [limit] @returns {Promise<Buffer>} */
-  const readRawBody = (req, limit = MAX_BODY) =>
-    new Promise((resolve, reject) => {
-      let n = 0;
-      let overLimit = false;
-      let settled = false;
-      const hardCap = limit + 16 * 1024 * 1024;
-      /** @type {Buffer[]} */
-      const chunks = [];
-      const cleanup = () => {
-        req.off('data', onData);
-        req.off('end', onEnd);
-        req.off('error', onError);
-      };
-      const failTooLarge = () => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        cleanup();
-        req.pause();
-        reject(Object.assign(new Error('body too large'), { code: 'PAYLOAD_TOO_LARGE' }));
-      };
-      /** @param {Buffer | string} chunk */
-      const onData = chunk => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        n += buf.length;
-        if (n > limit) {
-          if (!overLimit) {
-            overLimit = true;
-            chunks.length = 0;
-          }
-          if (n > hardCap) {
-            failTooLarge();
-          }
-          return;
-        }
+  /** @param {IncomingMessage} req @param {number} [limit] @param {string} [kind] @returns {Promise<Buffer>} */
+  async function readRawBody(req, limit = MAX_BODY, kind = 'Body') {
+    let size = 0;
+    /** @type {Buffer[]} */
+    const chunks = [];
+    // Keep the socket open to send a 413 even when we stop draining a large upload.
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      size += buf.length;
+      if (size <= limit) {
         chunks.push(buf);
-      };
-      const onEnd = () => {
-        if (!settled) {
-          if (overLimit) {
-            failTooLarge();
-            return;
-          }
-          settled = true;
-          cleanup();
-          resolve(Buffer.concat(chunks));
+      } else {
+        chunks.length = 0;
+        if (size > limit + 16 * 1024 * 1024) {
+          break;
         }
-      };
-      /** @param {Error} err */
-      const onError = err => {
-        if (!settled) {
-          settled = true;
-          cleanup();
-          reject(err);
-        }
-      };
-      req.on('data', onData);
-      req.on('end', onEnd);
-      req.on('error', onError);
-    });
+      }
+    }
+    if (size > limit) {
+      throw new PayloadTooLargeError(limit, kind);
+    }
+    return Buffer.concat(chunks);
+  }
 
   /** @param {IncomingMessage} req @param {ServerResponse} res @param {string} message @returns {void} */
   const sendPayloadTooLarge = (req, res, message) => {
     const teardown = () => {
       res.off('finish', teardown);
       res.off('close', teardown);
-      req.removeAllListeners('data');
-      req.removeAllListeners('end');
-      req.removeAllListeners('error');
       if (!req.complete) {
         req.destroy();
       }
@@ -669,11 +677,10 @@ export function startServer({
       const raw = await readBody(req);
       return { ok: true, value: allowEmpty && raw.trim() === '' ? {} : parseJson(raw) };
     } catch (err) {
-      if (isPayloadTooLarge(err)) {
-        sendPayloadTooLarge(req, res, `Body exceeds ${formatByteLimit(MAX_BODY)} limit`);
-      } else {
-        send(res, 400, { error: 'invalid body' });
+      if (err instanceof PayloadTooLargeError) {
+        throw err;
       }
+      send(res, 400, { error: 'invalid body' });
       return { ok: false };
     }
   };
@@ -773,17 +780,7 @@ export function startServer({
       send(res, 503, { error: 'github webhook is not configured' });
       return;
     }
-    /** @type {Buffer} */
-    let rawBuf;
-    try {
-      rawBuf = await readRawBody(req);
-    } catch (err) {
-      if (isPayloadTooLarge(err)) {
-        sendPayloadTooLarge(req, res, `Body exceeds ${formatByteLimit(MAX_BODY)} limit`);
-        return;
-      }
-      throw err;
-    }
+    const rawBuf = await readRawBody(req);
     if (!verifyGitHubSignature(rawBuf, req.headers['x-hub-signature-256'], ghWebhookSecret)) {
       send(res, 401, { error: 'invalid signature' });
       return;
@@ -803,17 +800,7 @@ export function startServer({
 
   /** @param {IncomingMessage} req @param {ServerResponse} res @param {URL} url @returns {Promise<void>} */
   async function handleBlobUpload(req, res, url) {
-    /** @type {Buffer} */
-    let buf;
-    try {
-      buf = await readRawBody(req, maxBlobBytes);
-    } catch (err) {
-      if (isPayloadTooLarge(err)) {
-        sendPayloadTooLarge(req, res, `Blob exceeds ${formatByteLimit(maxBlobBytes)} limit`);
-        return;
-      }
-      throw err;
-    }
+    const buf = await readRawBody(req, maxBlobBytes, 'Blob');
     if (buf.length === 0) {
       send(res, 400, { error: 'Empty blob upload' });
       return;
@@ -932,6 +919,9 @@ export function startServer({
     });
   }
 
+  /** @param {IncomingMessage} req @param {ServerResponse} res */
+  const handleIdempotencyReplay = (req, res) => keyedRequest(req, res);
+
   /** @type {Readonly<Record<string, (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<void> | void>>} */
   const authRoutes = {
     'POST /api/blobs': handleBlobUpload,
@@ -957,10 +947,11 @@ export function startServer({
     },
     'GET /api/status': (_req, res) => {
       const blobIds = [...blobRefCounts(store.state?.data).keys()].sort();
-      send(res, 200, { rev: store.rev, initialized: store.state !== null, storage: 'sqlite', idempotencyKeys: true, blobIds });
+      send(res, 200, { rev: store.rev, initialized: store.state !== null, storage: 'sqlite', ...idempotencyCapabilities, blobIds });
     },
     'GET /api/backup/sqlite': (_req, res) => handleBackup(res),
     'POST /api/sync': handleSync,
+    'POST /api/idempotency/replay': handleIdempotencyReplay,
   };
 
   /** @param {IncomingMessage} req @param {ServerResponse} res @returns {void} */
@@ -973,7 +964,7 @@ export function startServer({
     if (canBootstrap) {
       setBlobCookieHeader(res);
     }
-    send(res, 200, { token: canBootstrap ? token : null, authRequired: !canBootstrap, idempotencyKeys: true }, 'application/json', {
+    send(res, 200, { token: canBootstrap ? token : null, authRequired: !canBootstrap, ...idempotencyCapabilities }, 'application/json', {
       'cache-control': 'no-store',
       vary: 'Authorization, Host, Tailscale-User-Login, X-Forwarded-For',
     });
@@ -997,78 +988,98 @@ export function startServer({
     send(res, 200, { ok: true }, 'application/json', { 'cache-control': 'no-store' });
   }
 
+  /** @type {Map<string, Promise<void>>} */
+  const inflightIdempotency = new Map();
+
+  const getStore = () => store;
+  const changesSince = sqliteStore.changes.bind(sqliteStore);
+  const { hasBlob, hasAttachableBlob } = blobs;
+
   /** @param {IncomingMessage} req @param {ServerResponse} res @param {URL} url */
-  async function domainRequest(req, res, url) {
+  function domainRequest(req, res, url) {
     const method = req.method ?? '';
-    const header = req.headers['idempotency-key'];
-    const options = {
-      req,
-      res,
-      url,
-      getStore: () => store,
-      inboxRev: sqliteStore.inboxRev,
-      changesSince: (/** @type {number} */ since, /** @type {number} */ rev) => sqliteStore.changes(since, rev),
-      commitState,
-      readBody,
-      send,
-      hasBlob: blobs.hasBlob,
-      hasAttachableBlob: blobs.hasAttachableBlob,
-    };
-    if (header === undefined || !['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) || ['/api/sync', '/api/blobs'].includes(url.pathname)) {
+    const requestPath = url.pathname + url.search;
+    const options = { req, res, url, getStore, inboxRev: sqliteStore.inboxRev, changesSince, commitState, readBody, send, hasBlob, hasAttachableBlob };
+    if (req.headers['idempotency-key'] === undefined || !eligibleForIdempotency(method, requestPath)) {
       return handleDomainApi(options);
     }
+    return keyedRequest(req, res, {
+      method,
+      path: requestPath,
+      write: (raw, idempotency) => handleDomainApi({ ...options, readBody: async () => raw.toString('utf8'), idempotency, syncStoreFromDisk }),
+    });
+  }
+
+  /**
+   * @param {IncomingMessage} req
+   * @param {ServerResponse} res
+   * @param {{ method: string; path: string; write: (raw: Buffer, receipt: IdempotentWrite) => Promise<void> }} [target]
+   */
+  async function keyedRequest(req, res, target) {
     res.setHeader('x-gr8r-idempotency', '1');
+    const header = req.headers['idempotency-key'];
     const key = headerString(header).trim();
     if (!/^[\x21-\x7e]{1,200}$/.test(key)) {
-      send(res, 400, { error: 'Invalid Idempotency-Key header' });
+      send(res, 400, { error: header === undefined ? 'Idempotency-Key header is required' : 'Invalid Idempotency-Key header' });
       return;
     }
-    const raw = await readRawBody(req);
-    const requestPath = url.pathname + url.search;
-    const sessionId = headerString(req.headers['x-gr8r-session']).trim();
-    const scope = JSON.stringify({ method, path: requestPath, agent: resolveRequestAgent(req), sessionId });
-    const bodyHash = createHash('sha256').update(scope).update(raw).digest('hex');
-    const result = sqliteStore.resolveIdempotency({ key, method, path: requestPath, bodyHash });
-    if ('conflict' in result) {
-      send(res, 409, { error: 'Idempotency-Key already used with a different request' });
-      return;
-    }
-    if ('replay' in result) {
-      send(res, result.replay.status, parseJson(result.replay.responseJson), 'application/json', { 'x-idempotent-replay': 'true' });
-      return;
-    }
-    return handleDomainApi({ ...options, readBody: async () => raw.toString('utf8'), idempotency: result.write });
+    // Drain every upload immediately. Even a failed upload must wait its turn before releasing the key.
+    const body = readRawBody(req, target ? MAX_BODY : MAX_REPLAY_BODY);
+    const ready = Promise.allSettled([inflightIdempotency.get(key), body]);
+    const execute = async () => {
+      const raw = await body;
+      const request = target ? { ...target, raw } : parseReplayRequest(raw);
+      if (!request || !eligibleForIdempotency(request.method, request.path)) {
+        send(res, 400, { error: 'Invalid replay request body' });
+        return;
+      }
+      if (request.raw.length > MAX_BODY) {
+        throw new PayloadTooLargeError(MAX_BODY);
+      }
+      const { method, path: requestPath } = request;
+      const bodyHash = computeIdempotencyHash(req, method, requestPath, request.raw);
+      const result = sqliteStore.resolveIdempotency({ key, method, path: requestPath, bodyHash });
+      if ('write' in result) {
+        if (target) {
+          await target.write(raw, result.write);
+        } else {
+          send(res, 404, { error: 'Idempotency-Key receipt not found', code: 'idempotency_miss' });
+        }
+        return;
+      }
+      syncStoreFromDisk();
+      if ('conflict' in result) {
+        send(res, 409, { error: new IdempotencyConflictError().message });
+      } else {
+        send(res, result.replay.status, result.replay.responseJson, 'application/json', { 'x-idempotent-replay': 'true' });
+      }
+    };
+    const slot = ready.then(execute).finally(() => {
+      if (inflightIdempotency.get(key) === slot) {
+        inflightIdempotency.delete(key);
+      }
+    });
+    inflightIdempotency.set(key, slot);
+    return slot;
   }
+
+  /** @type {typeof authRoutes} */
+  const publicRoutes = { '/api/config': handleConfig, '/api/auth': handleAuth, '/api/webhooks/github': handleGitHubWebhook };
 
   /** @param {IncomingMessage} req @param {ServerResponse} res @param {URL} url @returns {Promise<void>} */
   async function api(req, res, url) {
-    if (url.pathname === '/api/config') {
-      handleConfig(req, res);
-      return;
+    const readBlob = url.pathname.startsWith('/api/blobs/') && (req.method === 'GET' || req.method === 'HEAD');
+    /** @type {typeof authRoutes[string] | undefined} */
+    const publicHandler = readBlob ? handleBlobRead : publicRoutes[url.pathname];
+    if (!publicHandler) {
+      if (!authorized(req)) {
+        send(res, 401, { error: 'unauthorized' });
+        return;
+      }
+      setBlobCookieHeader(res);
     }
-    if (url.pathname === '/api/auth') {
-      await handleAuth(req, res);
-      return;
-    }
-    if (url.pathname.startsWith('/api/blobs/') && (req.method === 'GET' || req.method === 'HEAD')) {
-      handleBlobRead(req, res, url);
-      return;
-    }
-    if (url.pathname === '/api/webhooks/github') {
-      await handleGitHubWebhook(req, res);
-      return;
-    }
-    if (!authorized(req)) {
-      send(res, 401, { error: 'unauthorized' });
-      return;
-    }
-    setBlobCookieHeader(res);
-    const handler = authRoutes[`${req.method ?? ''} ${url.pathname}`];
-    if (handler) {
-      await handler(req, res, url);
-      return;
-    }
-    await domainRequest(req, res, url);
+    const handler = publicHandler ?? authRoutes[`${req.method ?? ''} ${url.pathname}`];
+    await (handler ?? domainRequest)(req, res, url);
   }
 
   /** @param {ServerResponse} res @param {URL} url @returns {void} */
@@ -1102,10 +1113,16 @@ export function startServer({
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (url.pathname.startsWith('/api/')) {
         api(req, res, url).catch((/** @type {unknown} */ err) => {
+          if (err instanceof StaleRevisionError) {
+            send(res, 409, { error: err.message });
+            return;
+          }
+          if (err instanceof PayloadTooLargeError && !res.headersSent && !res.destroyed) {
+            sendPayloadTooLarge(req, res, err.message);
+            return;
+          }
           console.error(err);
-          if (isPayloadTooLarge(err) && !res.headersSent && !res.destroyed) {
-            sendPayloadTooLarge(req, res, `Body exceeds ${formatByteLimit(MAX_BODY)} limit`);
-          } else if (!res.headersSent && !res.destroyed) {
+          if (!res.headersSent && !res.destroyed) {
             send(res, 500, { error: 'internal' });
           } else if (!res.destroyed) {
             res.destroy(err instanceof Error ? err : undefined);

@@ -1,4 +1,4 @@
-import { asRecord, errorMessage, errorStatus, isOutcomeUnknown, str } from '../../cli/json.js';
+import { asRecord, errorMessage, errorPayload, errorStatus, isOutcomeUnknown, optStr, str } from '../../cli/json.js';
 import { isClosedStatus } from '../../src/core/constants.js';
 import { buildErrorResult, executeGr8rAction, formatPageBadge, parseToolArgs, selectCandidateRows, truncateHeadPure } from '../gr8r-action-core.js';
 import {
@@ -39,7 +39,7 @@ import { FetchGr8rClient } from './http-client.js';
  *   page?: { offset: number; shownLines: number; totalLines: number }; truncated?: boolean; nextOffset?: number;
  * }} DisplayDetails
  * @typedef {{ output: Array<{type: 'text'; text: string}>; details: DisplayDetails; structuredOutput?: Details & {text: string; nextOffset?: number}; isError?: boolean }} Receipt
- * @typedef {{ action: string; agent: string | null; apiBase: string; idempotencyKey: string; operationId: number; conversationId: number; recoverable?: boolean; serverIdempotent?: boolean; dispatchedAt: number }} Intent
+ * @typedef {{ action: string; agent: string | null; apiBase: string; idempotencyKey: string; operationId: number; conversationId: number; recoverable?: boolean; serverIdempotent?: boolean }} Intent
  * @typedef {{ args: ActionArgs; api: ExecutionApi; context: CallContext; client: FetchGr8rClient; sessionDoc: SessionDoc }} Invocation
  */
 
@@ -47,8 +47,6 @@ export const GR8R_DURABLE_EXTENSION_NAME = 'fitchmultz.gr8r';
 export const GR8R_SESSION_DOC_NAME = 'fitchmultz.gr8r.session';
 export const GR8R_SECTION_KEY = 'gr8r';
 
-// The server protects receipts from count-based pruning for at least 24 hours.
-const RECOVERY_WINDOW_MS = 23 * 60 * 60 * 1000;
 const encoder = new TextEncoder();
 
 /** @param {DurablePrimitives} primitives @returns {SessionDoc} */
@@ -116,7 +114,7 @@ async function recordIntent({ api, client, args, context }, sessionId) {
   // Task and conversation IDs are local to one Durable store.
   const scope = /^[a-zA-Z0-9_-]{1,128}$/.test(sessionId) ? sessionId : globalThis.crypto.randomUUID();
   const recoverable = args.action !== 'subtask_done';
-  const serverIdempotent = recoverable && (await client.supportsIdempotencyKeys(context.abortSignal));
+  const serverIdempotent = recoverable && (await client.supportsIdempotencyReplayOnly(context.abortSignal));
   return api.memo(
     'gr8r.intent',
     {
@@ -128,7 +126,6 @@ async function recordIntent({ api, client, args, context }, sessionId) {
       idempotencyKey: `gr8r-durable-${scope}-${api.conversationId}-${api.taskId}`,
       recoverable,
       serverIdempotent,
-      dispatchedAt: Date.now(),
     },
     context,
   );
@@ -136,16 +133,13 @@ async function recordIntent({ api, client, args, context }, sessionId) {
 
 /** @param {Intent} intent @param {Invocation} call */
 async function canRecover(intent, { args, client, context }) {
-  const age = Date.now() - intent.dispatchedAt;
   return (
     intent.recoverable === true &&
     intent.serverIdempotent === true &&
     intent.apiBase === client.apiBase &&
     intent.agent === client.agent &&
     intent.action === args.action &&
-    age >= 0 &&
-    age < RECOVERY_WINDOW_MS &&
-    (await client.supportsIdempotencyKeys(context.abortSignal))
+    (await client.supportsIdempotencyReplayOnly(context.abortSignal))
   );
 }
 
@@ -161,6 +155,11 @@ function verificationActions(action) {
   }
 }
 
+/** @param {unknown} error */
+function isIdempotencyMiss(error) {
+  return errorStatus(error) === 404 && optStr(asRecord(errorPayload(error)), 'code') === 'idempotency_miss';
+}
+
 /** @param {Intent} intent @param {string} [currentApiBase] @param {unknown} [error] @param {Details} [completed] */
 function uncertain({ action, operationId, apiBase, idempotencyKey }, currentApiBase, error, completed) {
   let guidance = `Inspect ${apiBase}`;
@@ -168,6 +167,8 @@ function uncertain({ action, operationId, apiBase, idempotencyKey }, currentApiB
     guidance = `The current endpoint configuration is invalid: ${short(errorMessage(error))} Restore or use ${apiBase} and verify state there`;
   } else if (currentApiBase !== undefined && currentApiBase !== apiBase) {
     guidance = `The configured endpoint changed from ${apiBase} to ${currentApiBase}. Inspect ${apiBase}`;
+  } else if (isIdempotencyMiss(error)) {
+    guidance = `Server has no stored receipt for this operation (it may not have reached the server or the receipt was pruned).\nInspect ${apiBase}`;
   } else if (error !== undefined) {
     guidance = `Could not confirm the original write: ${short(errorMessage(error))}\nInspect ${apiBase}`;
   }
@@ -298,7 +299,8 @@ async function runAction(call, details, intent, recovering = false) {
   let receipt;
   try {
     const actionArgs = args.action === 'inbox' ? { ...args, limit: args.limit ?? PAGE_SIZE } : args;
-    const result = await executeGr8rAction(actionArgs, client, record, intent ? { idempotencyKey: intent.idempotencyKey } : undefined);
+    const writeOptions = intent ? { idempotencyKey: intent.idempotencyKey, ...(recovering ? { replayOnly: true } : {}) } : undefined;
+    const result = await executeGr8rAction(actionArgs, client, record, writeOptions);
     receipt = renderResult(result, args, details);
   } catch (error) {
     context.abortSignal?.throwIfAborted();

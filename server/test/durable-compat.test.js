@@ -4,9 +4,11 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { asRecord, isOutcomeUnknown, parseJson, rec, recs, str } from '../../cli/json.js';
 import { FetchGr8rClient, GR8R_SECTION_KEY, createGr8rDurableExtension, createGr8rDurableExtensionWithPrimitives } from '../../extensions/durable/index.js';
+import { executeGr8rAction } from '../../extensions/gr8r-action-core.js';
 import { startServer } from '../server.js';
 
 /** @import { TestContext } from 'node:test' */
@@ -269,16 +271,31 @@ async function untilClose(signal) {
 }
 
 /**
+ * @typedef {'read' | 'receipt' | 'intent' | 'dropped' | 'legacy' | 'upgraded' | 'downgraded' | 'keys-only' | 'keys-only-downgraded' | 'never-reached' | 'probe-failure'} RestartPhase
+ */
+
+/** @param {RestartPhase} phase @param {boolean} recovering */
+function configOverride(phase, recovering) {
+  if (phase === 'legacy' || (phase === 'upgraded' && !recovering) || (phase === 'downgraded' && recovering)) {
+    return { authRequired: true };
+  }
+  if (phase === 'keys-only' || (phase === 'keys-only-downgraded' && recovering)) {
+    return { authRequired: true, idempotencyKeys: true };
+  }
+  return;
+}
+
+/**
  * Stop at a real scheduling boundary. Harness.close aborts the blocked invocation without settling it;
  * the next open has only SQLite and the server to recover from.
  * @param {Workspace} fixture
- * @param {'read' | 'receipt' | 'intent' | 'dropped' | 'legacy' | 'upgraded' | 'downgraded' | 'probe-failure'} phase
+ * @param {RestartPhase} phase
  * @param {() => void} [beforeResume]
  */
 async function restart(fixture, phase, beforeResume) {
   /** @type {PromiseWithResolvers<void>} */
   const reached = Promise.withResolvers();
-  /** @type {Array<{key: string | null; task: unknown; replay: string | null}>} */
+  /** @type {Array<{pathname: string; key: string | null; status: number; task: unknown; replay: string | null; payload: Record<string, unknown> | undefined}>} */
   const writes = [];
   /** @type {ToolExecutionResult[]} */
   const results = [];
@@ -286,37 +303,69 @@ async function restart(fixture, phase, beforeResume) {
   let recovering = false;
   let recoveryRequests = 0;
   let hasReceipt = false;
-  const legacy = () => phase === 'legacy' || (phase === 'upgraded' && !recovering) || (phase === 'downgraded' && recovering);
-  /** @type {typeof globalThis.fetch} */
-  const transport = async (input, init) => {
+  /** @param {string} pathname @param {Headers} reqHeaders @param {number} status @param {unknown} task @param {string | null} replay @param {unknown} [body] */
+  const pushWrite = (pathname, reqHeaders, status, task, replay, body) => {
+    const payload = typeof body === 'string' && body !== '' ? asRecord(parseJson(body)) : undefined;
+    writes.push({
+      pathname,
+      key: reqHeaders.get('idempotency-key'),
+      status,
+      task,
+      replay,
+      payload,
+    });
+  };
+  /** @param {AbortSignal | null | undefined} signal */
+  const pauseBeforeClose = async signal => {
+    reached.resolve();
+    await untilClose(signal);
+    signal?.throwIfAborted();
+  };
+  /** @param {string} pathname @param {Response} response @param {Parameters<typeof fetch>[1]} init */
+  const handleWriteResponse = async (pathname, response, init) => {
+    const task = rec(asRecord(parseJson(await response.clone().text())), 'task');
+    pushWrite(pathname, new Headers(init?.headers), response.status, task.key, response.headers.get('x-idempotent-replay'), init?.body);
+    if (recovering) {
+      return;
+    }
+    if (phase === 'dropped') {
+      await response.body?.cancel();
+      throw new Error('Connection closed before the response arrived');
+    }
+    if (phase !== 'receipt') {
+      await pauseBeforeClose(init?.signal);
+    }
+  };
+  /** @param {Parameters<typeof fetch>[0]} input @param {Parameters<typeof fetch>[1]} init */
+  const beforeFetch = async (input, init) => {
+    const url = inputUrl(input);
     if (recovering) {
       recoveryRequests += 1;
-      if (phase === 'probe-failure' && typeof input === 'string' && input.endsWith('/config')) {
+      if (phase === 'probe-failure' && url.endsWith('/config')) {
         throw new Error('Connection lost during recovery probe');
       }
+      return;
     }
+    if (phase === 'never-reached' && url.endsWith('/api/tasks') && init?.method === 'POST') {
+      pushWrite('/api/tasks', new Headers(init.headers), 0, undefined, null, init.body);
+      await pauseBeforeClose(init.signal);
+    }
+  };
+  /** @type {typeof globalThis.fetch} */
+  const transport = async (input, init) => {
+    await beforeFetch(input, init);
     const response = await fetch(input, init);
     const { pathname } = new URL(response.url);
-    if (pathname === '/api/config' && legacy()) {
+    const override = pathname === '/api/config' ? configOverride(phase, recovering) : undefined;
+    if (override) {
       await response.body?.cancel();
-      return Response.json({ authRequired: true });
+      return Response.json(override);
     }
     if (pathname === '/api/tasks' && init?.method === 'GET') {
       reads += 1;
     }
-    if (pathname === '/api/tasks' && init?.method === 'POST') {
-      const key = new Headers(init.headers).get('idempotency-key');
-      const task = rec(asRecord(parseJson(await response.clone().text())), 'task');
-      writes.push({ key, task: task.key, replay: response.headers.get('x-idempotent-replay') });
-      if (phase === 'dropped' && !recovering) {
-        await response.body?.cancel();
-        throw new Error('Connection closed before the response arrived');
-      }
-      if (phase !== 'receipt' && !recovering) {
-        reached.resolve();
-        await untilClose(init.signal);
-        init.signal?.throwIfAborted();
-      }
+    if ((pathname === '/api/tasks' || pathname === '/api/idempotency/replay') && init?.method === 'POST') {
+      await handleWriteResponse(pathname, response, init);
     }
     return response;
   };
@@ -393,7 +442,11 @@ await test('an interrupted keyed write recovers the original server receipt and 
   assert.equal(writes.length, 2);
   assert.ok(typeof writes[0]?.key === 'string');
   assert.match(writes[0].key, /^gr8r-durable-[\x21-\x7e]+$/u);
-  assert.equal(writes[1]?.key, writes[0].key);
+  assert.equal(writes[0].pathname, '/api/tasks');
+  assert.equal(writes[1]?.pathname, '/api/idempotency/replay');
+  assert.equal(writes[1].key, writes[0].key);
+  assert.equal(writes[1].payload?.method, 'POST');
+  assert.equal(writes[1].payload.path, '/api/tasks');
   assert.equal(writes[1].replay, 'true');
   assert.equal(writes[0].task, 'AA-201');
   assert.deepEqual(result.details.keys, [writes[0].task]);
@@ -419,7 +472,9 @@ await test('idempotency probes distinguish unsupported servers from aborts and t
     fetch: () => Promise.resolve(new Response('Unavailable', { status: 503 })),
   });
   await assert.rejects(client.supportsIdempotencyKeys(AbortSignal.abort()), { name: 'AbortError' });
+  await assert.rejects(client.supportsIdempotencyReplayOnly(AbortSignal.abort()), { name: 'AbortError' });
   await assert.rejects(client.supportsIdempotencyKeys(), /503/u);
+  await assert.rejects(client.supportsIdempotencyReplayOnly(), /503/u);
   for (const status of [200, 404, 405]) {
     const legacy = new FetchGr8rClient({
       url: 'https://example.invalid',
@@ -427,7 +482,29 @@ await test('idempotency probes distinguish unsupported servers from aborts and t
       fetch: () => Promise.resolve(Response.json({}, { status })),
     });
     assert.equal(await legacy.supportsIdempotencyKeys(), false);
+    assert.equal(await legacy.supportsIdempotencyReplayOnly(), false);
   }
+  const keysOnly = new FetchGr8rClient({
+    url: 'https://example.invalid',
+    env: {},
+    fetch: () => Promise.resolve(Response.json({ idempotencyKeys: true })),
+  });
+  assert.equal(await keysOnly.supportsIdempotencyKeys(), true);
+  assert.equal(await keysOnly.supportsIdempotencyReplayOnly(), false);
+  const replayOnlyWithoutKeys = new FetchGr8rClient({
+    url: 'https://example.invalid',
+    env: {},
+    fetch: () => Promise.resolve(Response.json({ idempotencyReplayOnly: true })),
+  });
+  assert.equal(await replayOnlyWithoutKeys.supportsIdempotencyKeys(), false);
+  assert.equal(await replayOnlyWithoutKeys.supportsIdempotencyReplayOnly(), false);
+  const full = new FetchGr8rClient({
+    url: 'https://example.invalid',
+    env: {},
+    fetch: () => Promise.resolve(Response.json({ idempotencyKeys: true, idempotencyReplayOnly: true })),
+  });
+  assert.equal(await full.supportsIdempotencyKeys(), true);
+  assert.equal(await full.supportsIdempotencyReplayOnly(), true);
 });
 
 await test('a lost subtask response preserves only the confirmed prefix in the receipt and session', async t => {
@@ -461,15 +538,16 @@ await test('a lost subtask response preserves only the confirmed prefix in the r
   assert.match(await prompt(harness, root), /AA-201.*Release/u);
 });
 
-for (const mode of /** @type {const} */ (['legacy', 'upgraded', 'downgraded'])) {
-  await test('an interrupted write needs idempotency support at both dispatch and recovery: ' + mode, async t => {
+for (const mode of /** @type {const} */ (['legacy', 'upgraded', 'downgraded', 'keys-only', 'keys-only-downgraded'])) {
+  await test('an interrupted write needs replay-only idempotency support at both dispatch and recovery: ' + mode, async t => {
     const fixture = await workspace(t);
-    const { result, writes } = await restart(fixture, mode);
+    const { result, writes, hasReceipt } = await restart(fixture, mode);
     assert.equal(writes.length, 1);
     assert.equal(result.isError, true);
     assert.equal(result.details.status, 'uncertain');
     assert.equal(result.details.outcomeUnknown, true);
     assert.equal(result.details.idempotencyKey, writes[0]?.key);
+    assert.equal(hasReceipt, false);
     assert.ok(result.text.includes(`Inspect ${fixture.client.apiBase}`));
     assert.match(result.text, /outcome is uncertain.*gr8r action "search" or "tasks" before retrying/u);
   });
@@ -513,15 +591,129 @@ await test('rejected recovery credentials cannot turn a committed write into a n
   assert.equal(hasReceipt, false);
 });
 
-await test('an interrupted write outside the guaranteed recovery window is not sent again', async t => {
-  const { result, writes, recoveryRequests } = await restart(await workspace(t), 'intent', () => {
+await test('an interrupted keyed write still recovers via replay-only after multi-day idle downtime', async t => {
+  const fixture = await workspace(t);
+  const { result, writes, hasReceipt } = await restart(fixture, 'intent', () => {
     const now = Date.now;
-    t.mock.method(Date, 'now', () => now() + 23 * 60 * 60 * 1000);
+    t.mock.method(Date, 'now', () => now() + 14 * 24 * 60 * 60 * 1000);
   });
-  assert.equal(writes.length, 1);
-  assert.equal(recoveryRequests, 0);
-  assert.equal(result.isError, true);
-  assert.equal(result.details.status, 'uncertain');
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0]?.pathname, '/api/tasks');
+  assert.equal(writes[1]?.pathname, '/api/idempotency/replay');
+  assert.equal(writes[1].key, writes[0].key);
+  assert.equal(writes[1].replay, 'true');
+  assert.equal(result.isError, false, result.text);
+  assert.equal(hasReceipt, true);
+  assert.deepEqual(result.details.keys, ['AA-201']);
+  assert.deepEqual(
+    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task.key),
+    ['AA-201'],
+  );
+});
+
+await test('an interrupted write fails closed without duplicating when replay-only receives 404 idempotency_miss', async t => {
+  const evictedFixture = await workspace(t);
+  const evicted = await restart(evictedFixture, 'intent', () => {
+    const db = new DatabaseSync(join(evictedFixture.directory, 'state.sqlite'));
+    try {
+      db.exec('DELETE FROM idempotency_keys');
+    } finally {
+      db.close();
+    }
+  });
+  assert.equal(evicted.writes.length, 2);
+  assert.equal(evicted.writes[0]?.pathname, '/api/tasks');
+  assert.equal(evicted.writes[1]?.pathname, '/api/idempotency/replay');
+  assert.equal(evicted.writes[1].key, evicted.writes[0].key);
+  assert.equal(evicted.writes[1].status, 404);
+  assert.equal(evicted.writes[1].replay, null);
+  assert.equal(evicted.result.isError, true);
+  assert.equal(evicted.result.details.status, 'uncertain');
+  assert.equal(evicted.result.details.outcomeUnknown, true);
+  assert.equal(evicted.hasReceipt, false);
+  assert.match(evicted.result.text, /no stored receipt/iu);
+  assert.ok(evicted.result.text.includes(`Inspect ${evictedFixture.client.apiBase}`));
+  assert.deepEqual(
+    recs(await evictedFixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task.key),
+    ['AA-201'],
+  );
+
+  const neverReachedFixture = await workspace(t);
+  const neverReached = await restart(neverReachedFixture, 'never-reached');
+  assert.equal(neverReached.writes.length, 2);
+  assert.equal(neverReached.writes[0]?.pathname, '/api/tasks');
+  assert.equal(neverReached.writes[0].status, 0);
+  assert.equal(neverReached.writes[1]?.pathname, '/api/idempotency/replay');
+  assert.equal(neverReached.writes[1].key, neverReached.writes[0].key);
+  assert.equal(neverReached.writes[1].status, 404);
+  assert.equal(neverReached.writes[1].replay, null);
+  assert.equal(neverReached.result.isError, true);
+  assert.equal(neverReached.result.details.status, 'uncertain');
+  assert.equal(neverReached.result.details.outcomeUnknown, true);
+  assert.equal(neverReached.hasReceipt, false);
+  assert.match(neverReached.result.text, /no stored receipt/iu);
+  assert.deepEqual(recs(await neverReachedFixture.client.request('GET', '/tasks?project=AA'), 'tasks'), []);
+});
+
+/** @param {Parameters<typeof fetch>[0]} input */
+function inputUrl(input) {
+  if (typeof input === 'string') {
+    return input;
+  }
+  return input instanceof URL ? input.href : input.url;
+}
+
+await test('FetchGr8rClient.taskViews aborts sibling fetches on failure and reports the first error in argument order', async () => {
+  /** @type {Map<string, PromiseWithResolvers<Response>>} */
+  const pending = new Map();
+  /** @type {PromiseWithResolvers<void>} */
+  const hangAborted = Promise.withResolvers();
+  /** @type {string[]} */
+  const requested = [];
+  const client = new FetchGr8rClient({
+    url: 'https://example.invalid',
+    token: 'test',
+    env: {},
+    fetch: (input, init) => {
+      const key = inputUrl(input).split('/').at(-1) ?? '';
+      requested.push(key);
+      if (key === 'hang') {
+        return new Promise((_resolve, reject) => {
+          const signal = init?.signal;
+          const abort = () => {
+            hangAborted.resolve();
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          if (signal?.aborted === true) {
+            abort();
+            return;
+          }
+          signal?.addEventListener('abort', abort, { once: true });
+        });
+      }
+      /** @type {PromiseWithResolvers<Response>} */
+      const deferred = Promise.withResolvers();
+      pending.set(key, deferred);
+      if (pending.has('a') && pending.has('b')) {
+        pending.get('b')?.resolve(Response.json({ rev: 2 }));
+        pending.get('a')?.resolve(Response.json({ rev: 1 }));
+        pending.clear();
+      }
+      if (pending.has('first') && pending.has('second') && requested.includes('hang')) {
+        pending.get('second')?.resolve(Response.json({ error: 'second' }, { status: 404 }));
+        pending.get('first')?.resolve(Response.json({ error: 'first' }, { status: 404 }));
+      }
+      return deferred.promise;
+    },
+  });
+
+  assert.deepEqual(await client.taskViews(['a', 'b']), [{ rev: 1 }, { rev: 2 }]);
+  await assert.rejects(client.taskViews(['first', 'second', 'hang', '\ud800', 'fifth', 'sixth', 'batch2']), {
+    status: 404,
+    message: 'first',
+  });
+  await hangAborted.promise;
+  assert.equal(requested.includes('batch2'), false);
 });
 
 await test('after an endpoint change, interrupted writes direct verification to the original workspace', async t => {
@@ -709,6 +901,220 @@ await test('fetch rejects 307/308 redirects on both discovery and writes before 
 
   const client = new FetchGr8rClient({ url: `http://127.0.0.1:${redirectAddr.port}`, token: 'secret', env: {} });
   await assert.rejects(client.supportsIdempotencyKeys());
+  await assert.rejects(client.supportsIdempotencyReplayOnly());
   await assert.rejects(client.request('POST', '/tasks', { project: 'AA', title: 'Redirected write' }), error => isOutcomeUnknown(error));
   assert.equal(targetHits, 0);
+});
+
+await test('a rolled-back keys-only server with the same valid token fails closed on POST /api/idempotency/replay with 0 duplicate writes', async t => {
+  const fixture = await workspace(t);
+  /** @type {PromiseWithResolvers<void>} */
+  const reached = Promise.withResolvers();
+  let recovering = false;
+  let recoveryReplayCalls = 0;
+  let recoveryTaskPostCalls = 0;
+  let hasReceipt = false;
+
+  /** @type {typeof globalThis.fetch} */
+  const transport = async (input, init) => {
+    const { pathname } = new URL(inputUrl(input));
+    if (recovering && pathname === '/api/idempotency/replay' && init?.method === 'POST') {
+      recoveryReplayCalls += 1;
+      // Rolled-back keys-only server with the exact same valid token has no /api/idempotency/replay route.
+      return Response.json({ error: 'not found' }, { status: 404 });
+    }
+    if (recovering && pathname === '/api/tasks' && init?.method === 'POST') {
+      recoveryTaskPostCalls += 1;
+    }
+    const response = await fetch(input, init);
+    if (!recovering && pathname === '/api/tasks' && init?.method === 'POST') {
+      reached.resolve();
+      await untilClose(init.signal);
+      init.signal?.throwIfAborted();
+    }
+    return response;
+  };
+
+  const install = () => {
+    const extension = createGr8rDurableExtension({ ...fixture.options, fetch: transport });
+    const tool = extension.tools?.[0];
+    assert.ok(tool);
+    /** @type {Extension} */
+    const instrumented = {
+      ...extension,
+      tools: [
+        {
+          ...tool,
+          async execute(args, api, ctx) {
+            const result = await tool.execute(args, api, ctx);
+            if (recovering) {
+              hasReceipt = (await api.memo('gr8r.receipt', ctx)) !== undefined;
+            }
+            return result;
+          },
+        },
+      ],
+    };
+    return instrumented;
+  };
+
+  const first = await fixture.open(install());
+  const submission = await fixture.submit(first.root, { action: 'task_create', project: 'AA', title: 'Same-token rollback' });
+  await Promise.race([reached.promise, submission.wait(context).then(() => assert.fail('Tool settled before interruption'))]);
+  await first.harness.close(context);
+
+  const db = new DatabaseSync(join(fixture.directory, 'state.sqlite'));
+  try {
+    db.exec('DELETE FROM idempotency_keys');
+  } finally {
+    db.close();
+  }
+
+  recovering = true;
+  const second = await fixture.open(install());
+  const resumed = await second.harness.submission(submission.id, context);
+  assert.ok(resumed);
+  assert.equal((await resumed.wait(context)).status, 'done');
+  const result = await lastToolResult(second.root);
+  assert.equal(recoveryReplayCalls, 1);
+  assert.equal(recoveryTaskPostCalls, 0);
+  assert.equal(result.isError, true);
+  assert.equal(result.details.status, 'uncertain');
+  assert.equal(result.details.outcomeUnknown, true);
+  assert.equal(hasReceipt, false);
+  assert.deepEqual(
+    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task.key),
+    ['AA-201'],
+  );
+});
+
+await test('a 401 token refresh never retries POST /api/idempotency/replay when the server rolled back to keys-only', async t => {
+  const fixture = await workspace(t);
+  /** @type {PromiseWithResolvers<void>} */
+  const reached = Promise.withResolvers();
+  let recovering = false;
+  let recoveryConfigCalls = 0;
+  let recoveryReplayCalls = 0;
+  let recoveryTaskPostCalls = 0;
+  let hasReceipt = false;
+
+  /** @type {typeof globalThis.fetch} */
+  const transport = async (input, init) => {
+    const { pathname } = new URL(inputUrl(input));
+    if (pathname === '/api/config') {
+      if (!recovering) {
+        return Response.json({ token: 'token-1', idempotencyKeys: true, idempotencyReplayOnly: true });
+      }
+      recoveryConfigCalls += 1;
+      if (recoveryConfigCalls === 1) {
+        return Response.json({ token: 'token-1', idempotencyKeys: true, idempotencyReplayOnly: true });
+      }
+      // Server rolled back to keys-only and rotated its token before the 401 refresh.
+      return Response.json({ token: 'token-2', idempotencyKeys: true });
+    }
+    const headers = new Headers(init?.headers);
+    if (recovering && pathname === '/api/idempotency/replay' && init?.method === 'POST') {
+      recoveryReplayCalls += 1;
+      if (headers.get('authorization') === 'Bearer token-1') {
+        return Response.json({ error: 'Token rotated' }, { status: 401 });
+      }
+      return Response.json({ error: 'not found' }, { status: 404 });
+    }
+    if (recovering && pathname === '/api/tasks' && init?.method === 'POST') {
+      recoveryTaskPostCalls += 1;
+    }
+    headers.set('authorization', `Bearer ${fixture.options.token}`);
+    const response = await fetch(input, { ...init, headers });
+    if (!recovering && pathname === '/api/tasks' && init?.method === 'POST') {
+      reached.resolve();
+      await untilClose(init.signal);
+      init.signal?.throwIfAborted();
+    }
+    return response;
+  };
+
+  const install = () => {
+    const extension = createGr8rDurableExtension({ url: fixture.options.url, env: {}, fetch: transport });
+    const tool = extension.tools?.[0];
+    assert.ok(tool);
+    /** @type {Extension} */
+    const instrumented = {
+      ...extension,
+      tools: [
+        {
+          ...tool,
+          async execute(args, api, ctx) {
+            const result = await tool.execute(args, api, ctx);
+            if (recovering) {
+              hasReceipt = (await api.memo('gr8r.receipt', ctx)) !== undefined;
+            }
+            return result;
+          },
+        },
+      ],
+    };
+    return instrumented;
+  };
+
+  const first = await fixture.open(install());
+  const submission = await fixture.submit(first.root, { action: 'task_create', project: 'AA', title: 'Rollback rotation' });
+  await Promise.race([reached.promise, submission.wait(context).then(() => assert.fail('Tool settled before interruption'))]);
+  await first.harness.close(context);
+
+  const db = new DatabaseSync(join(fixture.directory, 'state.sqlite'));
+  try {
+    db.exec('DELETE FROM idempotency_keys');
+  } finally {
+    db.close();
+  }
+
+  recovering = true;
+  const second = await fixture.open(install());
+  const resumed = await second.harness.submission(submission.id, context);
+  assert.ok(resumed);
+  assert.equal((await resumed.wait(context)).status, 'done');
+  const result = await lastToolResult(second.root);
+  assert.equal(recoveryConfigCalls, 2);
+  assert.equal(recoveryReplayCalls, 1);
+  assert.equal(recoveryTaskPostCalls, 0);
+  assert.equal(result.isError, true);
+  assert.equal(result.details.status, 'uncertain');
+  assert.equal(result.details.outcomeUnknown, true);
+  assert.equal(hasReceipt, false);
+  assert.deepEqual(
+    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task.key),
+    ['AA-201'],
+  );
+});
+
+await test('executeGr8rAction rejects replayOnly without an idempotencyKey or on subtask_done before any HTTP request', async () => {
+  let requests = 0;
+  const client = new FetchGr8rClient({
+    url: 'https://example.invalid',
+    token: 'test',
+    env: {},
+    fetch: () => {
+      requests += 1;
+      return Promise.reject(new Error('unexpected HTTP request'));
+    },
+  });
+  await assert.rejects(
+    executeGr8rAction({ action: 'task_create', project: 'AA', title: 'No key' }, client, () => undefined, { replayOnly: true }),
+    { name: 'TypeError', message: /replayOnly requires a non-empty idempotencyKey/u },
+  );
+  await assert.rejects(
+    executeGr8rAction({ action: 'task_create', project: 'AA', title: 'Blank key' }, client, () => undefined, {
+      idempotencyKey: '   ',
+      replayOnly: true,
+    }),
+    { name: 'TypeError', message: /replayOnly requires a non-empty idempotencyKey/u },
+  );
+  await assert.rejects(
+    executeGr8rAction({ action: 'subtask_done', keys: ['AA-201'], all: true }, client, () => undefined, {
+      idempotencyKey: 'idem-subtask-1',
+      replayOnly: true,
+    }),
+    { name: 'Error', message: /subtask_done does not support replay-only recovery/u },
+  );
+  assert.equal(requests, 0);
 });

@@ -1,16 +1,20 @@
 import {
+  DEFAULT_TIMEOUT_MS,
   DEFAULT_URL,
   annotateError,
   assertJsonRecordResponse,
+  buildIdempotencyReplayPayload,
+  fetchTaskViews,
   httpErrorDetail,
+  markTaskSubtasksDone,
   normalizeApiBase,
+  patchTasksBatch,
   resolveSessionAgentIdentity,
-  resolveSubtaskTargetId,
 } from '../../cli/client-helpers.js';
-import { asRecord, errorMessage, errorPayload, optStr, parseJson, rec, recs } from '../../cli/json.js';
+import { asRecord, errorMessage, optStr, parseJson } from '../../cli/json.js';
 
+/** @import { MarkSubtasksDoneOptions, RequestWriteOptions } from '../../cli/client-helpers.js' */
 /** @import { JsonRecord } from '../../cli/json.js' */
-/** @import { MarkSubtasksDoneOptions, RequestWriteOptions } from '../gr8r-action-core.js' */
 /** @import { CallContext } from './index.js' */
 
 /**
@@ -87,6 +91,8 @@ function fetchApiBase(url) {
 export class FetchGr8rClient {
   /** @type {boolean | undefined} */
   #idempotent;
+  /** @type {boolean | undefined} */
+  #idempotentReplayOnly;
   /** @type {string | undefined} */
   #token;
   /** @type {Promise<string> | undefined} */
@@ -115,7 +121,7 @@ export class FetchGr8rClient {
     this.agent = first(options.agent, env.GR8R_AGENT) ?? resolveSessionAgentIdentity({ name, id: options.sessionId }) ?? null;
     this.signal = options.signal;
     this.fetch = options.fetch ?? globalThis.fetch;
-    this.timeoutMs = options.timeoutMs ?? 20_000;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#token = first(options.token, env.GR8R_TOKEN);
   }
 
@@ -160,14 +166,12 @@ export class FetchGr8rClient {
     }
     const config = res.status === 200 ? assertJsonRecordResponse(res, 'GET', `${this.apiBase}/config`) : {};
     this.#idempotent = res.status === 200 && config.idempotencyKeys === true;
+    this.#idempotentReplayOnly = this.#idempotent && config.idempotencyReplayOnly === true;
     return { status: res.status, config };
   }
 
-  /**
-   * @param {AbortSignal} [signal]
-   * @returns {Promise<boolean>}
-   */
-  async supportsIdempotencyKeys(signal = this.signal) {
+  /** @param {AbortSignal | undefined} signal */
+  async #ensureConfig(signal) {
     signal?.throwIfAborted();
     if (this.#idempotent === undefined) {
       const { status, config } = await this.#config(signal);
@@ -176,7 +180,24 @@ export class FetchGr8rClient {
         this.#token ??= token;
       }
     }
+  }
+
+  /**
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<boolean>}
+   */
+  async supportsIdempotencyKeys(signal = this.signal) {
+    await this.#ensureConfig(signal);
     return this.#idempotent === true;
+  }
+
+  /**
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<boolean>}
+   */
+  async supportsIdempotencyReplayOnly(signal = this.signal) {
+    await this.#ensureConfig(signal);
+    return this.#idempotentReplayOnly === true;
   }
 
   /** @param {AbortSignal | undefined} signal */
@@ -221,8 +242,21 @@ export class FetchGr8rClient {
       authorization: `Bearer ${token}`,
       ...(this.agent !== null && this.agent !== '' ? { 'x-gr8r-agent': encodeURIComponent(this.agent) } : {}),
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-      ...(options.idempotencyKey !== undefined ? { 'idempotency-key': options.idempotencyKey } : {}),
+      ...(options.idempotencyKey !== undefined && options.idempotencyKey !== '' ? { 'idempotency-key': options.idempotencyKey } : {}),
     };
+  }
+
+  /** @param {string} method @param {string} apiPath @param {unknown} body @param {RequestWriteOptions} options */
+  #prepareRequest(method, apiPath, body, options) {
+    if (options.replayOnly === true) {
+      return {
+        replayOnly: true,
+        method: 'POST',
+        apiPath: '/idempotency/replay',
+        body: buildIdempotencyReplayPayload(this.apiBase, method, apiPath, body),
+      };
+    }
+    return { replayOnly: false, method, apiPath, body };
   }
 
   /**
@@ -236,41 +270,32 @@ export class FetchGr8rClient {
   async request(method, apiPath, body, signal = this.signal, options = {}) {
     signal?.throwIfAborted();
     const token = this.#token ?? (await this.#refresh(signal));
-    const headers = this.#headers(token, body, options);
-    let res = await this.#send(method, apiPath, headers, body, signal);
+    const prepared = this.#prepareRequest(method, apiPath, body, options);
+    const headers = this.#headers(token, prepared.body, options);
+    let res = await this.#send(prepared.method, prepared.apiPath, headers, prepared.body, signal);
     if (res.status === 401 || res.status === 403) {
       const replacement = await this.#replacement(token, signal);
-      if (replacement !== undefined) {
+      if (replacement !== undefined && (!prepared.replayOnly || this.#idempotentReplayOnly === true)) {
         headers.authorization = `Bearer ${replacement}`;
-        res = await this.#send(method, apiPath, headers, body, signal);
+        res = await this.#send(prepared.method, prepared.apiPath, headers, prepared.body, signal);
       }
     }
     if (res.status < 200 || res.status >= 300) {
       throw annotateError(new Error(httpErrorDetail(res)), {
         status: res.status,
         payload: res.json,
-        ...(method !== 'GET' && res.status >= 500 ? { outcomeUnknown: true } : {}),
+        ...(prepared.method !== 'GET' && res.status >= 500 ? { outcomeUnknown: true } : {}),
       });
     }
-    return assertJsonRecordResponse(res, method, this.apiBase + apiPath);
+    return assertJsonRecordResponse(res, prepared.method, this.apiBase + prepared.apiPath);
   }
 
   /**
    * @param {string[]} refs
    * @returns {Promise<JsonRecord[]>}
    */
-  async taskViews(refs) {
-    const views = [];
-    for (let index = 0; index < refs.length; index += 6) {
-      const batch = await Promise.allSettled(refs.slice(index, index + 6).map(ref => this.request('GET', `/tasks/${encodeURIComponent(ref)}`)));
-      for (const result of batch) {
-        if (result.status === 'rejected') {
-          throw result.reason instanceof Error ? result.reason : new Error(errorMessage(result.reason));
-        }
-        views.push(result.value);
-      }
-    }
-    return views;
+  taskViews(refs) {
+    return fetchTaskViews((method, apiPath, body, signal, options) => this.request(method, apiPath, body, signal, options), refs, this.signal);
   }
 
   /**
@@ -279,26 +304,14 @@ export class FetchGr8rClient {
    * @param {RequestWriteOptions} [options]
    * @returns {AsyncGenerator<JsonRecord, void, undefined>}
    */
-  async *patchTasks(refs, patch, options) {
-    const [ref] = refs;
-    if (refs.length === 1 && ref !== undefined) {
-      yield await this.request('PATCH', `/tasks/${encodeURIComponent(ref)}`, patch, this.signal, options);
-      return;
-    }
-    try {
-      yield* recs(await this.request('PATCH', '/tasks', { refs, patch }, this.signal, options), 'results');
-    } catch (failure) {
-      const payload = asRecord(errorPayload(failure));
-      const { failedRef } = payload;
-      if (failedRef !== undefined) {
-        yield* recs(payload, 'results');
-        if (failure instanceof Error) {
-          const label = typeof failedRef === 'string' || typeof failedRef === 'number' ? String(failedRef) : JSON.stringify(failedRef);
-          failure.message = `Stopped at ${label}: ${failure.message}`;
-        }
-      }
-      throw failure;
-    }
+  patchTasks(refs, patch, options) {
+    return patchTasksBatch(
+      (method, apiPath, body, signal, reqOptions) => this.request(method, apiPath, body, signal, reqOptions),
+      refs,
+      patch,
+      this.signal,
+      options,
+    );
   }
 
   /**
@@ -307,27 +320,7 @@ export class FetchGr8rClient {
    * @param {MarkSubtasksDoneOptions} [options]
    * @returns {Promise<{ rev: unknown; task: JsonRecord; results: JsonRecord[] }>}
    */
-  async markSubtasksDone(ref, targets, options = {}) {
-    const { all = false, onMarked, ...fields } = options;
-    const hasTargets = targets !== undefined && targets.length > 0;
-    if (all === hasTargets) {
-      throw new Error('Pass either subtask targets or all, not both');
-    }
-    const path = `/tasks/${encodeURIComponent(ref)}`;
-    const fetched = await this.request('GET', path);
-    const task = rec(fetched, 'task');
-    const subtasks = recs(task, 'subtasks');
-    const key = optStr(task, 'key') ?? ref;
-    const ids = all
-      ? subtasks.filter(s => s.done !== true && typeof s.id === 'string').map(s => String(s.id))
-      : (targets ?? []).map(target => resolveSubtaskTargetId(subtasks, key, target));
-    const results = [];
-    for (const id of new Set(ids)) {
-      const result = await this.request('PATCH', `${path}/subtasks/${encodeURIComponent(id)}`, { done: true, ...fields });
-      results.push(result);
-      onMarked?.(result);
-    }
-    const last = results.at(-1);
-    return { rev: last ? last.rev : fetched.rev, task: last ? rec(last, 'task') : task, results };
+  markSubtasksDone(ref, targets, options) {
+    return markTaskSubtasksDone((method, apiPath, body, signal, reqOptions) => this.request(method, apiPath, body, signal, reqOptions), ref, targets, options);
   }
 }

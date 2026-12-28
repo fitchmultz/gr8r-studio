@@ -3,13 +3,13 @@
 import { setImmediate } from 'node:timers/promises';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
 import { blobRefCounts, normalizeBlobRef, sanitizeStateBlobs } from './blobs.js';
-import { FEED_PAGE_SIZE, MAX_FEED_PAGE_SIZE, compareFeedRows, liteState } from './store-sqlite.js';
+import { FEED_PAGE_SIZE, IdempotencyConflictError, MAX_FEED_PAGE_SIZE, StaleRevisionError, compareFeedRows, liteState, retryStale } from './store-sqlite.js';
 import { editWorkspace } from './workspace-draft.js';
 import * as domain from '../src/core/domain.js';
 
 /**
  * @import { WorkspaceActivity, WorkspaceComment, WorkspaceData, WorkspaceProject, WorkspaceState, WorkspaceTask } from '../types/fork-domain.js';
- * @import { ChangesResult, CommitState, CommittedSnapshot, IdempotentWrite, StoreSnapshot } from './store-sqlite.js';
+ * @import { ChangesResult, CommitState, CommittedSnapshot, IdempotentWrite, Replay, StoreSnapshot } from './store-sqlite.js';
  */
 
 /**
@@ -33,6 +33,7 @@ import * as domain from '../src/core/domain.js';
  *   keyed: boolean;
  *   readBody: () => Promise<string>;
  *   send: (code: number, body: unknown) => void;
+ *   replyUnchanged: (code: number, body: Body & { rev: number }) => void;
  *   readView: () => ViewSnapshot;
  *   mutationBase: (body: Body, progress?: Body) => StoreSnapshot | null;
  *   replyCommit: (state: WorkspaceState, status: number, format: (snapshot: CommittedSnapshot) => Body) => void;
@@ -272,18 +273,17 @@ function parseJsonBody(raw) {
   if (raw.trim() === '') {
     return {};
   }
+  /** @type {unknown} */
+  let parsed;
   try {
-    const parsed = /** @type {unknown} */ (JSON.parse(raw));
-    if (!isRecord(parsed)) {
-      throw new domain.DomainError('Request body must be a JSON object', 400);
-    }
-    return parsed;
-  } catch (err) {
-    if (err instanceof domain.DomainError) {
-      throw err;
-    }
+    parsed = JSON.parse(raw);
+  } catch {
     throw new domain.DomainError('invalid body', 400);
   }
+  if (!isRecord(parsed)) {
+    throw new domain.DomainError('Request body must be a JSON object', 400);
+  }
+  return parsed;
 }
 
 /** @param {WorkspaceData} d @returns {WorkspaceProject[]} */
@@ -291,20 +291,8 @@ function orderedProjects(d) {
   const projOrder = Array.isArray(d.projOrder) ? d.projOrder : [];
   const projects = Array.isArray(d.projects) ? d.projects : [];
   const orderedIds = new Set(projOrder);
-  /** @type {WorkspaceProject[]} */
-  const list = [];
-  for (const id of projOrder) {
-    const p = domain.findProject(d, id);
-    if (p !== null) {
-      list.push(p);
-    }
-  }
-  for (const p of projects) {
-    if (!orderedIds.has(p.id)) {
-      list.push(p);
-    }
-  }
-  return list;
+  const ordered = projOrder.map(id => domain.findProject(d, id)).filter(p => p !== null);
+  return [...ordered, ...projects.filter(p => !orderedIds.has(p.id))];
 }
 
 /** @param {ApiCtx} ctx @param {number} baseRev @param {number} curRev @param {CommittedSnapshot} committed @param {{ rekeyed: boolean; reconciled: boolean; changed: boolean; droppedFiles: string[] }} result */
@@ -345,7 +333,7 @@ async function handleWorkspacePatch(ctx) {
   const baseRev = typeof body.baseRev === 'number' ? body.baseRev : cur.rev;
   if (domain.isWorkspacePatchEmpty(body.patch)) {
     const merged = baseRev !== cur.rev;
-    ctx.send(200, { rev: cur.rev, merged, ...(merged ? { state: cur.state } : {}) });
+    ctx.replyUnchanged(200, { rev: cur.rev, merged, ...(merged ? { state: cur.state } : {}) });
     return;
   }
   const patchObj = body.patch;
@@ -418,7 +406,7 @@ async function handleGitHubPullRequests(ctx) {
   const rawList = Array.isArray(body.pullRequests) ? body.pullRequests : [body.pullRequest ?? body];
   const cur = ctx.getStore();
   if (rawList.length === 0) {
-    ctx.send(200, { rev: cur.rev, changed: false, updated: [] });
+    ctx.replyUnchanged(200, { rev: cur.rev, changed: false, updated: [] });
     return true;
   }
   if (!cur.state) {
@@ -430,7 +418,7 @@ async function handleGitHubPullRequests(ctx) {
   if (result.changed) {
     ctx.replyCommit(state, 200, ({ rev }) => ({ rev, changed: true, updated }));
   } else {
-    ctx.send(200, { rev: cur.rev, changed: false, updated });
+    ctx.replyUnchanged(200, { rev: cur.rev, changed: false, updated });
   }
   return true;
 }
@@ -782,7 +770,11 @@ function commitBatchGroup(ctx, refs, patch, seen, moved, results) {
     }
     return true;
   } catch (err) {
-    const known = err instanceof domain.DomainError;
+    // Only keyed batches are atomic. Preserve the completed prefix of an unkeyed batch.
+    if (err instanceof IdempotencyConflictError || (ctx.keyed && err instanceof StaleRevisionError)) {
+      throw err;
+    }
+    const known = err instanceof domain.DomainError || err instanceof StaleRevisionError;
     if (!known) {
       console.error(err);
     }
@@ -913,12 +905,8 @@ function handleTaskClaim(ctx, taskRef, action) {
   });
 }
 
-/** @param {ApiCtx} ctx @param {string[]} segments @returns {Promise<boolean>} */
-async function handleTaskSubtasks(ctx, segments) {
-  const taskRef = segments[1];
-  if (taskRef === undefined) {
-    return false;
-  }
+/** @param {ApiCtx} ctx @param {string} taskRef @param {string[]} segments @returns {Promise<boolean>} */
+async function handleTaskSubtasks(ctx, taskRef, segments) {
   if (segments.length === 3 && ctx.method === 'POST') {
     return ctx.replyMutate(201, (data, body) => ({
       subtask: domain.addSubtask(data, taskRef, body, actorOpts(data, body, ctx.req)),
@@ -947,12 +935,8 @@ async function handleTaskSubtasks(ctx, segments) {
   return false;
 }
 
-/** @param {ApiCtx} ctx @param {string[]} segments @returns {Promise<boolean>} */
-async function handleTaskComments(ctx, segments) {
-  const taskRef = segments[1];
-  if (taskRef === undefined) {
-    return false;
-  }
+/** @param {ApiCtx} ctx @param {string} taskRef @param {string[]} segments @returns {Promise<boolean>} */
+async function handleTaskComments(ctx, taskRef, segments) {
   if (segments.length === 3 && ctx.method === 'GET') {
     return ctx.replyGet(({ rev, state }) => ({
       rev,
@@ -1016,18 +1000,15 @@ async function handleTasks(ctx, segments) {
     return false;
   }
   if (segments.length === 2) {
-    if (second === 'claim-next' && ctx.method === 'POST') {
-      return handleClaimNext(ctx);
-    }
-    return handleTaskItem(ctx, second);
+    return second === 'claim-next' && ctx.method === 'POST' ? handleClaimNext(ctx) : handleTaskItem(ctx, second);
   }
   if (segments.length === 3 && (segments[2] === 'claim' || segments[2] === 'release') && ctx.method === 'POST') {
     return handleTaskClaim(ctx, second, segments[2]);
   }
   if (segments[2] === 'subtasks') {
-    return handleTaskSubtasks(ctx, segments);
+    return handleTaskSubtasks(ctx, second, segments);
   }
-  return segments[2] === 'comments' ? handleTaskComments(ctx, segments) : false;
+  return segments[2] === 'comments' ? handleTaskComments(ctx, second, segments) : false;
 }
 
 /** @param {ApiCtx} ctx @param {string[]} segments @returns {true | false} */
@@ -1066,7 +1047,8 @@ const RESOURCE_HANDLERS = {
 async function dispatchRoute(ctx, segments) {
   const head = segments[0];
   const handler = head !== undefined && Object.hasOwn(RESOURCE_HANDLERS, head) ? RESOURCE_HANDLERS[head] : undefined;
-  return handler ? handler(ctx, segments) : false;
+  // Rebuild an atomic draft once from the refreshed snapshot, including the caller's ifRev check.
+  return handler ? retryStale(() => handler(ctx, segments)) : false;
 }
 
 /**
@@ -1081,6 +1063,7 @@ async function dispatchRoute(ctx, segments) {
  *   changesSince: (since: number, rev: number) => ChangesResult;
  *   commitState: CommitState;
  *   idempotency?: IdempotentWrite;
+ *   syncStoreFromDisk?: () => void;
  *   readBody: (req: Req) => Promise<string>;
  *   send: (res: Res, code: number, body: unknown, type?: string, extra?: Record<string, string | number>) => void;
  *   hasBlob?: ((blobId: string) => boolean) | undefined;
@@ -1093,11 +1076,7 @@ export async function handleDomainApi(options) {
   /** @type {string[]} */
   let segments;
   try {
-    segments = url.pathname
-      .slice('/api/'.length)
-      .split('/')
-      .filter(Boolean)
-      .map(s => decodeURIComponent(s));
+    segments = url.pathname.slice('/api/'.length).split('/').filter(Boolean).map(decodeURIComponent);
   } catch {
     send(res, 400, { error: 'bad request' });
     return;
@@ -1121,33 +1100,52 @@ export async function handleDomainApi(options) {
     }
     return cur;
   };
+  /** @param {number} status @param {string | Replay} result */
+  const sendReceipt = (status, result) => {
+    if (typeof result === 'string') {
+      send(res, status, result);
+    } else {
+      send(res, result.replay.status, result.replay.responseJson, 'application/json', { 'x-idempotent-replay': 'true' });
+    }
+  };
+  /** @type {Promise<string> | undefined} */
+  let rawBody;
   /** @type {ApiCtx} */
   const ctx = {
     ...options,
     method: req.method ?? '',
     hasAttachableBlob: options.hasAttachableBlob ?? options.hasBlob,
     keyed: idempotency !== undefined,
-    readBody: () => readBody(req),
-    send: (code, body) => {
-      if (idempotency && code >= 200 && code < 300) {
-        idempotency.save(code, body);
+    readBody: () => {
+      rawBody ??= readBody(req);
+      return rawBody;
+    },
+    send: (code, body) => send(res, code, body),
+    replyUnchanged: (code, body) => {
+      if (idempotency) {
+        sendReceipt(code, idempotency.save(code, body, body.rev, options.syncStoreFromDisk));
+      } else {
+        send(res, code, body);
       }
-      send(res, code, body);
     },
     readView,
     mutationBase,
     replyCommit: (state, status, format) => {
-      send(res, status, idempotency ? idempotency.commit(commitState, state, status, format) : format(commitState(state)));
+      if (idempotency) {
+        sendReceipt(status, idempotency.commit(commitState, state, status, format));
+      } else {
+        send(res, status, format(commitState(state)));
+      }
     },
     replyMutate: async (status, fn) => {
-      const body = parseJsonBody(await readBody(req));
+      const body = parseJsonBody(await ctx.readBody());
       const cur = mutationBase(body);
       if (cur) {
         const { state, result } = editWorkspace(cur.state ?? domain.createDefaultState(), draft => fn(draft.data, body, draft));
         const code = typeof status === 'function' ? status(result) : status;
         if (result.__unchanged === true) {
           delete result.__unchanged;
-          ctx.send(code, { rev: cur.rev, ...result });
+          ctx.replyUnchanged(code, { rev: cur.rev, ...result });
         } else {
           ctx.replyCommit(state, code, ({ rev }) => ({ rev, ...result }));
         }
@@ -1164,7 +1162,10 @@ export async function handleDomainApi(options) {
       ctx.send(404, { error: 'not found' });
     }
   } catch (err) {
-    if (err instanceof domain.DomainError) {
+    if (err instanceof IdempotencyConflictError) {
+      options.syncStoreFromDisk?.();
+    }
+    if (err instanceof domain.DomainError || err instanceof StaleRevisionError) {
       ctx.send(err.status !== 0 ? err.status : 400, { error: err.message });
       return;
     }

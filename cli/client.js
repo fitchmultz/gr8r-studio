@@ -9,17 +9,22 @@ import { writeFileAtomic } from '../server/atomic-file.js';
 import {
   annotateError,
   assertJsonRecordResponse,
+  buildIdempotencyReplayPayload,
+  DEFAULT_TIMEOUT_MS,
   DEFAULT_URL,
+  fetchTaskViews,
   httpErrorDetail,
+  markTaskSubtasksDone,
   normalizeApiBase,
   normalizeTaskStatus,
   nullableOpt,
+  patchTasksBatch,
   resolveSessionAgentIdentity,
   resolveSubtaskTargetId,
   TASK_STATUS_ALIASES,
   taskReceiptOptions,
 } from './client-helpers.js';
-import { asRecord, errorCode, errorMessage, errorPayload, isOutcomeUnknown, isRecord, optStr, parseJson, rec, recs } from './json.js';
+import { asRecord, errorCode, errorMessage, isOutcomeUnknown, isRecord, optStr, parseJson } from './json.js';
 import { Gr8rTransports } from './transports.js';
 
 export {
@@ -38,7 +43,9 @@ export {
 
 /**
  * @typedef {import('./client-helpers.js').Gr8rError} Gr8rError
+ * @typedef {import('./client-helpers.js').MarkSubtasksDoneOptions} MarkSubtasksDoneOptions
  * @typedef {import('./client-helpers.js').ReceiptInput} ReceiptInput
+ * @typedef {import('./client-helpers.js').RequestWriteOptions} RequestWriteOptions
  * @typedef {import('./json.js').JsonRecord} JsonRecord
  * @typedef {import('./transports.js').TransportAuthState} TransportAuthState
  * @typedef {import('./transports.js').TransportRoute} TransportRoute
@@ -64,9 +71,6 @@ export {
  *   json: unknown;
  * }} RawHttpResponse
  * @typedef {{
- *   idempotencyKey?: string | undefined;
- * }} RequestWriteOptions
- * @typedef {{
  *   url?: string | undefined;
  *   token?: string | undefined;
  *   proxy?: string | undefined;
@@ -81,15 +85,6 @@ export {
  *   file?: string | undefined;
  *   id?: string | undefined;
  * }} SessionAgentHints
- * @typedef {{
- *   all?: boolean | undefined;
- *   onMarked?: ((result: JsonRecord) => void) | undefined;
- *   done?: boolean | undefined;
- *   title?: string | undefined;
- *   note?: string | undefined;
- *   due?: string | null | undefined;
- *   assignee?: string | null | undefined;
- * }} MarkSubtasksDoneOptions
  */
 
 const TAILSCALE_PROXY = 'http://127.0.0.1:1055';
@@ -217,7 +212,7 @@ function toPayloadBuffer(body) {
  * @returns {Promise<RawHttpResponse>}
  */
 function rawHttpRequest(targetUrl, options = {}) {
-  const { method = 'GET', headers = {}, body, agent, timeoutMs = 20000, signal } = options;
+  const { method = 'GET', headers = {}, body, agent, timeoutMs = DEFAULT_TIMEOUT_MS, signal } = options;
   const u = new URL(targetUrl);
   const isHttps = u.protocol === 'https:';
   const payload = toPayloadBuffer(body);
@@ -739,52 +734,31 @@ export class Gr8rClient {
    */
   async request(method, apiPath, body, signal = this.signal, options) {
     const idempotencyKey = options?.idempotencyKey;
+    const replayOnly = options?.replayOnly === true;
+    const reqMethod = replayOnly ? 'POST' : method;
+    const reqPath = replayOnly ? '/idempotency/replay' : apiPath;
+    const reqBody = replayOnly ? buildIdempotencyReplayPayload(this.apiBase, method, apiPath, body) : body;
     const res = await this.authorizedRequest(
-      apiPath,
+      reqPath,
       {
-        method,
+        method: reqMethod,
         headers: {
-          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...(reqBody !== undefined ? { 'content-type': 'application/json' } : {}),
           ...(idempotencyKey !== undefined && idempotencyKey !== '' ? { 'idempotency-key': idempotencyKey } : {}),
         },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
+        body: reqBody !== undefined ? JSON.stringify(reqBody) : undefined,
       },
       signal,
     );
-    return assertJsonRecordResponse(res, method, this.apiBase + apiPath);
+    return assertJsonRecordResponse(res, reqMethod, this.apiBase + reqPath);
   }
 
   /**
    * @param {string[]} refs
-   * @returns {Promise<unknown[]>}
+   * @returns {Promise<JsonRecord[]>}
    */
-  async taskViews(refs) {
-    /** @type {unknown[]} */
-    const views = [];
-    // Limit in-flight reads, but report the first failure in argument order,
-    // even when a later key fails faster. Never start another batch on error.
-    const batchSize = 6;
-    const controller = new AbortController();
-    const signal = this.signal ? AbortSignal.any([this.signal, controller.signal]) : controller.signal;
-    /** @param {string} ref */
-    const fetchView = async ref => this.request('GET', `/tasks/${encodeURIComponent(ref)}`, undefined, signal);
-    try {
-      for (let i = 0; i < refs.length; i += batchSize) {
-        const batch = refs.slice(i, i + batchSize).map(ref => {
-          const view = fetchView(ref);
-          // Observe early rejections until their turn in the ordered loop.
-          view.catch(() => undefined);
-          return view;
-        });
-        for (const view of batch) {
-          views.push(await view);
-        }
-      }
-    } catch (failure) {
-      controller.abort();
-      throw failure;
-    }
-    return views;
+  taskViews(refs) {
+    return fetchTaskViews((method, apiPath, body, signal, options) => this.request(method, apiPath, body, signal, options), refs, this.signal);
   }
 
   /**
@@ -793,33 +767,14 @@ export class Gr8rClient {
    * @param {RequestWriteOptions} [options]
    * @returns {AsyncGenerator<JsonRecord, void, undefined>}
    */
-  async *patchTasks(refs, patch, options) {
-    const singleRef = refs[0];
-    if (refs.length === 1 && singleRef !== undefined) {
-      const res = options
-        ? await this.request('PATCH', `/tasks/${encodeURIComponent(singleRef)}`, patch, this.signal, options)
-        : await this.request('PATCH', `/tasks/${encodeURIComponent(singleRef)}`, patch);
-      yield asRecord(res);
-      return;
-    }
-    try {
-      const raw = options
-        ? await this.request('PATCH', '/tasks', { refs, patch }, this.signal, options)
-        : await this.request('PATCH', '/tasks', { refs, patch });
-      const response = asRecord(raw);
-      yield* recs(response, 'results');
-    } catch (failure) {
-      const payload = asRecord(errorPayload(failure));
-      const failedRef = payload.failedRef;
-      if (failedRef !== undefined) {
-        yield* recs(payload, 'results');
-        if (failure instanceof Error) {
-          const refLabel = typeof failedRef === 'string' || typeof failedRef === 'number' ? String(failedRef) : JSON.stringify(failedRef);
-          failure.message = `Stopped at ${refLabel}: ${failure.message}`;
-        }
-      }
-      throw failure;
-    }
+  patchTasks(refs, patch, options) {
+    return patchTasksBatch(
+      (method, apiPath, body, signal, reqOptions) => this.request(method, apiPath, body, signal, reqOptions),
+      refs,
+      patch,
+      this.signal,
+      options,
+    );
   }
 
   /**
@@ -828,31 +783,8 @@ export class Gr8rClient {
    * @param {MarkSubtasksDoneOptions} [options]
    * @returns {Promise<{ rev: unknown; task: JsonRecord; results: JsonRecord[] }>}
    */
-  async markSubtasksDone(ref, targets, options = {}) {
-    const { all = false, onMarked, ...fields } = options;
-    const hasTargets = targets !== undefined && targets.length > 0;
-    if (all === hasTargets) {
-      throw new Error('Pass either subtask targets or all, not both');
-    }
-    const taskPath = `/tasks/${encodeURIComponent(ref)}`;
-    const fetched = asRecord(await this.request('GET', taskPath));
-    const task = rec(fetched, 'task');
-    const rev = fetched.rev;
-    const subtasks = recs(task, 'subtasks');
-    const taskKey = optStr(task, 'key') ?? ref;
-    /** @type {string[]} */
-    const ids = all
-      ? subtasks.filter(s => s.done !== true && typeof s.id === 'string').map(s => String(s.id))
-      : (targets ?? []).map(target => resolveSubtaskTargetId(subtasks, taskKey, target));
-    /** @type {JsonRecord[]} */
-    const results = [];
-    for (const id of new Set(ids)) {
-      const result = asRecord(await this.request('PATCH', `${taskPath}/subtasks/${encodeURIComponent(id)}`, { done: true, ...fields }));
-      results.push(result);
-      onMarked?.(result);
-    }
-    const last = results.at(-1);
-    return { rev: last ? last.rev : rev, task: last ? rec(last, 'task') : task, results };
+  markSubtasksDone(ref, targets, options) {
+    return markTaskSubtasksDone((method, apiPath, body, signal, reqOptions) => this.request(method, apiPath, body, signal, reqOptions), ref, targets, options);
   }
 
   /**
