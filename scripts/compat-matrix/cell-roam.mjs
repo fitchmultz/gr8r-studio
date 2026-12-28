@@ -42,6 +42,7 @@ import {
 const STAGED_REPO_PATHS = [
   'package.json',
   'roam',
+  'skills/gr8r-studio/SKILL.md',
   'extensions/durable',
   'extensions/gr8r-schema.js',
   'extensions/gr8r-action-core.js',
