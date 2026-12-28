@@ -24,23 +24,17 @@ import { actionFields, DEFAULT_LINE_LIMIT, PAGE_SIZE } from './gr8r-schema.js';
 import { clip, PREVIEW_LENGTH, short, singleLine, TASK_BODY_FIELDS, uncheckedPreview } from './gr8r-shared.js';
 
 /**
+ * @import { MarkSubtasksDoneOptions, RequestWriteOptions } from '../cli/client-helpers.js'
  * @import { JsonRecord } from '../cli/json.js'
  * @import { WorkspaceTask } from '../types/fork-domain.js'
  * @import { PreviewTask } from './gr8r-shared.js'
  */
 
 /**
- * @typedef {{ idempotencyKey?: string | undefined }} RequestWriteOptions
- * @typedef {{ idempotencyKey?: string | undefined }} ExecuteGr8rActionOptions
  * @typedef {{
- *   all?: boolean | undefined;
- *   onMarked?: ((result: JsonRecord) => void) | undefined;
- *   done?: boolean | undefined;
- *   title?: string | undefined;
- *   note?: string | undefined;
- *   due?: string | null | undefined;
- *   assignee?: string | null | undefined;
- * }} MarkSubtasksDoneOptions
+ *   idempotencyKey?: string | undefined;
+ *   replayOnly?: boolean | undefined;
+ * }} ExecuteGr8rActionOptions
  * @typedef {{
  *   apiBase: string;
  *   agent: string | null;
@@ -447,7 +441,13 @@ const pagedList = (rev, heading, rows) => ({ rev, heading, rows, paged: true });
  */
 function toWriteOptions(options) {
   const key = options?.idempotencyKey;
-  return key !== undefined && key !== '' ? { idempotencyKey: key } : undefined;
+  if (key === undefined || key.trim() === '') {
+    if (options?.replayOnly === true) {
+      throw new TypeError('replayOnly requires a non-empty idempotencyKey');
+    }
+    return;
+  }
+  return { idempotencyKey: key, ...(options?.replayOnly === true ? { replayOnly: true } : {}) };
 }
 
 /**
@@ -794,9 +794,13 @@ async function handleDocUpsertAction(p, client, record, writeOptions) {
  * @param {Gr8rActionArgs} p
  * @param {Gr8rActionClient} client
  * @param {RecordMutation} record
+ * @param {RequestWriteOptions | undefined} writeOptions
  * @returns {Promise<ActionResult>}
  */
-async function handleSubtaskDoneAction(p, client, record) {
+async function handleSubtaskDoneAction(p, client, record, writeOptions) {
+  if (writeOptions?.replayOnly === true) {
+    throw new Error('subtask_done does not support replay-only recovery');
+  }
   const ref = requireSingleKey(p);
   const { task, rev, results } = await client.markSubtasksDone(ref, p.targets, {
     all: p.all,
@@ -853,7 +857,7 @@ export async function executeGr8rAction(args, client, record, options) {
     case 'comment_update':
       return await handleCommentAction(args, client, record, writeOptions);
     case 'subtask_done':
-      return await handleSubtaskDoneAction(args, client, record);
+      return await handleSubtaskDoneAction(args, client, record, writeOptions);
     case 'doc_upsert':
       return await handleDocUpsertAction(args, client, record, writeOptions);
     default:

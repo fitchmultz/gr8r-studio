@@ -27,13 +27,13 @@ import {
   resolveUploadNameAndMime,
   sanitizeStateBlobs,
 } from './blobs.js';
-import { liteState, SqliteWorkspaceStore, WORKSPACE_TABLES } from './store-sqlite.js';
+import { IdempotencyConflictError, liteState, SqliteWorkspaceStore, WORKSPACE_TABLES } from './store-sqlite.js';
 import { editWorkspace } from './workspace-draft.js';
 
 /**
  * @import { IncomingMessage, Server, ServerResponse } from 'node:http';
  * @import { WorkspaceState } from '../types/fork-domain.js';
- * @import { CommitOptions, CommittedSnapshot, StoreSnapshot } from './store-sqlite.js';
+ * @import { CommitOptions, CommittedSnapshot, Replay, StoreSnapshot } from './store-sqlite.js';
  */
 
 /**
@@ -67,6 +67,7 @@ const PENDING_BLOB_TTL_MS = 5 * 60 * 1000;
 const DELETE_GRACE_TTL_MS = 30 * 1000;
 const DELIVERY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_DELIVERIES = 2048;
+const idempotencyCapabilities = { idempotencyKeys: true, idempotencyReplayOnly: true };
 const SAFE_KEY_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const VIEW_FILTER_FIELDS = new Set(VIEW_FILTER_FIELD_KEYS);
 const VIEW_MODE_SET = new Set(VIEW_MODES);
@@ -441,13 +442,8 @@ const destroyOnStreamError = (res, err) => {
   }
 };
 
-/** @param {unknown} raw @returns {unknown} */
-function parseJson(raw) {
-  if (typeof raw !== 'string') {
-    throw new SyntaxError('Expected JSON string');
-  }
-  return /** @type {unknown} */ (JSON.parse(raw));
-}
+/** @param {string} raw @returns {unknown} */
+const parseJson = raw => /** @type {unknown} */ (JSON.parse(raw));
 
 /** @param {Buffer} rawBuf @param {string | string[] | undefined} sigHeader @param {string} secret @returns {boolean} */
 function verifyGitHubSignature(rawBuf, sigHeader, secret) {
@@ -540,10 +536,28 @@ export function startServer({
     };
   }
 
-  /** @param {WorkspaceState} state @param {CommitOptions} [opts] @returns {CommittedSnapshot} */
-  const commitState = (state, { isFullSync = false, idempotency } = {}) => {
+  /**
+   * @overload
+   * @param {WorkspaceState} state
+   * @param {{ isFullSync?: boolean; idempotency?: undefined }} [opts]
+   * @returns {CommittedSnapshot}
+   *
+   * @overload
+   * @param {WorkspaceState} state
+   * @param {CommitOptions} opts
+   * @returns {CommittedSnapshot | Replay}
+   *
+   * @param {WorkspaceState} state
+   * @param {CommitOptions} [opts]
+   * @returns {CommittedSnapshot | Replay}
+   */
+  function commitState(state, { isFullSync = false, idempotency } = {}) {
     const prevCounts = blobRefCounts(store.state?.data);
     const committed = sqliteStore.commit(state, store, { isFullSync, idempotency });
+    if ('replay' in committed) {
+      store = sqliteStore.read();
+      return committed;
+    }
     store = committed;
     blobs.reconcileCommit(prevCounts, state.data, Date.now(), isFullSync);
     const msg = `event: rev\ndata: ${JSON.stringify({ rev: committed.rev })}\n\n`;
@@ -555,7 +569,7 @@ export function startServer({
       }
     }
     return committed;
-  };
+  }
 
   /** @type {SendFn} */
   const send = (res, code, body, type = 'application/json', extra = {}) => {
@@ -567,9 +581,7 @@ export function startServer({
       if (encoding !== undefined) {
         res.writeHead(code, { 'content-type': type, ...headers, 'content-encoding': encoding });
         const compressor = encoding === 'br' ? createBrotliCompress({ params: { [constants.BROTLI_PARAM_QUALITY]: 4 } }) : createGzip();
-        pipeline(Readable.from([buf]), compressor, res, err => {
-          destroyOnStreamError(res, err);
-        });
+        pipeline(Readable.from([buf]), compressor, res, err => destroyOnStreamError(res, err));
         return;
       }
     }
@@ -957,7 +969,7 @@ export function startServer({
     },
     'GET /api/status': (_req, res) => {
       const blobIds = [...blobRefCounts(store.state?.data).keys()].sort();
-      send(res, 200, { rev: store.rev, initialized: store.state !== null, storage: 'sqlite', idempotencyKeys: true, blobIds });
+      send(res, 200, { rev: store.rev, initialized: store.state !== null, storage: 'sqlite', ...idempotencyCapabilities, blobIds });
     },
     'GET /api/backup/sqlite': (_req, res) => handleBackup(res),
     'POST /api/sync': handleSync,
@@ -973,7 +985,7 @@ export function startServer({
     if (canBootstrap) {
       setBlobCookieHeader(res);
     }
-    send(res, 200, { token: canBootstrap ? token : null, authRequired: !canBootstrap, idempotencyKeys: true }, 'application/json', {
+    send(res, 200, { token: canBootstrap ? token : null, authRequired: !canBootstrap, ...idempotencyCapabilities }, 'application/json', {
       'cache-control': 'no-store',
       vary: 'Authorization, Host, Tailscale-User-Login, X-Forwarded-For',
     });
@@ -997,24 +1009,28 @@ export function startServer({
     send(res, 200, { ok: true }, 'application/json', { 'cache-control': 'no-store' });
   }
 
-  /** @param {IncomingMessage} req @param {ServerResponse} res @param {URL} url */
-  async function domainRequest(req, res, url) {
+  /** @type {Map<string, Promise<void>>} */
+  const inflightIdempotency = new Map();
+
+  const getStore = () => store;
+  const changesSince = sqliteStore.changes.bind(sqliteStore);
+  const { hasBlob, hasAttachableBlob } = blobs;
+
+  /** @param {IncomingMessage} req @param {ServerResponse} res @param {URL} url @param {boolean} eligible */
+  async function domainRequest(req, res, url, eligible) {
     const method = req.method ?? '';
     const header = req.headers['idempotency-key'];
-    const options = {
-      req,
-      res,
-      url,
-      getStore: () => store,
-      inboxRev: sqliteStore.inboxRev,
-      changesSince: (/** @type {number} */ since, /** @type {number} */ rev) => sqliteStore.changes(since, rev),
-      commitState,
-      readBody,
-      send,
-      hasBlob: blobs.hasBlob,
-      hasAttachableBlob: blobs.hasAttachableBlob,
-    };
-    if (header === undefined || !['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) || ['/api/sync', '/api/blobs'].includes(url.pathname)) {
+    const mode = req.headers['x-gr8r-idempotency-mode'];
+    const options = { req, res, url, getStore, inboxRev: sqliteStore.inboxRev, changesSince, commitState, readBody, send, hasBlob, hasAttachableBlob };
+    if (mode !== undefined && headerString(mode).trim() !== 'replay-only') {
+      send(res, 400, { error: 'Invalid X-Gr8r-Idempotency-Mode header' });
+      return;
+    }
+    if (!eligible || header === undefined || !['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) || ['/api/sync', '/api/blobs'].includes(url.pathname)) {
+      if (mode !== undefined) {
+        send(res, 400, { error: 'X-Gr8r-Idempotency-Mode requires Idempotency-Key' });
+        return;
+      }
       return handleDomainApi(options);
     }
     res.setHeader('x-gr8r-idempotency', '1');
@@ -1023,52 +1039,56 @@ export function startServer({
       send(res, 400, { error: 'Invalid Idempotency-Key header' });
       return;
     }
-    const raw = await readRawBody(req);
-    const requestPath = url.pathname + url.search;
-    const sessionId = headerString(req.headers['x-gr8r-session']).trim();
-    const scope = JSON.stringify({ method, path: requestPath, agent: resolveRequestAgent(req), sessionId });
-    const bodyHash = createHash('sha256').update(scope).update(raw).digest('hex');
-    const result = sqliteStore.resolveIdempotency({ key, method, path: requestPath, bodyHash });
-    if ('conflict' in result) {
-      send(res, 409, { error: 'Idempotency-Key already used with a different request' });
-      return;
-    }
-    if ('replay' in result) {
-      send(res, result.replay.status, parseJson(result.replay.responseJson), 'application/json', { 'x-idempotent-replay': 'true' });
-      return;
-    }
-    return handleDomainApi({ ...options, readBody: async () => raw.toString('utf8'), idempotency: result.write });
+    // Drain every upload immediately. Even a failed upload must wait its turn before releasing the key.
+    const body = readRawBody(req);
+    const ready = Promise.allSettled([inflightIdempotency.get(key), body]);
+    const execute = async () => {
+      const raw = await body;
+      const requestPath = url.pathname + url.search;
+      const sessionId = headerString(req.headers['x-gr8r-session']).trim();
+      const scope = JSON.stringify({ method, path: requestPath, agent: resolveRequestAgent(req), sessionId });
+      const bodyHash = createHash('sha256').update(scope).update(raw).digest('hex');
+      const result = sqliteStore.resolveIdempotency({ key, method, path: requestPath, bodyHash });
+      if ('conflict' in result) {
+        send(res, 409, { error: new IdempotencyConflictError().message });
+      } else if ('replay' in result) {
+        send(res, result.replay.status, result.replay.responseJson, 'application/json', { 'x-idempotent-replay': 'true' });
+      } else if (mode !== undefined) {
+        send(res, 404, { error: 'Idempotency-Key receipt not found', code: 'idempotency_miss' });
+      } else {
+        await handleDomainApi({ ...options, readBody: async () => raw.toString('utf8'), idempotency: result.write });
+      }
+    };
+    const slot = ready.then(execute).finally(() => {
+      if (inflightIdempotency.get(key) === slot) {
+        inflightIdempotency.delete(key);
+      }
+    });
+    inflightIdempotency.set(key, slot);
+    return slot;
   }
+
+  /** @type {typeof authRoutes} */
+  const publicRoutes = { '/api/config': handleConfig, '/api/auth': handleAuth, '/api/webhooks/github': handleGitHubWebhook };
 
   /** @param {IncomingMessage} req @param {ServerResponse} res @param {URL} url @returns {Promise<void>} */
   async function api(req, res, url) {
-    if (url.pathname === '/api/config') {
-      handleConfig(req, res);
-      return;
+    const readBlob = url.pathname.startsWith('/api/blobs/') && (req.method === 'GET' || req.method === 'HEAD');
+    /** @type {typeof authRoutes[string] | undefined} */
+    const publicHandler = readBlob ? handleBlobRead : publicRoutes[url.pathname];
+    if (!publicHandler) {
+      if (!authorized(req)) {
+        send(res, 401, { error: 'unauthorized' });
+        return;
+      }
+      setBlobCookieHeader(res);
     }
-    if (url.pathname === '/api/auth') {
-      await handleAuth(req, res);
-      return;
-    }
-    if (url.pathname.startsWith('/api/blobs/') && (req.method === 'GET' || req.method === 'HEAD')) {
-      handleBlobRead(req, res, url);
-      return;
-    }
-    if (url.pathname === '/api/webhooks/github') {
-      await handleGitHubWebhook(req, res);
-      return;
-    }
-    if (!authorized(req)) {
-      send(res, 401, { error: 'unauthorized' });
-      return;
-    }
-    setBlobCookieHeader(res);
-    const handler = authRoutes[`${req.method ?? ''} ${url.pathname}`];
-    if (handler) {
+    const handler = publicHandler ?? authRoutes[`${req.method ?? ''} ${url.pathname}`];
+    if (handler && req.headers['x-gr8r-idempotency-mode'] === undefined) {
       await handler(req, res, url);
       return;
     }
-    await domainRequest(req, res, url);
+    await domainRequest(req, res, url, handler === undefined);
   }
 
   /** @param {ServerResponse} res @param {URL} url @returns {void} */

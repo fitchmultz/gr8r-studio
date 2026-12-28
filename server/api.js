@@ -3,13 +3,13 @@
 import { setImmediate } from 'node:timers/promises';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
 import { blobRefCounts, normalizeBlobRef, sanitizeStateBlobs } from './blobs.js';
-import { FEED_PAGE_SIZE, MAX_FEED_PAGE_SIZE, compareFeedRows, liteState } from './store-sqlite.js';
+import { FEED_PAGE_SIZE, IdempotencyConflictError, MAX_FEED_PAGE_SIZE, compareFeedRows, liteState } from './store-sqlite.js';
 import { editWorkspace } from './workspace-draft.js';
 import * as domain from '../src/core/domain.js';
 
 /**
  * @import { WorkspaceActivity, WorkspaceComment, WorkspaceData, WorkspaceProject, WorkspaceState, WorkspaceTask } from '../types/fork-domain.js';
- * @import { ChangesResult, CommitState, CommittedSnapshot, IdempotentWrite, StoreSnapshot } from './store-sqlite.js';
+ * @import { ChangesResult, CommitState, CommittedSnapshot, IdempotentWrite, Replay, StoreSnapshot } from './store-sqlite.js';
  */
 
 /**
@@ -272,18 +272,17 @@ function parseJsonBody(raw) {
   if (raw.trim() === '') {
     return {};
   }
+  /** @type {unknown} */
+  let parsed;
   try {
-    const parsed = /** @type {unknown} */ (JSON.parse(raw));
-    if (!isRecord(parsed)) {
-      throw new domain.DomainError('Request body must be a JSON object', 400);
-    }
-    return parsed;
-  } catch (err) {
-    if (err instanceof domain.DomainError) {
-      throw err;
-    }
+    parsed = JSON.parse(raw);
+  } catch {
     throw new domain.DomainError('invalid body', 400);
   }
+  if (!isRecord(parsed)) {
+    throw new domain.DomainError('Request body must be a JSON object', 400);
+  }
+  return parsed;
 }
 
 /** @param {WorkspaceData} d @returns {WorkspaceProject[]} */
@@ -782,6 +781,9 @@ function commitBatchGroup(ctx, refs, patch, seen, moved, results) {
     }
     return true;
   } catch (err) {
+    if (err instanceof IdempotencyConflictError) {
+      throw err;
+    }
     const known = err instanceof domain.DomainError;
     if (!known) {
       console.error(err);
@@ -913,12 +915,8 @@ function handleTaskClaim(ctx, taskRef, action) {
   });
 }
 
-/** @param {ApiCtx} ctx @param {string[]} segments @returns {Promise<boolean>} */
-async function handleTaskSubtasks(ctx, segments) {
-  const taskRef = segments[1];
-  if (taskRef === undefined) {
-    return false;
-  }
+/** @param {ApiCtx} ctx @param {string} taskRef @param {string[]} segments @returns {Promise<boolean>} */
+async function handleTaskSubtasks(ctx, taskRef, segments) {
   if (segments.length === 3 && ctx.method === 'POST') {
     return ctx.replyMutate(201, (data, body) => ({
       subtask: domain.addSubtask(data, taskRef, body, actorOpts(data, body, ctx.req)),
@@ -947,12 +945,8 @@ async function handleTaskSubtasks(ctx, segments) {
   return false;
 }
 
-/** @param {ApiCtx} ctx @param {string[]} segments @returns {Promise<boolean>} */
-async function handleTaskComments(ctx, segments) {
-  const taskRef = segments[1];
-  if (taskRef === undefined) {
-    return false;
-  }
+/** @param {ApiCtx} ctx @param {string} taskRef @param {string[]} segments @returns {Promise<boolean>} */
+async function handleTaskComments(ctx, taskRef, segments) {
   if (segments.length === 3 && ctx.method === 'GET') {
     return ctx.replyGet(({ rev, state }) => ({
       rev,
@@ -1016,18 +1010,15 @@ async function handleTasks(ctx, segments) {
     return false;
   }
   if (segments.length === 2) {
-    if (second === 'claim-next' && ctx.method === 'POST') {
-      return handleClaimNext(ctx);
-    }
-    return handleTaskItem(ctx, second);
+    return second === 'claim-next' && ctx.method === 'POST' ? handleClaimNext(ctx) : handleTaskItem(ctx, second);
   }
   if (segments.length === 3 && (segments[2] === 'claim' || segments[2] === 'release') && ctx.method === 'POST') {
     return handleTaskClaim(ctx, second, segments[2]);
   }
   if (segments[2] === 'subtasks') {
-    return handleTaskSubtasks(ctx, segments);
+    return handleTaskSubtasks(ctx, second, segments);
   }
-  return segments[2] === 'comments' ? handleTaskComments(ctx, segments) : false;
+  return segments[2] === 'comments' ? handleTaskComments(ctx, second, segments) : false;
 }
 
 /** @param {ApiCtx} ctx @param {string[]} segments @returns {true | false} */
@@ -1093,11 +1084,7 @@ export async function handleDomainApi(options) {
   /** @type {string[]} */
   let segments;
   try {
-    segments = url.pathname
-      .slice('/api/'.length)
-      .split('/')
-      .filter(Boolean)
-      .map(s => decodeURIComponent(s));
+    segments = url.pathname.slice('/api/'.length).split('/').filter(Boolean).map(decodeURIComponent);
   } catch {
     send(res, 400, { error: 'bad request' });
     return;
@@ -1121,6 +1108,14 @@ export async function handleDomainApi(options) {
     }
     return cur;
   };
+  /** @param {number} status @param {string | Replay} result */
+  const sendReceipt = (status, result) => {
+    if (typeof result === 'string') {
+      send(res, status, result);
+    } else {
+      send(res, result.replay.status, result.replay.responseJson, 'application/json', { 'x-idempotent-replay': 'true' });
+    }
+  };
   /** @type {ApiCtx} */
   const ctx = {
     ...options,
@@ -1130,14 +1125,19 @@ export async function handleDomainApi(options) {
     readBody: () => readBody(req),
     send: (code, body) => {
       if (idempotency && code >= 200 && code < 300) {
-        idempotency.save(code, body);
+        sendReceipt(code, idempotency.save(code, body));
+      } else {
+        send(res, code, body);
       }
-      send(res, code, body);
     },
     readView,
     mutationBase,
     replyCommit: (state, status, format) => {
-      send(res, status, idempotency ? idempotency.commit(commitState, state, status, format) : format(commitState(state)));
+      if (idempotency) {
+        sendReceipt(status, idempotency.commit(commitState, state, status, format));
+      } else {
+        send(res, status, format(commitState(state)));
+      }
     },
     replyMutate: async (status, fn) => {
       const body = parseJsonBody(await readBody(req));

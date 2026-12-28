@@ -777,7 +777,7 @@ async function checkVerifiedAutoMidFlightRecovery(host, server, checks, keepTemp
     const helpers = getFauxHelpers(host);
     const title = `Auto-Recovered Midflight ${Date.now()}`;
 
-    /** @type {Array<{ readonly idempotencyKey: string; readonly replayHeader: string | null }>} */
+    /** @type {Array<{ readonly idempotencyKey: string; readonly replayOnlyMode: string | null; readonly replayHeader: string | null }>} */
     const postEvents = [];
     /** @type {typeof globalThis.fetch} */
     const countingFetch = async (input, init) => {
@@ -788,6 +788,7 @@ async function checkVerifiedAutoMidFlightRecovery(host, server, checks, keepTemp
         const headers = new Headers(init?.headers);
         postEvents.push({
           idempotencyKey: headers.get('idempotency-key') ?? '',
+          replayOnlyMode: headers.get('x-gr8r-idempotency-mode'),
           replayHeader: response.headers.get('x-idempotent-replay'),
         });
       }
@@ -844,8 +845,10 @@ async function checkVerifiedAutoMidFlightRecovery(host, server, checks, keepTemp
         const recoveredKey = extractTaskKey(text);
 
         assert.equal(postEvents.length, 2, `Expected 2 POST /tasks (initial + idempotent replay), got ${postEvents.length}`);
-        strictEqual(postEvents[1]?.idempotencyKey, postEvents[0]?.idempotencyKey, 'Recovery replay must send the exact same Idempotency-Key as pre-crash POST');
-        assert.strictEqual(postEvents[1]?.replayHeader, 'true', 'Server must mark recovery response with x-idempotent-replay: true');
+        assert.strictEqual(postEvents[0]?.replayOnlyMode, null, 'Initial POST /tasks must not send x-gr8r-idempotency-mode');
+        assert.strictEqual(postEvents[1]?.replayOnlyMode, 'replay-only', 'Recovery replay must send x-gr8r-idempotency-mode: replay-only');
+        strictEqual(postEvents[1].idempotencyKey, postEvents[0].idempotencyKey, 'Recovery replay must send the exact same Idempotency-Key as pre-crash POST');
+        assert.strictEqual(postEvents[1].replayHeader, 'true', 'Server must mark recovery response with x-idempotent-replay: true');
 
         const tasksRes = await server.api('GET', '/tasks?project=AA');
         const matching = assertArray(tasksRes.tasks, 'server tasks').filter(t => isRecord(t) && t.title === title);
@@ -892,6 +895,7 @@ async function checkLegacyFailClosedUncertainRecovery(host, server, checks, keep
         if (isRecord(body)) {
           const legacyBody = { ...body };
           delete legacyBody.idempotencyKeys;
+          delete legacyBody.idempotencyReplayOnly;
           return new Response(JSON.stringify(legacyBody), {
             status: res.status,
             headers: { 'content-type': 'application/json' },

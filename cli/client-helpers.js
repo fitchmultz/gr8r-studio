@@ -1,4 +1,4 @@
-import { asRecord, isRecord, optStr } from './json.js';
+import { asRecord, errorPayload, isRecord, optStr, rec, recs } from './json.js';
 
 /**
  * @import { JsonRecord } from './json.js'
@@ -37,9 +37,31 @@ import { asRecord, isRecord, optStr } from './json.js';
  *   text: string;
  *   json: unknown;
  * }} HttpResponseLike
+ * @typedef {{
+ *   idempotencyKey?: string | undefined;
+ *   replayOnly?: boolean | undefined;
+ * }} RequestWriteOptions
+ * @typedef {{
+ *   all?: boolean | undefined;
+ *   onMarked?: ((result: JsonRecord) => void) | undefined;
+ *   done?: boolean | undefined;
+ *   title?: string | undefined;
+ *   note?: string | undefined;
+ *   due?: string | null | undefined;
+ *   assignee?: string | null | undefined;
+ * }} MarkSubtasksDoneOptions
+ * @typedef {(
+ *   method: string,
+ *   apiPath: string,
+ *   body?: unknown,
+ *   signal?: AbortSignal,
+ *   options?: RequestWriteOptions,
+ * ) => Promise<JsonRecord>} ClientRequestFn
  */
 
 export const DEFAULT_URL = 'https://m1-mbp.tail854973.ts.net:8443';
+export const DEFAULT_TIMEOUT_MS = 20_000;
+export const TASK_VIEW_BATCH_SIZE = 6;
 
 /** @type {Readonly<Record<string, string>>} */
 export const TASK_STATUS_ALIASES = Object.freeze({
@@ -255,4 +277,101 @@ export function resolveSessionAgentIdentity({ name, id }) {
     return `pi:${trimmedId.slice(0, 8)}`;
   }
   return `pi:${trimmedId}`;
+}
+
+/**
+ * @param {ClientRequestFn} request
+ * @param {string[]} refs
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<JsonRecord[]>}
+ */
+export async function fetchTaskViews(request, refs, signal) {
+  /** @type {JsonRecord[]} */
+  const views = [];
+  // Limit in-flight reads, but report the first failure in argument order,
+  // even when a later key fails faster. Never start another batch on error.
+  const controller = new AbortController();
+  const batchSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  /** @param {string} ref */
+  const fetchView = async ref => request('GET', `/tasks/${encodeURIComponent(ref)}`, undefined, batchSignal);
+  try {
+    for (let i = 0; i < refs.length; i += TASK_VIEW_BATCH_SIZE) {
+      const batch = refs.slice(i, i + TASK_VIEW_BATCH_SIZE).map(ref => {
+        const view = fetchView(ref);
+        // Observe early rejections until their turn in the ordered loop.
+        view.catch(() => undefined);
+        return view;
+      });
+      for (const view of batch) {
+        views.push(await view);
+      }
+    }
+  } catch (failure) {
+    controller.abort();
+    throw failure;
+  }
+  return views;
+}
+
+/**
+ * @param {ClientRequestFn} request
+ * @param {string[]} refs
+ * @param {JsonRecord} patch
+ * @param {AbortSignal} [signal]
+ * @param {RequestWriteOptions} [options]
+ * @returns {AsyncGenerator<JsonRecord, void, undefined>}
+ */
+export async function* patchTasksBatch(request, refs, patch, signal, options) {
+  const singleRef = refs[0];
+  if (refs.length === 1 && singleRef !== undefined) {
+    yield asRecord(await request('PATCH', `/tasks/${encodeURIComponent(singleRef)}`, patch, signal, options));
+    return;
+  }
+  try {
+    yield* recs(asRecord(await request('PATCH', '/tasks', { refs, patch }, signal, options)), 'results');
+  } catch (failure) {
+    const payload = asRecord(errorPayload(failure));
+    const { failedRef } = payload;
+    if (failedRef !== undefined) {
+      yield* recs(payload, 'results');
+      if (failure instanceof Error) {
+        const refLabel = typeof failedRef === 'string' || typeof failedRef === 'number' ? String(failedRef) : JSON.stringify(failedRef);
+        failure.message = `Stopped at ${refLabel}: ${failure.message}`;
+      }
+    }
+    throw failure;
+  }
+}
+
+/**
+ * @param {ClientRequestFn} request
+ * @param {string} ref
+ * @param {string[] | undefined} targets
+ * @param {MarkSubtasksDoneOptions} [options]
+ * @returns {Promise<{ rev: unknown; task: JsonRecord; results: JsonRecord[] }>}
+ */
+export async function markTaskSubtasksDone(request, ref, targets, options = {}) {
+  const { all = false, onMarked, ...fields } = options;
+  const hasTargets = targets !== undefined && targets.length > 0;
+  if (all === hasTargets) {
+    throw new Error('Pass either subtask targets or all, not both');
+  }
+  const taskPath = `/tasks/${encodeURIComponent(ref)}`;
+  const fetched = asRecord(await request('GET', taskPath));
+  const task = rec(fetched, 'task');
+  const subtasks = recs(task, 'subtasks');
+  const taskKey = optStr(task, 'key') ?? ref;
+  /** @type {string[]} */
+  const ids = all
+    ? subtasks.filter(s => s.done !== true && typeof s.id === 'string').map(s => String(s.id))
+    : (targets ?? []).map(target => resolveSubtaskTargetId(subtasks, taskKey, target));
+  /** @type {JsonRecord[]} */
+  const results = [];
+  for (const id of new Set(ids)) {
+    const result = asRecord(await request('PATCH', `${taskPath}/subtasks/${encodeURIComponent(id)}`, { done: true, ...fields }));
+    results.push(result);
+    onMarked?.(result);
+  }
+  const last = results.at(-1);
+  return { rev: last ? last.rev : fetched.rev, task: last ? rec(last, 'task') : task, results };
 }

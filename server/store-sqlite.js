@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
-import { MAX_SUMMARY_CHARS } from '../src/core/domain.js';
+import { DomainError, MAX_SUMMARY_CHARS } from '../src/core/domain.js';
 
 /**
  * @import { FeedDeltaPayload, WorkspaceDelta, WorkspaceNotif, WorkspaceState } from '../types/fork-domain.js';
@@ -12,12 +12,15 @@ import { MAX_SUMMARY_CHARS } from '../src/core/domain.js';
  * @typedef {{ id: string; at?: number | null; read?: boolean | undefined; [key: string]: unknown }} WorkspaceRow
  * @typedef {{ rev: number; state: WorkspaceState | null }} StoreSnapshot
  * @typedef {{ rev: number; state: WorkspaceState }} CommittedSnapshot
- * @typedef {{ key: string; method: string; path: string; bodyHash: string; status: number; responseJson: string; createdAt: number }} IdempotencyEntry
- * @typedef {{ isFullSync?: boolean | undefined; idempotency?: IdempotencyEntry | ((snapshot: CommittedSnapshot) => IdempotencyEntry) | undefined }} CommitOptions
- * @typedef {(state: WorkspaceState, opts?: CommitOptions) => CommittedSnapshot} CommitState
+ * @typedef {{ key: string; method: string; path: string; bodyHash: string }} IdempotencyRequest
+ * @typedef {IdempotencyRequest & { status: number; responseJson: string; createdAt: number }} IdempotencyEntry
+ * @typedef {{ replay: IdempotencyEntry }} Replay
+ * @typedef {IdempotencyEntry | (IdempotencyRequest & { receipt: (snapshot: CommittedSnapshot) => IdempotencyEntry })} PendingReceipt
+ * @typedef {{ isFullSync?: boolean | undefined; idempotency?: PendingReceipt | undefined }} CommitOptions
+ * @typedef {((state: WorkspaceState) => CommittedSnapshot) & ((state: WorkspaceState, opts: CommitOptions) => CommittedSnapshot | Replay)} CommitState
  * @typedef {{
- *   save: (status: number, body: unknown) => void;
- *   commit: (commitState: CommitState, state: WorkspaceState, status: number, format: (snapshot: CommittedSnapshot) => unknown) => string;
+ *   save: (status: number, body: unknown) => string | Replay;
+ *   commit: (commitState: CommitState, state: WorkspaceState, status: number, format: (snapshot: CommittedSnapshot) => unknown) => string | Replay;
  * }} IdempotentWrite
  * @typedef {{ set?: Record<string, unknown> | undefined; unset?: string[] | undefined }} MetaPatch
  * @typedef {{ old: Map<string, number>; upserts: WorkspaceRow[]; deletes: string[]; positions: Array<[string, number]> }} RowDiff
@@ -49,8 +52,12 @@ export const FEED_PAGE_SIZE = 200;
 export const MAX_FEED_PAGE_SIZE = 500;
 // Measured on m1-mbp: 7,928 revisions across 21 days (15.7/hr avg, 266/hr peak burst); 4,000 covers ~10 days of normal sync or 15h of continuous peak agent bursts.
 const REV_LOG_WINDOW = 4000;
-const DAY_MS = 86_400_000;
-const IDEMPOTENCY_TTL_MS = 7 * DAY_MS;
+
+export class IdempotencyConflictError extends DomainError {
+  constructor() {
+    super('Idempotency-Key already used with a different request', 409);
+  }
+}
 
 /** @type {WeakMap<SqliteWorkspaceStore, WeakMap<readonly WorkspaceRow[], WorkspaceRow[]>>} */
 const storePagesCache = new WeakMap();
@@ -810,8 +817,7 @@ export class SqliteWorkspaceStore {
         CREATE TABLE IF NOT EXISTS idempotency_keys (
           key TEXT PRIMARY KEY, method TEXT NOT NULL, path TEXT NOT NULL, body_hash TEXT NOT NULL,
           status INTEGER NOT NULL, response_json TEXT NOT NULL, created_at INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idempotency_created ON idempotency_keys(created_at);`);
+        );`);
       for (const table of tables) {
         const atCol = FEED_SET.has(table) ? 'at INTEGER,' : '';
         const readCol = table === 'notifs' ? 'read INTEGER,' : '';
@@ -855,9 +861,9 @@ export class SqliteWorkspaceStore {
     return { rev, state };
   }
 
-  /** @param {string} key @param {number} [now] @returns {IdempotencyEntry | undefined} */
-  getIdempotency(key, now = Date.now()) {
-    const row = this.db.prepare('SELECT * FROM idempotency_keys WHERE key = ? AND created_at > ?').get(key, now - IDEMPOTENCY_TTL_MS);
+  /** @param {string} key @returns {IdempotencyEntry | undefined} */
+  getIdempotency(key) {
+    const row = this.db.prepare('SELECT * FROM idempotency_keys WHERE key = ?').get(key);
     if (!row) {
       return;
     }
@@ -875,33 +881,45 @@ export class SqliteWorkspaceStore {
     return { key, method, path: pathname, bodyHash, status, responseJson, createdAt };
   }
 
-  /**
-   * @param {Pick<IdempotencyEntry, 'key' | 'method' | 'path' | 'bodyHash'>} request
-   * @returns {{ replay: IdempotencyEntry } | { conflict: true } | { write: IdempotentWrite }}
-   */
-  resolveIdempotency(request) {
+  /** @param {IdempotencyRequest} request @returns {Replay | { conflict: true } | undefined} */
+  #lookupIdempotency(request) {
     const previous = this.getIdempotency(request.key);
-    if (previous) {
-      return previous.method === request.method && previous.path === request.path && previous.bodyHash === request.bodyHash
-        ? { replay: previous }
-        : { conflict: true };
+    if (!previous) {
+      return;
+    }
+    return previous.method === request.method && previous.path === request.path && previous.bodyHash === request.bodyHash
+      ? { replay: previous }
+      : { conflict: true };
+  }
+
+  /** @param {IdempotencyRequest} request @returns {Replay | { conflict: true } | { write: IdempotentWrite }} */
+  resolveIdempotency(request) {
+    const existing = this.#lookupIdempotency(request);
+    if (existing) {
+      return existing;
     }
     /** @param {number} status @param {unknown} body */
     const receipt = (status, body) => ({ ...request, status, responseJson: JSON.stringify(body), createdAt: Date.now() });
     return {
       write: {
-        save: (status, body) => this.saveIdempotency(receipt(status, body)),
+        save: (status, body) => {
+          const entry = receipt(status, body);
+          return this.saveIdempotency(entry) ?? entry.responseJson;
+        },
         commit: (commitState, state, status, format) => {
           // Lite workspace responses need the just-written revision log, before COMMIT.
           let responseJson = '';
-          commitState(state, {
-            idempotency: snapshot => {
-              const entry = receipt(status, format(snapshot));
-              responseJson = entry.responseJson;
-              return entry;
+          const result = commitState(state, {
+            idempotency: {
+              ...request,
+              receipt: snapshot => {
+                const entry = receipt(status, format(snapshot));
+                responseJson = entry.responseJson;
+                return entry;
+              },
             },
           });
-          return responseJson;
+          return 'replay' in result ? result : responseJson;
         },
       },
     };
@@ -909,23 +927,24 @@ export class SqliteWorkspaceStore {
 
   /** @param {IdempotencyEntry} entry */
   #insertIdempotency({ key, method, path: pathname, bodyHash, status, responseJson, createdAt }) {
-    const now = Date.now();
-    this.db.prepare('DELETE FROM idempotency_keys WHERE created_at <= ?').run(now - IDEMPOTENCY_TTL_MS);
     this.db.prepare('INSERT INTO idempotency_keys VALUES(?,?,?,?,?,?,?)').run(key, method, pathname, bodyHash, status, responseJson, createdAt);
-    // Protect the entire 24-hour recovery window even during a burst of writes.
     this.db
       .prepare(`DELETE FROM idempotency_keys WHERE rowid IN (
-      SELECT rowid FROM idempotency_keys WHERE created_at < ? ORDER BY created_at, rowid
-      LIMIT max(0, (SELECT count(*) FROM idempotency_keys) - 10000)
-    )`)
-      .run(now - DAY_MS);
+        SELECT rowid FROM idempotency_keys ORDER BY rowid
+        LIMIT max(0, (SELECT count(*) FROM idempotency_keys) - ?)
+      )`)
+      .run(REV_LOG_WINDOW);
   }
 
-  /** @template T @param {() => T} write @returns {T} */
-  #transaction(write) {
+  /** @template T @param {IdempotencyRequest | undefined} request @param {() => T} write @returns {T | Replay} */
+  #transaction(request, write) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const result = write();
+      const existing = request && this.#lookupIdempotency(request);
+      if (existing && 'conflict' in existing) {
+        throw new IdempotencyConflictError();
+      }
+      const result = existing ?? write();
       this.db.exec('COMMIT');
       return result;
     } catch (err) {
@@ -936,14 +955,26 @@ export class SqliteWorkspaceStore {
 
   /** @param {IdempotencyEntry} entry */
   saveIdempotency(entry) {
-    this.#transaction(() => this.#insertIdempotency(entry));
+    return this.#transaction(entry, () => this.#insertIdempotency(entry));
   }
 
   /**
+   * @overload
    * @param {WorkspaceState} state
    * @param {StoreSnapshot} previous
-   * @param {CommitOptions & { rev?: number | undefined }} [opts]
+   * @param {{ rev?: number; isFullSync?: boolean; idempotency?: undefined }} [opts]
    * @returns {CommittedSnapshot}
+   *
+   * @overload
+   * @param {WorkspaceState} state
+   * @param {StoreSnapshot} previous
+   * @param {CommitOptions & { rev?: number }} opts
+   * @returns {CommittedSnapshot | Replay}
+   *
+   * @param {WorkspaceState} state
+   * @param {StoreSnapshot} previous
+   * @param {CommitOptions & { rev?: number }} [opts]
+   * @returns {CommittedSnapshot | Replay}
    */
   commit(state, previous, { rev = previous.rev + 1, isFullSync = false, idempotency } = {}) {
     const nextState = clampNotifSnippets(state, previous.state);
@@ -951,7 +982,7 @@ export class SqliteWorkspaceStore {
     /** @type {CommitDelta} */
     const delta = { upserts: {}, deletes: {} };
     const db = this.db;
-    const inboxChanged = this.#transaction(() => {
+    const inboxChanged = this.#transaction(idempotency, () => {
       writeAllTableChanges(db, delta, previous.state, nextState);
       writeMetaChanges(db, delta, previous.state, nextState);
       const putMeta = db.prepare('INSERT OR REPLACE INTO kv_meta VALUES(?,?)');
@@ -970,10 +1001,13 @@ export class SqliteWorkspaceStore {
       );
       db.prepare('DELETE FROM rev_log WHERE rev < ?').run(rev - REV_LOG_WINDOW);
       if (idempotency) {
-        this.#insertIdempotency(typeof idempotency === 'function' ? idempotency(snapshot) : idempotency);
+        this.#insertIdempotency('receipt' in idempotency ? idempotency.receipt(snapshot) : idempotency);
       }
       return changed;
     });
+    if (typeof inboxChanged !== 'boolean') {
+      return inboxChanged;
+    }
     if (inboxChanged) {
       this.inboxRev = rev;
     }

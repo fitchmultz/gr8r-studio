@@ -81,11 +81,19 @@ Domain API routes (`/api/workspace`, `/api/projects`, `/api/tasks`,
 `/api/search`, `/api/activity`) apply single-entity mutations atomically on
 the server using the same domain invariants as the browser UI, advancing the
 workspace revision and notifying connected SSE clients. Mutating routes also
-accept an `Idempotency-Key` header persisted in the SQLite `idempotency_keys`
-table inside the same transaction as the workspace commit (24-hour protected
-window), replaying identical retries with `x-idempotent-replay: true` and
-rejecting mismatched payloads with HTTP 409; `GET /api/config` and
-`GET /api/status` advertise `idempotencyKeys: true`.
+accept an `Idempotency-Key` header. SQLite saves the response in
+`idempotency_keys` in the same transaction as the workspace commit. The
+table retains the newest 4,000 receipts (`REV_LOG_WINDOW`) in FIFO order.
+Receipts do not expire while the workspace is idle. Identical retries
+receive the stored response with `x-idempotent-replay: true`. Reusing a key
+for a different request returns HTTP 409.
+
+`GET /api/config` and `GET /api/status` advertise `idempotencyKeys: true`
+and `idempotencyReplayOnly: true`. To recover a response without risking
+another write, resend the original keyed request with
+`X-Gr8r-Idempotency-Mode: replay-only`. The probe waits behind any write
+already processing that key. If no receipt exists, the server returns
+HTTP 404 with `code: "idempotency_miss"` without executing the mutation.
 
 GitHub PR auto-linking (`POST /api/github/pull-requests` with `GR8R_TOKEN` or
 `POST /api/webhooks/github` signed with `GR8R_GITHUB_WEBHOOK_SECRET`) links
