@@ -118,7 +118,7 @@ export class FetchGr8rClient {
     const explicitUrl = first(options.url, env.GR8R_URL, options.defaultUrl);
     const explicitToken = first(options.token, env.GR8R_TOKEN);
     if (explicitUrl === undefined && explicitToken !== undefined) {
-      throw new Error('GR8R_TOKEN is set without GR8R_URL. Set GR8R_URL explicitly so the bearer token is never sent to the fallback server.');
+      throw new Error('Gr8r token has no server URL. Set url alongside token in ~/.config/gr8r/config.json or supply GR8R_URL and GR8R_TOKEN together.');
     }
     this.apiBase = fetchApiBase(explicitUrl ?? DEFAULT_URL);
     this.sessionId = options.sessionId;

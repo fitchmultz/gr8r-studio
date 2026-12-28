@@ -822,15 +822,15 @@ await test('worker config keeps URL/token pairs isolated and fails closed on tok
       executionEnv,
       context,
     ),
-    /GR8R_TOKEN is set without GR8R_URL/u,
+    /Gr8r token has no server URL/u,
   );
-  assert.throws(() => new FetchGr8rClient({ token: 'worker-secret-token', env: {} }), /GR8R_TOKEN is set without GR8R_URL/u);
+  assert.throws(() => new FetchGr8rClient({ token: 'worker-secret-token', env: {} }), /Gr8r token has no server URL/u);
   assert.equal(fetchCalls, 0);
 
   // Saved conversation config with a token but empty URL also fails closed unless a trusted worker defaultUrl is supplied.
   const tokenOnlyConfigEnv = new NodeExecutionEnv({ cwd: fixture.directory });
   tokenOnlyConfigEnv.readTextFile = () => Promise.resolve({ ok: true, value: JSON.stringify({ url: '', token: 'saved-config-token' }) });
-  await assert.rejects(FetchGr8rClient.create({ env: {} }, tokenOnlyConfigEnv, context), /GR8R_TOKEN is set without GR8R_URL/u);
+  await assert.rejects(FetchGr8rClient.create({ env: {} }, tokenOnlyConfigEnv, context), /Gr8r token has no server URL/u);
 
   // Explicit trusted defaultUrl still permits constructor fallback when saved config has an empty URL.
   const emptyUrlEnv = new NodeExecutionEnv({ cwd: fixture.directory });
