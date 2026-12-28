@@ -1,0 +1,10 @@
+{
+  "extends": "@earendil-works/pi-roam/tsconfig.plugin.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "noUncheckedIndexedAccess": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true
+  },
+  "include": ["*.ts", "*.tsx", "../server/test/roam-card.test.tsx"]
+}

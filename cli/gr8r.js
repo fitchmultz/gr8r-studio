@@ -15,13 +15,15 @@ export {
   normalizeApiBase,
   normalizeTaskStatus,
   readUserConfig,
+  resolveEffectiveApiBase,
   resolveSessionAgent,
+  resolveSessionAgentIdentity,
   resolveSessionId,
   resolveSessionNameFromFile,
   taskReceiptOptions,
   writeUserConfig,
 } from './client.js';
-export { formatTaskDetail, projectArchiveNote, taskArchiveNote } from './format.js';
+export { formatTaskDetail, formatTaskStatus, projectArchiveNote, taskArchiveNote } from './format.js';
 
 /**
  * @typedef {{

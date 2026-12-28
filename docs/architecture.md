@@ -52,7 +52,12 @@ Task specifications use GitHub Flavored Markdown (`descMd`); the reader also ren
 
 ## Shared workspace
 
-The Pi tool in `extensions/gr8r.js` loads `extensions/gr8r-actions.js` on demand. It uses the same client as `cli/gr8r.js`. Both go through `server/api.js`, which uses the browser's domain rules in `src/core/domain.js`. The server stores records in SQLite (`server/store-sqlite.js`) and attachments separately (`server/blobs.js`).
+Agent integrations share the tool schema (`extensions/gr8r-schema.js`) and action executor (`extensions/gr8r-action-core.js`), targeting the same server API (`server/api.js`) backed by the browser's domain rules (`src/core/domain.js`), SQLite persistence (`server/store-sqlite.js`), and disk attachments (`server/blobs.js`):
+
+- **Pi coding agent:** `extensions/gr8r.js` loads `extensions/gr8r-actions.js` on demand using the same HTTP client as `cli/gr8r.js`, provides the `/gr8r` view (`extensions/gr8r-view.js`), and emits Posthorse recovery evidence (`extensions/gr8r-recovery.js`).
+- **Pi Durable (`gr8r-studio/durable`):** `extensions/durable/index.js` exports `createGr8rDurableExtension` (implemented in `extensions/durable/core.js` with `extensions/durable/http-client.js`), persisting rewindable `asOf` conversation state (`fitchmultz.gr8r.session`), prompt sections, and `gr8r.intent`/`gr8r.receipt` crash-recovery memos.
+- **Pi Roam (`roam/`):** Declared via `package.json#chord.plugins`, `roam/worker.ts` contributes the `fitchmultz.gr8r` harness extension (direct `gr8r` tool plus codemode support) and `roam/web.tsx` contributes the transcript tool card (`roam/gr8r-card.tsx`, typed by `roam/tsconfig.json` and tested with `npm run test:roam`).
+- **Compatibility matrix:** `scripts/verify-6cell-matrix.mjs` and `scripts/compat-matrix/*` verify Official and Fitch Pi 1.12.0 coding-agent, Durable, and Roam hosts end to end against live ephemeral Gr8r servers.
 
 `POST /api/sync` seeds the
 initial workspace at revision `0`; once synced, browsers cache snapshots in
@@ -75,7 +80,12 @@ discarding either device's edits.
 Domain API routes (`/api/workspace`, `/api/projects`, `/api/tasks`,
 `/api/search`, `/api/activity`) apply single-entity mutations atomically on
 the server using the same domain invariants as the browser UI, advancing the
-workspace revision and notifying connected SSE clients.
+workspace revision and notifying connected SSE clients. Mutating routes also
+accept an `Idempotency-Key` header persisted in the SQLite `idempotency_keys`
+table inside the same transaction as the workspace commit (24-hour protected
+window), replaying identical retries with `x-idempotent-replay: true` and
+rejecting mismatched payloads with HTTP 409; `GET /api/config` and
+`GET /api/status` advertise `idempotencyKeys: true`.
 
 GitHub PR auto-linking (`POST /api/github/pull-requests` with `GR8R_TOKEN` or
 `POST /api/webhooks/github` signed with `GR8R_GITHUB_WEBHOOK_SECRET`) links

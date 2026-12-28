@@ -1335,9 +1335,9 @@ await test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is dis
   await invoke(['comment', 'add', 'PID-202', 'Progress note from Pi session'], { env: autoEnv });
   const viewWithAgent = await invoke(['task', 'view', 'PID-202'], { env: autoEnv });
   assert.match(viewWithAgent.stdout, /Claimed by: pi:worker-a/);
-  assert.match(viewWithAgent.stdout, /\[pi:abcdef12\]/);
+  assert.match(viewWithAgent.stdout, /\[pi:abcdef12-34567890\]/);
   const activityOut = await invoke(['activity', '-t', 'PID-202'], { env: autoEnv });
-  assert.match(activityOut.stdout, /Mitch Fultz \[pi:abcdef12\] commented on PID-202/);
+  assert.match(activityOut.stdout, /Mitch Fultz \[pi:abcdef12-34567890\] commented on PID-202/);
   await invoke(['task', 'release', 'PID-202', '--status', 'todo'], { env: autoEnv });
 
   await invoke(['comment', 'add', 'PID-202', 'Need owner sign-off on schema', '--needs-owner'], { env: autoEnv });
@@ -1472,4 +1472,95 @@ await test('gr8r CLI resolves Pi session identity, supports task create deps, va
 
   const inboxJson = parse((await invoke(['inbox', '-p', 'DOG', '--json'], { env })).stdout);
   assert.equal(required(rows(inboxJson.notifications).find(n => n.taskKey === 'DOG-202')).snippet, longComment);
+});
+
+await test('concurrent unnamed UUIDv7 sessions get distinct agent IDs and enforce 409 claim isolation while non-v7 UUIDs keep 8-char prefix', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-cli-uuidv7-'));
+  const srv = await startServer({ dataFile: path.join(dir, 'state.sqlite'), distDir: dir, token: 'v7-secret' });
+  t.after(async () => {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const baseEnv = {
+    HOME: dir,
+    GR8R_CONFIG: path.join(dir, 'config.json'),
+    GR8R_URL: `http://127.0.0.1:${String(srv.port)}`,
+    GR8R_TOKEN: 'v7-secret',
+  };
+  const sessionA = '0195a1b2-c3d4-7e5f-8a9b-111122223333';
+  const sessionB = '0195a1b2-c3d4-7e5f-9c0d-444455556666';
+  const nonV7 = '12345678-aaaa-4bbb-8ccc-1234567890ab';
+
+  using clientA = new Gr8rClient({ env: { ...baseEnv, PI_SESSION_ID: sessionA } });
+  using clientB = new Gr8rClient({ env: { ...baseEnv, PI_SESSION_ID: sessionB } });
+  using clientV4 = new Gr8rClient({ env: { ...baseEnv, PI_SESSION_ID: nonV7 } });
+
+  assert.equal(clientA.agent, 'pi:0195a1b2-22223333');
+  assert.equal(clientB.agent, 'pi:0195a1b2-55556666');
+  assert.notEqual(clientA.agent, clientB.agent);
+  assert.equal(clientV4.agent, 'pi:12345678');
+
+  await clientA.request('POST', '/projects', { name: 'Claims', key: 'CLM' });
+  const created = await clientA.request('POST', '/tasks', { project: 'CLM', title: 'Concurrent claim target' });
+  const taskKey = string(record(created.task).key);
+
+  const claimed = await clientA.request('POST', `/tasks/${encodeURIComponent(taskKey)}/claim`, { sessionId: sessionA });
+  assert.equal(record(claimed.task).claimedBy, 'pi:0195a1b2-22223333');
+
+  await assert.rejects(clientB.request('POST', `/tasks/${encodeURIComponent(taskKey)}/claim`, { sessionId: sessionB }), err => {
+    assert.ok(err instanceof Error && 'status' in err);
+    assert.equal(err.status, 409);
+    return true;
+  });
+});
+
+await test('non-JSON HTTP 200 HTML response rejects with outcomeUnknown on writes and idempotencyKey header is forwarded', async t => {
+  /** @type {Array<{ method: string | undefined; url: string | undefined; idempotencyKey: string | string[] | undefined }>} */
+  const seen = [];
+  const options = await startEndpoint(t, (req, res) => {
+    seen.push({ method: req.method, url: req.url, idempotencyKey: req.headers['idempotency-key'] });
+    if (req.url === '/api/html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body>Login required</body></html>');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ rev: 1, task: { key: 'AA-1' }, results: [{ rev: 1, task: { key: 'AA-1' } }] }));
+  });
+
+  using client = new Gr8rClient({ ...options, token: 'test-token' });
+
+  await assert.rejects(client.request('GET', '/html'), err => {
+    assert.ok(err instanceof Error);
+    assert.match(err.message, /Invalid JSON response from GET .*\/api\/html \(HTTP 200, content-type: text\/html; charset=utf-8\)/);
+    assert.equal('status' in err ? err.status : undefined, 200);
+    assert.notEqual('outcomeUnknown' in err ? err.outcomeUnknown : undefined, true);
+    return true;
+  });
+
+  await assert.rejects(client.request('POST', '/html', { title: 'Test' }), err => {
+    assert.ok(err instanceof Error);
+    assert.match(err.message, /Invalid JSON response from POST .*\/api\/html \(HTTP 200, content-type: text\/html; charset=utf-8\)/);
+    assert.equal('status' in err ? err.status : undefined, 200);
+    assert.equal('outcomeUnknown' in err ? err.outcomeUnknown : undefined, true);
+    return true;
+  });
+
+  await client.request('POST', '/tasks', { title: 'Idempotent' }, undefined, { idempotencyKey: 'idem-create-1' });
+  for await (const item of client.patchTasks(['AA-1'], { status: 'done' }, { idempotencyKey: 'idem-patch-1' })) {
+    assert.equal(numeric(item.rev), 1);
+  }
+  for await (const item of client.patchTasks(['AA-1', 'AA-2'], { status: 'done' }, { idempotencyKey: 'idem-batch-1' })) {
+    assert.equal(numeric(item.rev), 1);
+  }
+
+  assert.deepEqual(
+    seen.slice(-3).map(entry => [entry.method, entry.url, entry.idempotencyKey]),
+    [
+      ['POST', '/api/tasks', 'idem-create-1'],
+      ['PATCH', '/api/tasks/AA-1', 'idem-patch-1'],
+      ['PATCH', '/api/tasks', 'idem-batch-1'],
+    ],
+  );
 });

@@ -43,10 +43,15 @@ pi -e ./extensions/gr8r.js --skill ./skills/gr8r-studio/SKILL.md
 
 Type `/gr8r` to browse claimed and in-progress tasks without a model turn. Use `/gr8r GS` to filter by project or `/gr8r GS-106` to open a task directly. Scroll with the arrow or page keys. Press Esc, Enter or `q` to go back.
 
-You can also ask Pi: “Use Gr8r to list tasks that are unblocked and unclaimed.” The [Gr8r skill](skills/gr8r-studio/SKILL.md) covers claiming work, posting updates and linking pull requests.
+You can also ask Pi: “Use Gr8r to list tasks that are unblocked and unclaimed.” In the coding agent, `gr8r` is deferred and discovered via `tool_search`. The [Gr8r skill](skills/gr8r-studio/SKILL.md) covers claiming work, posting updates, reconciling interrupted writes, and linking pull requests.
+
+### Pi Durable and Pi Roam
+
+- **Pi Durable (`gr8r-studio/durable`):** Import `createGr8rDurableExtension` from `gr8r-studio/durable` and register it with your Durable registry. The server's SQLite `Idempotency-Key` support enables safe crash recovery on upgraded servers.
+- **Pi Roam (`roam/`):** Load this repository as a Chord plugin (`fitchmultz.gr8r`, declared in `package.json#chord.plugins`). Roam registers `gr8r` directly (plus `tools.gr8r()` in codemode, without `tool_search`) and adds a transcript tool card (`roam/web.tsx`).
 
 ## Working on Gr8r Studio
 
-See the [architecture guide](docs/architecture.md) for how the browser and server share changes. AI agents exploring or editing the repo should start with [AGENTS.md](AGENTS.md).
+See the [architecture guide](docs/architecture.md) for how the browser, server, and Pi runtimes share changes. AI agents exploring or editing the repo should start with [AGENTS.md](AGENTS.md). Run `npm run test:roam` for Roam card UI tests and `node scripts/verify-6cell-matrix.mjs` to verify across Official and Fitch Pi coding-agent, Durable, and Roam hosts.
 
 We test on macOS, Linux and Android (Termux). Windows support for the Pi extension and skill is best effort. Issues and pull requests for Windows bugs are welcome.

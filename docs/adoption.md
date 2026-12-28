@@ -25,9 +25,9 @@ Note on live git inventory: `HEAD` at `49aebf0` has **137** tracked files: **24*
 ### Formatting and linting ownership
 
 - **Tier 1 (untouched upstream):** Keep upstream ESLint/Prettier native checks. Excluded from `.oxlintrc.json` and `.oxfmtrc.json`. Upstream `.prettierrc.json`, `.prettierignore`, and `.editorconfig` remain pristine.
-- **Tier 2 (fork-owned):** **100** total Tier 2 files on `HEAD` vs `upstream/main` (**60** `.js`, **13** `.d.ts`, and **27** other docs/config/image/style files; base `49aebf0` had **57** total with **38** `.js`). Enforced via `.oxlintrc.json` (v6.2 Appendix A, `typeAware: true`, `denyWarnings: true`, selecting all **73** Tier 2 lint targets: **60** fork-owned `.js` files plus **13** fork-owned `.d.ts` files; 0 untouched or mixed `.js` files), `.oxfmtrc.json` (`printWidth: 160`, 2 spaces, `singleQuote: true`, `trailingComma: "all"`, `arrowParens: "avoid"`, LF, final newline, `sortImports: false`), `tsconfig.fork-node.json`, `tsconfig.fork-browser.json`, and `tsconfig.fork-types.json` (`skipLibCheck: false`).
+- **Tier 2 (fork-owned):** **127** total Tier 2 files on this branch vs `upstream/main` (**69** `.js`, **6** `.mjs`, **4** `.ts`, **3** `.tsx`, **13** `.d.ts`, and **32** other docs/config/image/style files; base `49aebf0` had **57** total with **38** `.js`). Enforced via `.oxlintrc.json` (v6.2 Appendix A, `typeAware: true`, `denyWarnings: true`, selecting all **95** Tier 2 lint targets: **69** `.js`, **6** `.mjs`, **4** `.ts`, **3** `.tsx`, and **13** `.d.ts` files; 0 untouched or mixed `.js` files), `.oxfmtrc.json` (`printWidth: 160`, 2 spaces, `singleQuote: true`, `trailingComma: "all"`, `arrowParens: "avoid"`, LF, final newline, `sortImports: false`), `tsconfig.fork-node.json`, `tsconfig.fork-browser.json`, `tsconfig.fork-types.json` (`skipLibCheck: false`), and `roam/tsconfig.json`.
 - **Tier 3 (mixed ownership):** Checked by ESLint (`eslint .`) and Prettier (`prettier --ignore-path .prettierignore.fork --check .`). Axes 1 to 4 enforced on fork-changed hunks and seams (including `src/core/store.js`).
-- **Seam declarations (new Tier 2 `.d.ts`):** Sibling `.d.ts` files type the 11 directly imported upstream `.js` modules so `tsc` checks strictly the **60** fork-owned `.js` files (out of **100** total Tier 2 files) without modifying upstream sources or using `@ts-nocheck`: `types/fork-domain.d.ts`, `src/actions/actions.d.ts`, `src/core/constants.d.ts`, `src/core/icons.d.ts`, `src/core/store.d.ts`, `src/core/utils.d.ts`, `src/data/seed.d.ts`, `src/overlays/modals.d.ts`, `src/shell/layout.d.ts`, `src/shell/render.d.ts`, `src/ui/helpers.d.ts`, `src/ui/toast.d.ts` (plus `types/vite-env.d.ts` for **13** `.d.ts` files total).
+- **Seam declarations (new Tier 2 `.d.ts`):** Sibling `.d.ts` files type the 11 directly imported upstream `.js` modules so `tsc` checks strictly the fork-owned JS/TS files (out of **127** total Tier 2 files) without modifying upstream sources or using `@ts-nocheck`: `types/fork-domain.d.ts`, `src/actions/actions.d.ts`, `src/core/constants.d.ts`, `src/core/icons.d.ts`, `src/core/store.d.ts`, `src/core/utils.d.ts`, `src/data/seed.d.ts`, `src/overlays/modals.d.ts`, `src/shell/layout.d.ts`, `src/shell/render.d.ts`, `src/ui/helpers.d.ts`, `src/ui/toast.d.ts` (plus `types/vite-env.d.ts` for **13** `.d.ts` files total).
 - **Scoped `skipLibCheck: true`:** Confined solely to `tsconfig.fork-node.json` because transitive dependency `node_modules/@google/genai/dist/node/node.d.ts` (via `@earendil-works/pi-ai`) fails on missing browser globals (`RequestInfo`, `ErrorEvent`, `HeadersInit`). All maintained `.d.ts` declarations are checked with `skipLibCheck: false` in `tsconfig.fork-types.json`.
 
 ### Tier 1 — Untouched upstream files (24)
@@ -139,6 +139,15 @@ Added by this conformance migration:
 - `src/ui/helpers.d.ts`
 - `src/ui/toast.d.ts`
 
+Added for Pi 6-cell compatibility (Durable export, Roam plugin, idempotency, and verification matrix, 27 files):
+
+- `cli/client-helpers.js`, `cli/task-format.js`
+- `extensions/gr8r-action-core.js`, `extensions/gr8r-schema.js`
+- `extensions/durable/index.js`, `extensions/durable/core.js`, `extensions/durable/http-client.js`
+- `roam/README.md`, `roam/package.json`, `roam/plugin.json`, `roam/plugin.ts`, `roam/tsconfig.json`, `roam/worker.ts`, `roam/web.tsx`, `roam/gr8r-card.tsx`, `roam/gr8r-card.module.css`, `roam/card-data.ts`, `roam/messages.ts`
+- `scripts/verify-6cell-matrix.mjs`, `scripts/compat-matrix/{cell-coding-agent,cell-durable,cell-roam,common,fork-host-hook}.mjs`
+- `server/test/durable-compat.test.js`, `server/test/roam-card.test.tsx`, `server/test/roam-ui.test.js`
+
 ### Tier 3 — Mixed-ownership patched upstream files (56)
 
 - `.github/workflows/ci.yml`
@@ -200,13 +209,15 @@ Added by this conformance migration:
 
 ## Verification commands
 
-- `npm run format:check` — `prettier --ignore-path .prettierignore.fork --check . && oxfmt --check .`
-- `npm run lint` — `eslint . && oxlint --type-aware --deny-warnings .`
-- `npm run typecheck` — `tsc -p tsconfig.fork-types.json --noEmit && tsc -p tsconfig.fork-node.json --noEmit && tsc -p tsconfig.fork-browser.json --noEmit`
+- `npm run format:check`: `prettier --ignore-path .prettierignore.fork --check . && oxfmt --check .`
+- `npm run lint`: `eslint . && oxlint --type-aware --deny-warnings .`
+- `npm run typecheck`: `tsc -p tsconfig.fork-types.json --noEmit && tsc -p tsconfig.fork-node.json --noEmit && tsc -p tsconfig.fork-browser.json --noEmit && tsc -p roam/tsconfig.json --noEmit`
 - `actionlint -shellcheck "$(command -v shellcheck)" .github/workflows/ci.yml`
-- `npm test` — `node --test 'server/test/*.test.js'`
-- `npm run build` — `vite build`
-- Tier 1 check — `git diff --quiet upstream/main HEAD -- <all 24 Tier 1 paths>`
+- `npm test`: `node --test 'server/test/*.test.js'`
+- `npm run test:roam`: `node --import @earendil-works/pi-roam/v1/testing/register --test server/test/roam-card.test.tsx`
+- `node scripts/verify-6cell-matrix.mjs`: 6-cell compatibility harness across Official and Fitch Pi coding-agent, Durable, and Roam hosts
+- `npm run build`: `vite build`
+- Tier 1 check: `git diff --quiet upstream/main HEAD -- <all 24 Tier 1 paths>`
 
 ## Axes 1 to 4 fixes completed on branch `chore/standards-v1-5`
 

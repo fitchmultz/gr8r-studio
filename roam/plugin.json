@@ -1,0 +1,8 @@
+{
+  "name": "fitchmultz.gr8r",
+  "version": "1.0.0",
+  "title": "Gr8r Studio",
+  "description": "Read and update Gr8r Studio projects, tasks, claims, comments, subtasks, and docs.",
+  "icon": "task_alt",
+  "default": "on"
+}

@@ -1,0 +1,662 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { asRecord, isOutcomeUnknown, parseJson, rec, recs, str } from '../../cli/json.js';
+import { FetchGr8rClient, GR8R_SECTION_KEY, createGr8rDurableExtension, createGr8rDurableExtensionWithPrimitives } from '../../extensions/durable/index.js';
+import { startServer } from '../server.js';
+
+/** @import { TestContext } from 'node:test' */
+/** @import { JsonObject, Conversation, Extension, ToolExecutionResult, Harness as DurableHarness } from '@earendil-works/pi-durable' */
+/** @import { ExecutionEnv } from '@earendil-works/pi-durable/env' */
+/** @import { DurableOptions } from '../../extensions/durable/core.js' */
+/** @typedef {Awaited<ReturnType<typeof workspace>>} Workspace */
+
+const { BACKGROUND_CONTEXT: context } = await import('@earendil-works/chord/context');
+const { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } = await import('@earendil-works/pi-ai');
+const { Harness, ProviderDoc, createRegistry } = await import('@earendil-works/pi-durable');
+const { NodeExecutionEnv } = await import('@earendil-works/pi-durable/env/node');
+const { openNodeSqliteStorage } = await import('@earendil-works/pi-durable/storage/sqlite/node');
+
+await test('Roam facets and shared action modules have no runtime or loader dependencies on other Pi hosts', async () => {
+  const paths = [
+    'extensions/durable/http-client.js',
+    'extensions/durable/core.js',
+    'roam/plugin.ts',
+    'roam/worker.ts',
+    'roam/web.tsx',
+    'roam/messages.ts',
+    'roam/card-data.ts',
+    'roam/gr8r-card.tsx',
+    'extensions/gr8r-schema.js',
+    'extensions/gr8r-action-core.js',
+    'extensions/gr8r-shared.js',
+    'cli/client-helpers.js',
+    'cli/task-format.js',
+    'cli/json.js',
+  ];
+  for (const path of paths) {
+    const source = await readFile(new URL('../../' + path, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /\bimport\s*(?:\(|\.\s*meta\b)|\b__(?:dirname|filename)\b/u, path);
+    assert.doesNotMatch(source, /\b(?:BACKGROUND_CONTEXT|withTicks)\b/u, path);
+    assert.doesNotMatch(source, /['"](?:node:|@earendil-works\/pi-(?:coding-agent|tui|durable)\b|(?:@sinclair\/)?typebox\b)/u, path);
+  }
+});
+
+/** @param {TestContext} t @param {string} [project] */
+async function workspace(t, project = 'AA') {
+  const directory = await mkdtemp(join(tmpdir(), 'gr8r-durable-'));
+  const token = 'durable-local-test';
+  const server = await startServer({ dataFile: join(directory, 'state.sqlite'), distDir: directory, token, trustBootstrap: 'none' });
+  const url = 'http://127.0.0.1:' + String(server.port);
+  const options = { url, token, env: {} };
+  const client = new FetchGr8rClient(options);
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  /** @type {DurableHarness | undefined} */
+  let current;
+  /** @type {unknown[]} */
+  const reports = [];
+  t.after(async () => {
+    await current?.close(context);
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+    assert.deepEqual(reports, []);
+  });
+
+  /** @param {Extension} [extension] @param {ExecutionEnv} [env] */
+  async function open(extension = createGr8rDurableExtension(options), env) {
+    await current?.close(context);
+    const registry = createRegistry();
+    registry.install(extension);
+    const storage = await openNodeSqliteStorage(join(directory, 'session.sqlite'));
+    const harness = await Harness.open(
+      storage,
+      { models, registry, ...(env ? { env: () => env } : {}), onReport: report => reports.push(report.error) },
+      context,
+    );
+    current = harness;
+    const root = await harness.root(context, { agent: { model: { provider: 'faux', modelId: 'faux-1' } } });
+    harness.resume();
+    return { harness, root };
+  }
+
+  /** @param {Conversation} conversation @param {JsonObject} args */
+  async function submit(conversation, args) {
+    const toolCall = fauxToolCall('gr8r', args);
+    faux.setResponses([fauxAssistantMessage([toolCall], { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+    return conversation.submit({ type: 'input', content: 'Run Gr8r' }, context);
+  }
+
+  /** @param {Conversation} conversation @param {JsonObject} args */
+  async function call(conversation, args) {
+    const submission = await submit(conversation, args);
+    assert.equal((await submission.wait(context)).status, 'done');
+    const result = await lastToolResult(conversation);
+    assert.equal(result.isError, false, result.text);
+    return result;
+  }
+
+  await client.request('POST', '/projects', { key: project, name: 'Project ' + project });
+  return { options, client, open, submit, call, directory };
+}
+
+/** @param {Conversation} conversation */
+async function lastToolResult(conversation) {
+  const { messages } = await conversation.context(context);
+  const result = messages.findLast(message => message.role === 'toolResult');
+  assert.ok(result);
+  assert.equal(result.toolName, 'gr8r');
+  const text = result.content.map(part => (part.type === 'text' ? part.text : '')).join('\n');
+  return { text, content: result.content, isError: result.isError, details: asRecord(result.details) };
+}
+
+/** @param {DurableHarness} harness @param {Conversation} conversation */
+async function prompt(harness, conversation) {
+  const agent = await conversation.agent(context);
+  const section = agent.sections.find(item => item.key === GR8R_SECTION_KEY);
+  assert.ok(section);
+  const rendered = await section.render({ read: harness, conversationId: conversation.id, agent, shown: {}, env: undefined }, context);
+  assert.ok(rendered !== undefined);
+  return rendered;
+}
+
+await test('Roam can distinguish a missing task from an unconfirmed write in a Durable receipt', async t => {
+  const { open, submit, client } = await workspace(t);
+  const { root } = await open();
+  const submission = await submit(root, { action: 'task_view', keys: ['AA-404'] });
+  await submission.wait(context);
+  const result = await lastToolResult(root);
+  assert.equal(result.isError, true);
+  assert.equal(result.details.httpStatus, 404);
+  assert.equal(result.details.apiBase, client.apiBase);
+  assert.equal(result.details.outcomeUnknown, undefined);
+});
+
+await test('a real Durable conversation manages tasks, claims, comments, subtasks, docs, and bounded pages', async t => {
+  const { open, call, client } = await workspace(t);
+  const { root, harness } = await open();
+  /** @param {JsonObject} args */
+  const run = args => call(root, args);
+  assert.match((await run({ action: 'status' })).text, /connected/u);
+  assert.match((await run({ action: 'projects' })).text, /Project AA/u);
+  const keys = ['AA-201'];
+  const created = await run({ action: 'task_create', project: 'AA', title: 'First task', subtasks: ['Design', 'Build'] });
+  assert.deepEqual(created.details.keys, keys);
+  assert.equal(created.details.apiBase, client.apiBase);
+  await run({ action: 'task_create', project: 'AA', title: 'Second task' });
+  const first = await run({ action: 'tasks', project: 'AA', limit: 1 });
+  assert.equal(first.details.count, 2);
+  assert.deepEqual(first.details.page, { offset: 0, shownLines: 1, totalLines: 2 });
+  assert.equal(first.details.nextOffset, 1);
+  assert.equal(first.details.truncated, true);
+  assert.match(first.text, /Continue with gr8r\(.*"offset":1/u);
+  const last = await run({ action: 'tasks', project: 'AA', offset: 1, limit: 1 });
+  assert.match(last.text, /Second task/u);
+  assert.deepEqual(last.details.page, { offset: 1, shownLines: 1, totalLines: 2 });
+  assert.equal(last.details.nextOffset, undefined);
+  assert.equal(last.details.truncated, undefined);
+  assert.match((await run({ action: 'search', query: 'First task' })).text, /Task AA-201/u);
+  await run({ action: 'task_claim', keys, ttlMs: 60000 });
+  const session = await harness.snapshot(ProviderDoc, root.id, context);
+  assert.ok(session?.sessionId !== undefined);
+  const claimed = rec(await client.request('GET', '/tasks/AA-201'), 'task');
+  assert.equal(claimed.claimedSessionId, session.sessionId);
+  assert.match(str(claimed, 'claimedBy'), /^pi:/u);
+  await run({ action: 'task_release', keys, status: 'todo' });
+  assert.doesNotMatch(await prompt(harness, root), /AA-201/u);
+  const comment = await run({ action: 'comment_add', keys, text: 'Please confirm', needsOwner: true });
+  const commentId = /Posted comment (\S+)/u.exec(comment.text)?.[1];
+  assert.ok(commentId !== undefined);
+  assert.match((await run({ action: 'inbox', unread: true })).text, /Please confirm/u);
+  await run({ action: 'comment_update', keys, commentId, text: 'Confirmed', needsOwner: false });
+  assert.match((await run({ action: 'task_view', keys })).text, /Confirmed/u);
+  assert.match((await run({ action: 'subtask_done', keys, targets: ['1'] })).text, /1\/2 done/u);
+  assert.match((await run({ action: 'subtask_done', keys, all: true })).text, /2\/2 done/u);
+  const batch = ['AA-201', 'AA-202'];
+  assert.deepEqual((await run({ action: 'task_update', keys: batch, priority: 'high' })).details.keys, batch);
+  assert.match((await run({ action: 'task_done', keys })).text, /AA-201 \[done\]/u);
+  assert.match((await run({ action: 'task_cancel', keys: ['AA-202'] })).text, /AA-202 \[canceled\]/u);
+  const doc = await run({ action: 'doc_upsert', project: 'AA', title: 'Guide', body: 'Draft' });
+  const edited = await run({ action: 'doc_upsert', project: 'AA', doc: 'guide', body: '🌲'.repeat(16000) + 'end' });
+  assert.deepEqual(edited.details.keys, doc.details.keys);
+  const view = await run({ action: 'doc_view', project: 'AA', doc: 'guide' });
+  assert.ok(Buffer.byteLength(view.text) < 48 * 1024);
+  assert.match(view.text, /Continue with gr8r\(.*"offset":1/u);
+  assert.match((await run({ action: 'doc_view', project: 'AA', doc: 'guide', offset: 1 })).text, /end/u);
+});
+
+await test('without ProviderDoc, claim identities survive reopening but differ between forks and SQLite stores', async t => {
+  const { defineDoc, defineExtension, defineTool, section } = await import('@earendil-works/pi-durable');
+  const primitives = { defineDoc, defineExtension, defineTool, section };
+  /** @param {Workspace} fixture */
+  const open = fixture => fixture.open(createGr8rDurableExtensionWithPrimitives(primitives, fixture.options));
+  /** @param {Workspace} fixture @param {Conversation} conversation */
+  async function claim(fixture, conversation) {
+    const created = await fixture.client.request('POST', '/tasks', { project: 'AA', title: 'Claim check' });
+    const key = str(rec(created, 'task'), 'key');
+    await fixture.call(conversation, { action: 'task_claim', keys: [key] });
+    const claimed = rec(await fixture.client.request('GET', '/tasks/' + key), 'task');
+    const identity = str(claimed, 'claimedSessionId');
+    assert.notEqual(identity, '');
+    return identity;
+  }
+  const alpha = await workspace(t);
+  const { root } = await open(alpha);
+  const original = await claim(alpha, root);
+  const at = (await root.context(context)).entries.at(-1);
+  assert.ok(at);
+  const child = await root.fork(at.id, { ownership: { kind: 'ownerless' } }, context);
+  const forked = await claim(alpha, child);
+  assert.notEqual(forked, original);
+  assert.equal(await claim(alpha, (await open(alpha)).root), original);
+  const beta = await workspace(t);
+  const independent = await claim(beta, (await open(beta)).root);
+  assert.notEqual(independent, original);
+});
+
+await test('an oversized first row advances the page without splitting a UTF-8 character', async t => {
+  const fixture = await workspace(t);
+  const tasks = [
+    { key: 'AA-201', title: 'First', status: '🌲'.repeat(16000) },
+    { key: 'AA-202', title: 'Second', status: 'todo' },
+  ];
+  const extension = createGr8rDurableExtension({ ...fixture.options, fetch: () => Promise.resolve(Response.json({ tasks, rev: 1 })) });
+  const { root } = await fixture.open(extension);
+  const first = await fixture.call(root, { action: 'tasks' });
+  assert.ok(first.text.isWellFormed());
+  assert.ok(Buffer.byteLength(first.text) < 48 * 1024);
+  assert.match(first.text, /🌲… \[truncated\]\n\[Continue with gr8r\(.*"offset":1/u);
+  assert.deepEqual(first.details.keys, ['AA-201']);
+  assert.match((await fixture.call(root, { action: 'tasks', offset: 1 })).text, /Second/u);
+});
+
+await test('as-of fork changes and switching workspaces cannot alter or expose the parent prompt', async t => {
+  const alpha = await workspace(t);
+  const beta = await workspace(t);
+  const { harness, root } = await alpha.open();
+  await alpha.call(root, { action: 'task_create', project: 'AA', title: 'Alpha only' });
+  const head = (await root.context(context)).entries.at(-1);
+  assert.ok(head);
+  await alpha.call(root, { action: 'task_create', project: 'AA', title: 'After the fork point' });
+  const fork = await root.fork(head.id, { ownership: { kind: 'ownerless' } }, context);
+  assert.match(await prompt(harness, fork), /AA-201.*Alpha only/u);
+  assert.doesNotMatch(await prompt(harness, fork), /After the fork point/u);
+  await alpha.call(fork, { action: 'task_done', keys: ['AA-201'] });
+  assert.doesNotMatch(await prompt(harness, fork), /Alpha only|AA-201/u);
+  assert.match(await prompt(harness, root), /AA-201.*Alpha only/u);
+  const switched = await alpha.open(createGr8rDurableExtension(beta.options));
+  assert.doesNotMatch(await prompt(switched.harness, switched.root), /Alpha only|AA-201/u);
+  await alpha.call(switched.root, { action: 'task_create', project: 'AA', title: 'Beta only' });
+  const betaPrompt = await prompt(switched.harness, switched.root);
+  assert.match(betaPrompt, /AA-201.*Beta only/u);
+  assert.doesNotMatch(betaPrompt, /Alpha only/u);
+  const original = await alpha.open();
+  assert.match(await prompt(original.harness, original.root), /AA-201.*Alpha only/u);
+  assert.doesNotMatch(await prompt(original.harness, original.root), /Beta only/u);
+});
+
+/** @param {AbortSignal | null | undefined} signal */
+async function untilClose(signal) {
+  assert.ok(signal);
+  if (!signal.aborted) {
+    await once(signal, 'abort');
+  }
+}
+
+/**
+ * Stop at a real scheduling boundary. Harness.close aborts the blocked invocation without settling it;
+ * the next open has only SQLite and the server to recover from.
+ * @param {Workspace} fixture
+ * @param {'read' | 'receipt' | 'intent' | 'dropped' | 'legacy' | 'upgraded' | 'downgraded' | 'probe-failure'} phase
+ * @param {() => void} [beforeResume]
+ */
+async function restart(fixture, phase, beforeResume) {
+  /** @type {PromiseWithResolvers<void>} */
+  const reached = Promise.withResolvers();
+  /** @type {Array<{key: string | null; task: unknown; replay: string | null}>} */
+  const writes = [];
+  /** @type {ToolExecutionResult[]} */
+  const results = [];
+  let reads = 0;
+  let recovering = false;
+  let recoveryRequests = 0;
+  let hasReceipt = false;
+  const legacy = () => phase === 'legacy' || (phase === 'upgraded' && !recovering) || (phase === 'downgraded' && recovering);
+  /** @type {typeof globalThis.fetch} */
+  const transport = async (input, init) => {
+    if (recovering) {
+      recoveryRequests += 1;
+      if (phase === 'probe-failure' && typeof input === 'string' && input.endsWith('/config')) {
+        throw new Error('Connection lost during recovery probe');
+      }
+    }
+    const response = await fetch(input, init);
+    const { pathname } = new URL(response.url);
+    if (pathname === '/api/config' && legacy()) {
+      await response.body?.cancel();
+      return Response.json({ authRequired: true });
+    }
+    if (pathname === '/api/tasks' && init?.method === 'GET') {
+      reads += 1;
+    }
+    if (pathname === '/api/tasks' && init?.method === 'POST') {
+      const key = new Headers(init.headers).get('idempotency-key');
+      const task = rec(asRecord(parseJson(await response.clone().text())), 'task');
+      writes.push({ key, task: task.key, replay: response.headers.get('x-idempotent-replay') });
+      if (phase === 'dropped' && !recovering) {
+        await response.body?.cancel();
+        throw new Error('Connection closed before the response arrived');
+      }
+      if (phase !== 'receipt' && !recovering) {
+        reached.resolve();
+        await untilClose(init.signal);
+        init.signal?.throwIfAborted();
+      }
+    }
+    return response;
+  };
+  const install = () => {
+    const extension = createGr8rDurableExtension({ ...fixture.options, fetch: transport });
+    const tool = extension.tools?.[0];
+    assert.ok(tool);
+    /** @type {Extension} */
+    const instrumented = {
+      ...extension,
+      tools: [
+        {
+          ...tool,
+          async execute(args, api, ctx) {
+            const result = await tool.execute(args, api, ctx);
+            assert.equal(result.kind, undefined);
+            results.push(result);
+            if (recovering) {
+              hasReceipt = (await api.memo('gr8r.receipt', ctx)) !== undefined;
+            }
+            if ((phase === 'receipt' || phase === 'read' || phase === 'dropped') && !recovering) {
+              reached.resolve();
+              await untilClose(ctx.abortSignal);
+            }
+            return result;
+          },
+        },
+      ],
+    };
+    return instrumented;
+  };
+  const first = await fixture.open(install());
+  const submission = await fixture.submit(first.root, phase === 'read' ? { action: 'tasks' } : { action: 'task_create', project: 'AA', title: 'Exactly once' });
+  await Promise.race([reached.promise, submission.wait(context).then(() => assert.fail('Tool settled before interruption'))]);
+  await first.harness.close(context);
+  recovering = true;
+  beforeResume?.();
+  const second = await fixture.open(install());
+  const resumed = await second.harness.submission(submission.id, context);
+  assert.ok(resumed);
+  assert.equal((await resumed.wait(context)).status, 'done');
+  const result = await lastToolResult(second.root);
+  return { result, results, reads, writes, recoveryRequests, hasReceipt, ...second };
+}
+
+await test('a pre-settlement read repeats after SQLite reopen', async t => {
+  const fixture = await workspace(t);
+  const { result, reads } = await restart(fixture, 'read');
+  assert.equal(reads, 2);
+  assert.equal(result.isError, false);
+  assert.match(result.text, /Tasks/u);
+});
+
+await test('a saved write receipt replays exactly without resolving the now-invalid endpoint', async t => {
+  const fixture = await workspace(t);
+  const { result, results, writes, recoveryRequests } = await restart(fixture, 'receipt', () => {
+    fixture.options.url = 'not a server URL';
+  });
+  assert.equal(writes.length, 1);
+  assert.equal(recoveryRequests, 0);
+  assert.equal(result.isError, false);
+  assert.equal(results.length, 2);
+  assert.ok(results[0]?.structuredOutput !== undefined);
+  assert.deepEqual(results[1], results[0]);
+  assert.deepEqual(result.content, results[0].output);
+});
+
+await test('an interrupted keyed write recovers the original server receipt and task after SQLite reopen', async t => {
+  const fixture = await workspace(t);
+  const { result, results, writes, harness, root, hasReceipt } = await restart(fixture, 'intent');
+  assert.equal(results.length, 1, 'the aborted invocation must reject rather than return a synthetic receipt');
+  assert.equal(hasReceipt, true);
+  assert.equal(result.isError, false, result.text);
+  assert.equal(writes.length, 2);
+  assert.ok(typeof writes[0]?.key === 'string');
+  assert.match(writes[0].key, /^gr8r-durable-[\x21-\x7e]+$/u);
+  assert.equal(writes[1]?.key, writes[0].key);
+  assert.equal(writes[1].replay, 'true');
+  assert.equal(writes[0].task, 'AA-201');
+  assert.deepEqual(result.details.keys, [writes[0].task]);
+  assert.match(await prompt(harness, root), /AA-201.*Exactly once/u);
+  assert.deepEqual(
+    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task.key),
+    ['AA-201'],
+  );
+});
+
+await test('a failed recovery probe preserves the transport error and never repeats the write', async t => {
+  const { result, writes, hasReceipt } = await restart(await workspace(t), 'probe-failure');
+  assert.equal(writes.length, 1);
+  assert.equal(hasReceipt, false);
+  assert.equal(result.details.status, 'uncertain');
+  assert.match(result.text, /Connection lost during recovery probe/u);
+});
+
+await test('idempotency probes distinguish unsupported servers from aborts and temporary failures', async () => {
+  const client = new FetchGr8rClient({
+    url: 'https://example.invalid',
+    env: {},
+    fetch: () => Promise.resolve(new Response('Unavailable', { status: 503 })),
+  });
+  await assert.rejects(client.supportsIdempotencyKeys(AbortSignal.abort()), { name: 'AbortError' });
+  await assert.rejects(client.supportsIdempotencyKeys(), /503/u);
+  for (const status of [200, 404, 405]) {
+    const legacy = new FetchGr8rClient({
+      url: 'https://example.invalid',
+      env: {},
+      fetch: () => Promise.resolve(Response.json({}, { status })),
+    });
+    assert.equal(await legacy.supportsIdempotencyKeys(), false);
+  }
+});
+
+await test('a lost subtask response preserves only the confirmed prefix in the receipt and session', async t => {
+  const fixture = await workspace(t);
+  await fixture.client.request('POST', '/tasks', { project: 'AA', title: 'Release', subtasks: ['Design', 'Build', 'Ship'] });
+  let writes = 0;
+  const { root, harness } = await fixture.open(
+    createGr8rDurableExtension({
+      ...fixture.options,
+      fetch: async (input, init) => {
+        const response = await fetch(input, init);
+        if (init?.method === 'PATCH' && ++writes === 2) {
+          await response.body?.cancel();
+          throw new Error('Lost second confirmation');
+        }
+        return response;
+      },
+    }),
+  );
+  const submission = await fixture.submit(root, { action: 'subtask_done', keys: ['AA-201'], all: true });
+  assert.equal((await submission.wait(context)).status, 'done');
+  const result = await lastToolResult(root);
+  assert.equal(writes, 2);
+  assert.equal(result.isError, true);
+  assert.equal(result.details.status, 'uncertain');
+  assert.equal(result.details.outcomeUnknown, true);
+  assert.deepEqual(result.details.keys, ['AA-201']);
+  assert.equal(result.details.count, 1);
+  assert.match(result.text, /1 subtask already completed on AA-201/u);
+  assert.match(result.text, /Lost second confirmation/u);
+  assert.match(await prompt(harness, root), /AA-201.*Release/u);
+});
+
+for (const mode of /** @type {const} */ (['legacy', 'upgraded', 'downgraded'])) {
+  await test('an interrupted write needs idempotency support at both dispatch and recovery: ' + mode, async t => {
+    const fixture = await workspace(t);
+    const { result, writes } = await restart(fixture, mode);
+    assert.equal(writes.length, 1);
+    assert.equal(result.isError, true);
+    assert.equal(result.details.status, 'uncertain');
+    assert.equal(result.details.outcomeUnknown, true);
+    assert.equal(result.details.idempotencyKey, writes[0]?.key);
+    assert.ok(result.text.includes(`Inspect ${fixture.client.apiBase}`));
+    assert.match(result.text, /outcome is uncertain.*gr8r action "search" or "tasks" before retrying/u);
+  });
+}
+
+await test('a lost first response leaves the write recoverable until the tool settles', async t => {
+  const { result, results, writes, hasReceipt } = await restart(await workspace(t), 'dropped');
+  assert.equal(results[0]?.isError, true);
+  assert.equal(asRecord(results[0].details).status, 'uncertain');
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1]?.replay, 'true');
+  assert.equal(result.isError, false);
+  assert.deepEqual(result.details.keys, ['AA-201']);
+  assert.equal(hasReceipt, true);
+});
+
+await test('changing GR8R_AGENT prevents replaying an interrupted write under a different identity', async t => {
+  const fixture = await workspace(t);
+  const { result, writes, recoveryRequests, hasReceipt } = await restart(fixture, 'intent', () => {
+    fixture.options.env = { GR8R_AGENT: 'different claimant' };
+  });
+  assert.equal(writes.length, 1);
+  assert.equal(recoveryRequests, 0);
+  assert.equal(result.isError, true);
+  assert.equal(result.details.status, 'uncertain');
+  assert.equal(hasReceipt, false);
+});
+
+await test('rejected recovery credentials cannot turn a committed write into a no-change receipt', async t => {
+  const fixture = await workspace(t);
+  const { result, writes, hasReceipt } = await restart(fixture, 'intent', () => {
+    fixture.options.token = 'revoked';
+  });
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0]?.task, 'AA-201');
+  assert.equal(result.isError, true);
+  assert.doesNotMatch(result.text, /No changes made/u);
+  assert.equal(result.details.status, 'uncertain');
+  assert.equal(result.details.apiBase, fixture.client.apiBase);
+  assert.ok(result.text.includes(`Inspect ${fixture.client.apiBase}`));
+  assert.equal(hasReceipt, false);
+});
+
+await test('an interrupted write outside the guaranteed recovery window is not sent again', async t => {
+  const { result, writes, recoveryRequests } = await restart(await workspace(t), 'intent', () => {
+    const now = Date.now;
+    t.mock.method(Date, 'now', () => now() + 23 * 60 * 60 * 1000);
+  });
+  assert.equal(writes.length, 1);
+  assert.equal(recoveryRequests, 0);
+  assert.equal(result.isError, true);
+  assert.equal(result.details.status, 'uncertain');
+});
+
+await test('after an endpoint change, interrupted writes direct verification to the original workspace', async t => {
+  const alpha = await workspace(t);
+  const beta = await workspace(t, 'BB');
+  const { result, writes, recoveryRequests } = await restart(alpha, 'intent', () => {
+    alpha.options.url = beta.options.url;
+  });
+  assert.equal(writes.length, 1);
+  assert.equal(recoveryRequests, 0);
+  assert.equal(result.isError, true);
+  assert.equal(result.details.status, 'uncertain');
+  assert.equal(result.details.apiBase, alpha.client.apiBase);
+  assert.ok(result.text.includes(`changed from ${alpha.client.apiBase} to ${beta.client.apiBase}`));
+  assert.ok(result.text.includes(`Inspect ${alpha.client.apiBase}`));
+});
+
+await test('an invalid endpoint on resume preserves the uncertain write warning and original operation', async t => {
+  const fixture = await workspace(t);
+  const { result, writes, recoveryRequests } = await restart(fixture, 'intent', () => {
+    fixture.options.url = 'not a server URL';
+  });
+  assert.equal(writes.length, 1);
+  assert.equal(recoveryRequests, 0);
+  assert.equal(result.isError, true);
+  assert.equal(result.details.status, 'uncertain');
+  assert.equal(result.details.apiBase, fixture.client.apiBase);
+  assert.equal(result.details.idempotencyKey, writes[0]?.key);
+  assert.match(result.text, /configuration is invalid.*GR8R_URL/u);
+  assert.ok(result.text.includes(`Restore or use ${fixture.client.apiBase}`));
+  assert.match(result.text, /verify state there.*before retrying/u);
+});
+
+await test('server URLs accept browser fragments but reject query strings and non-HTTP protocols', () => {
+  for (const url of ['https://example.invalid?workspace=one', 'ftp://example.invalid']) {
+    assert.throws(() => new FetchGr8rClient({ url, env: {} }), /Invalid Gr8r server URL.*omit query strings/u);
+  }
+  assert.equal(new FetchGr8rClient({ url: 'https://example.invalid/#workspace', env: {} }).apiBase, 'https://example.invalid/api');
+  assert.equal(new FetchGr8rClient({ url: 'https://example.invalid/workspace/api#tasks', env: {} }).apiBase, 'https://example.invalid/workspace/api');
+});
+
+await test('credentials embedded in server URLs are rejected without echoing secrets', () => {
+  for (const url of ['https://private-user@example.invalid', 'https://:private-password@example.invalid']) {
+    assert.throws(
+      () => new FetchGr8rClient({ url, env: {} }),
+      error => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /GR8R_TOKEN/u);
+        assert.doesNotMatch(error.message, /private-|example\.invalid/u);
+        return true;
+      },
+    );
+  }
+});
+
+await test('invalid GR8R_URL returns an actionable error without dispatching a write', async t => {
+  const fixture = await workspace(t);
+  const extension = createGr8rDurableExtension({ env: { GR8R_URL: 'not a server URL' } });
+  const { root } = await fixture.open(extension);
+  const submission = await fixture.submit(root, { action: 'task_create', project: 'AA', title: 'Never sent' });
+  assert.equal((await submission.wait(context)).status, 'done');
+  const result = await lastToolResult(root);
+  assert.equal(result.isError, true);
+  assert.match(result.text, /task_create failed: .*GR8R_URL.*https?:\/\//u);
+  assert.match(result.text, /No changes made/u);
+});
+
+await test('fetch rejects an HTML write response even with HTTP 200, distinguishing pre-dispatch aborts', async () => {
+  const client = new FetchGr8rClient({
+    token: 'local',
+    env: {},
+    url: 'https://example.invalid',
+    fetch: () => Promise.resolve(new Response('<html>', { headers: { 'content-type': 'text/html' } })),
+  });
+  await assert.rejects(client.request('POST', '/tasks', {}), error => {
+    assert.equal(isOutcomeUnknown(error), true);
+    assert.match(String(error), /Invalid JSON.*text\/html/u);
+    return true;
+  });
+  await assert.rejects(client.request('POST', '/tasks', {}, AbortSignal.abort()), error => !isOutcomeUnknown(error));
+});
+
+await test('worker config uses the execution environment only in the absence of explicit credentials', async t => {
+  const fixture = await workspace(t);
+  /** @type {string[]} */
+  const calls = [];
+  const executionEnv = new NodeExecutionEnv({ cwd: fixture.directory });
+  executionEnv.readTextFile = path => {
+    calls.push(path);
+    return Promise.resolve({ ok: true, value: JSON.stringify(fixture.options) });
+  };
+  const { root } = await fixture.open(createGr8rDurableExtension({ env: {}, defaultUrl: 'https://example.invalid' }), executionEnv);
+  assert.match((await fixture.call(root, { action: 'projects' })).text, /Project AA/u);
+  const override = await FetchGr8rClient.create({ env: { GR8R_URL: 'https://override.invalid' } }, executionEnv, context);
+  assert.equal(override.apiBase, 'https://override.invalid/api');
+  assert.deepEqual(calls, ['~/.config/gr8r/config.json']);
+});
+
+await test('failed token refresh retains the explicit token and original authorization response', async () => {
+  /** @type {Array<string | null>} */
+  const headers = [];
+  /** @type {DurableOptions} */
+  const options = {
+    url: 'https://example.invalid',
+    token: 'original',
+    env: {},
+    fetch: (input, init) => {
+      if (typeof input === 'string' && input.endsWith('/config')) {
+        return Promise.resolve(Response.json({ authRequired: true }));
+      }
+      headers.push(new Headers(init?.headers).get('authorization'));
+      return Promise.resolve(Response.json({ error: 'Access denied' }, { status: 403 }));
+    },
+  };
+  const client = new FetchGr8rClient(options);
+  for (let call = 0; call < 2; call++) {
+    await assert.rejects(client.request('GET', '/tasks'), { status: 403, payload: { error: 'Access denied' } });
+  }
+  assert.deepEqual(headers, ['Bearer original', 'Bearer original']);
+});
+
+await test('bootstrap never resends a rejected token when config returns the same value', async () => {
+  for (const status of [401, 403]) {
+    let requests = 0;
+    const client = new FetchGr8rClient({
+      url: 'https://example.invalid',
+      env: {},
+      fetch: input => {
+        if (typeof input === 'string' && input.endsWith('/config')) {
+          return Promise.resolve(Response.json({ token: 'unchanged' }));
+        }
+        requests += 1;
+        return Promise.resolve(Response.json({ error: 'Access denied' }, { status }));
+      },
+    });
+    await assert.rejects(client.request('POST', '/tasks', {}), { status, payload: { error: 'Access denied' } });
+    assert.equal(requests, 1);
+  }
+});

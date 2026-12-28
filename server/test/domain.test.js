@@ -1845,6 +1845,23 @@ await test('cross-project follow-ups, structured completion receipts, and commen
   assert.equal(comment.needsOwner, false);
 });
 
+await test('only the original unnamed Pi session can upgrade its legacy UUIDv7 claim', () => {
+  const { data } = createDefaultState(FIXED_NOW);
+  const project = createProject(data, { name: 'Claim upgrade', key: 'UP' }, { now: FIXED_NOW });
+  const task = createTask(data, { project: project.id, title: 'Resume work' }, { now: FIXED_NOW });
+  const sessionId = '019b7e01-1234-7123-89ab-1234deadbeef';
+  const agent = 'pi:019b7e01-deadbeef';
+  claimTask(data, task, { agent: 'pi:019b7e01', sessionId, now: FIXED_NOW });
+  assert.throws(() => claimTask(data, task, { agent: 'pi:019b7e01-cafefeed', sessionId: '019b7e01-1234-7123-89ab-1234cafefeed', now: FIXED_NOW + 1 }), {
+    status: 409,
+  });
+  assert.throws(() => claimTask(data, task, { agent: 'pi:explicit', sessionId, now: FIXED_NOW + 1 }), { status: 409 });
+  const upgraded = claimTask(data, task, { agent, sessionId, now: FIXED_NOW + 2 });
+  assert.equal(upgraded.claimedBy, agent);
+  assert.equal(upgraded.claimedSessionId, sessionId);
+  assert.throws(() => claimTask(data, task, { agent: 'pi:explicit', sessionId, now: FIXED_NOW + 3 }), { status: 409 });
+});
+
 await test('claims expire at their TTL and clear on review, completion, cancellation, and a closing PR merge', () => {
   const state = createDefaultState(FIXED_NOW);
   const p = createProject(state.data, { name: 'Expiring claims', key: 'TTL' }, { now: FIXED_NOW });

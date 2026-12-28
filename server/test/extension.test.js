@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { Gr8rClient, runCli } from '../../cli/gr8r.js';
+import { executeGr8rAction } from '../../extensions/gr8r-action-core.js';
 import gr8rExtension from '../../extensions/gr8r.js';
 import { startServer } from '../server.js';
 
@@ -17,7 +18,7 @@ const execFileAsync = promisify(execFile);
 /** @typedef {import('@earendil-works/pi-coding-agent').ToolDefinition} PiToolDefinition */
 /** @typedef {import('@earendil-works/pi-coding-agent').ToolExposure} PiToolExposure */
 /** @typedef {{ type: 'text'; text: string }} TextContent */
-/** @typedef {{ rev?: number; keys?: string[]; count?: number; action?: string; text?: string; nextOffset?: number }} ToolDetails */
+/** @typedef {{ rev?: number; keys?: string[]; count?: number; action?: string; text?: string; nextOffset?: number; apiBase?: string }} ToolDetails */
 /** @typedef {{ isError?: boolean; content: TextContent[]; details: ToolDetails; structuredContent?: ToolDetails }} ToolResult */
 /** @typedef {{ text: string; details: ToolDetails; structuredContent: ToolDetails }} CallResult */
 /** @typedef {{ name: string; description?: string; label: string; exposure: PiToolExposure; promptGuidelines: string[]; parameters: PiToolDefinition['parameters']; outputSchema: NonNullable<PiToolDefinition['outputSchema']>; execute: (id: string, args: unknown, signal?: AbortSignal, onUpdate?: unknown, ctx?: unknown) => Promise<unknown> }} RegisteredTool */
@@ -105,6 +106,9 @@ function isToolDetails(value) {
     return false;
   }
   if (value.nextOffset !== undefined && typeof value.nextOffset !== 'number') {
+    return false;
+  }
+  if (value.apiBase !== undefined && typeof value.apiBase !== 'string') {
     return false;
   }
   return true;
@@ -327,9 +331,7 @@ function register(search = {}, appendEntry) {
   /** @type {string[]} */
   const warnings = [];
   gr8rExtension({
-    appendEntry: (customType, data) => {
-      appendEntry?.(customType, data);
-    },
+    ...(appendEntry ? { appendEntry } : {}),
     registerTool: (/** @type {RegisteredTool} */ tool) => {
       tools.push(tool);
     },
@@ -1014,7 +1016,7 @@ await test('task receipts show one unchecked result from the returned task witho
   );
   assert.deepEqual(
     Object.keys(marked.details).sort((a, b) => a.localeCompare(b)),
-    ['action', 'count', 'keys', 'rev'],
+    ['action', 'apiBase', 'count', 'keys', 'rev'],
   );
 });
 
@@ -2208,4 +2210,470 @@ await test('gr8r extension defers loading gr8r-actions.js, cli/gr8r.js, and src/
   assert.ok(afterExecute.some(url => url.endsWith('/extensions/gr8r-actions.js')));
   assert.ok(afterExecute.some(url => url.endsWith('/cli/gr8r.js')));
   assert.ok(afterExecute.some(url => url.endsWith('/src/core/domain.js')));
+});
+
+await test('non-JSON HTTP 200 HTML response and malformed or whitespace confirmations reject with outcomeUnknown', async t => {
+  const htmlServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><body>Proxy auth page</body></html>');
+  });
+  htmlServer.listen(0, '127.0.0.1');
+  await once(htmlServer, 'listening');
+  t.after(
+    () =>
+      new Promise(resolve => {
+        htmlServer.closeAllConnections();
+        htmlServer.close(() => {
+          resolve(undefined);
+        });
+      }),
+  );
+  const addr = htmlServer.address();
+  assert.ok(addr !== null && typeof addr === 'object');
+  const prevUrl = process.env.GR8R_URL;
+  const prevToken = process.env.GR8R_TOKEN;
+  const prevConfig = process.env.GR8R_CONFIG;
+  process.env.GR8R_URL = `http://127.0.0.1:${String(addr.port)}`;
+  process.env.GR8R_TOKEN = 'test-token';
+  process.env.GR8R_CONFIG = '/dev/null';
+  t.after(() => {
+    if (prevUrl === undefined) {
+      delete process.env.GR8R_URL;
+    } else {
+      process.env.GR8R_URL = prevUrl;
+    }
+    if (prevToken === undefined) {
+      delete process.env.GR8R_TOKEN;
+    } else {
+      process.env.GR8R_TOKEN = prevToken;
+    }
+    if (prevConfig === undefined) {
+      delete process.env.GR8R_CONFIG;
+    } else {
+      process.env.GR8R_CONFIG = prevConfig;
+    }
+  });
+
+  const { tool, emit } = register();
+  t.after(() => emit('session_shutdown'));
+  const ctx = {
+    sessionManager: {
+      getSessionId: () => 'html-session',
+      getSessionName: () => 'tester',
+    },
+  };
+  const created = expectToolResult(await tool.execute('call-html', { action: 'task_create', project: 'AA', title: 'Should fail' }, undefined, undefined, ctx));
+  assert.equal(created.isError, true);
+  assert.equal(created.details.count, 0);
+  assert.equal(created.structuredContent, undefined);
+  assert.match(firstText(created), /Invalid JSON response.*HTTP 200/);
+  assert.match(firstText(created), /unknown outcome/);
+  assert.match(firstText(created), /action "tasks" or "search"/);
+  assert.doesNotMatch(firstText(created), /action "task_view"/);
+  assert.doesNotMatch(firstText(created), /Created \[\]/);
+
+  /**
+   * @param {unknown} response
+   * @returns {import('../../extensions/gr8r-action-core.js').Gr8rActionClient}
+   */
+  const mockClient = response => ({
+    apiBase: 'http://127.0.0.1:9999/api',
+    agent: 'pi:tester',
+    sessionId: 'mock-session',
+    request: async () => response,
+    taskViews: async () => [],
+    async *patchTasks() {
+      if (isRecord(response)) {
+        yield response;
+      }
+    },
+    markSubtasksDone: async () => ({
+      rev: isRecord(response) ? response.rev : undefined,
+      task: isRecord(response) && isRecord(response.task) ? response.task : {},
+      results: [],
+    }),
+  });
+
+  const malformedCases = [
+    { args: { action: 'task_create', project: 'AA', title: 'Whitespace key' }, response: { rev: 1, task: { key: '   ' } } },
+    { args: { action: 'task_create', project: 'AA', title: 'Missing rev' }, response: { rev: '1', task: { key: 'AA-1' } } },
+    { args: { action: 'comment_add', keys: ['AA-1'], text: 'Hello' }, response: { rev: 2, comment: { id: '  ', taskKey: 'AA-1' } } },
+    { args: { action: 'comment_add', keys: ['AA-1'], text: 'Hello' }, response: { rev: 2, comment: { id: 'c1', taskKey: '\t ' } } },
+    { args: { action: 'doc_upsert', project: 'AA', title: 'Doc', body: 'hi' }, response: { rev: 3, doc: { id: '   ' } } },
+    { args: { action: 'subtask_done', keys: ['AA-1'], all: true }, response: { rev: 4, task: { key: '  ' } } },
+  ];
+  for (const item of malformedCases) {
+    await assert.rejects(
+      executeGr8rAction(item.args, mockClient(item.response), () => {}),
+      err => {
+        assert.ok(err instanceof Error);
+        assert.equal('outcomeUnknown' in err ? err.outcomeUnknown : undefined, true);
+        return true;
+      },
+    );
+  }
+});
+
+/** @param {import('node:test').TestContext} t */
+async function betaWorkspace(t) {
+  const betaDir = await mkdtemp(join(tmpdir(), 'gr8r-ext-beta-'));
+  const betaSrv = await startServer({ dataFile: join(betaDir, 'state.sqlite'), distDir: betaDir, token: 'beta-token' });
+  t.after(async () => {
+    await betaSrv.close();
+    await rm(betaDir, { recursive: true, force: true });
+  });
+  const betaUrl = `http://127.0.0.1:${String(betaSrv.port)}`;
+  const betaClient = new Gr8rClient({ url: betaUrl, token: 'beta-token', env: { GR8R_CONFIG: '/dev/null' } });
+  t.after(() => betaClient.destroy());
+  await betaClient.request('POST', '/projects', { key: 'AA', name: 'Beta' });
+  await betaClient.request('POST', '/tasks', { project: 'AA', title: 'Beta same-key task' });
+  return betaUrl;
+}
+
+await test('unscoped legacy direct, nested, and bash receipts never replay after URL changes or restart', async t => {
+  const { direct, cli, expect, evidence, ctx, branch } = await recoverySession(t);
+  const betaUrl = await betaWorkspace(t);
+  await direct({ action: 'task_create', project: 'AA', title: 'Legacy direct' });
+  await direct({ action: 'task_create', project: 'AA', title: 'Legacy nested' }, true);
+  await cli(['task', 'create', 'Legacy bash', '-p', 'AA']);
+  await expect(/Legacy bash.*\n.*Legacy nested.*\n.*Legacy direct/);
+  // Pre-upgrade branches have no API base in details or nested entries, and no bash scope tag.
+  for (const entry of branch) {
+    const details = entry.message && 'details' in entry.message ? entry.message.details : entry.data;
+    if (isRecord(details)) {
+      delete details.apiBase;
+    }
+  }
+  const legacy = branch.filter(entry => !isRecord(entry.data) || entry.data.toolCallId === undefined);
+  const replayCtx = { sessionManager: { ...ctx.sessionManager, getBranch: () => legacy } };
+  const host = register();
+  t.after(() => host.emit('session_shutdown'));
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  await host.emit('session_start', {}, replayCtx);
+  assert.equal(requests.mock.callCount(), 0);
+  process.env.GR8R_URL = betaUrl;
+  process.env.GR8R_TOKEN = 'beta-token';
+  await host.emit('agent_settled', {}, replayCtx);
+  await host.emit('session_tree', {}, replayCtx);
+  assert.equal(requests.mock.callCount(), 0);
+  assert.equal(evidence({}, host.events), '');
+  const reopened = register();
+  t.after(() => reopened.emit('session_shutdown'));
+  await reopened.emit('session_start', {}, replayCtx);
+  assert.equal(requests.mock.callCount(), 0);
+  assert.equal(evidence({}, reopened.events), '');
+});
+
+await test('bash receipts with an explicit workspace replay without custom entries only on that workspace', async t => {
+  const { branch, cli, ctx, expect, evidence } = await recoverySession(t);
+  const alphaUrl = process.env.GR8R_URL;
+  assert.ok(alphaUrl !== undefined);
+  const betaUrl = await betaWorkspace(t);
+  await cli(['--url', alphaUrl, 'task', 'create', 'Explicit flag', '-p', 'AA']);
+  await cli(['task', 'create', 'Explicit environment', '-p', 'AA']);
+  const assistant = branch.findLast(entry => entry.message?.role === 'assistant');
+  const content = assistant?.message?.content;
+  assert.ok(Array.isArray(content));
+  const args = expectRecord(expectRecord(content[0]).arguments);
+  args.command = `GR8R_URL=${alphaUrl} ${String(args.command)}`;
+  const replayCtx = { sessionManager: { ...ctx.sessionManager, getBranch: () => branch.filter(entry => entry.type === 'message') } };
+  const host = register();
+  t.after(() => host.emit('session_shutdown'));
+  await host.emit('session_start', {}, replayCtx);
+  await expect(/Explicit environment.*\n.*Explicit flag/, {}, host.events);
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  process.env.GR8R_URL = betaUrl;
+  process.env.GR8R_TOKEN = 'beta-token';
+  await host.emit('agent_settled', {}, replayCtx);
+  assert.equal(requests.mock.callCount(), 0);
+  assert.equal(evidence({}, host.events), '');
+});
+
+await test('bash workspace survives tree navigation and in-flight URL changes without appendEntry', async t => {
+  const { create, expect, evidence, ctx, branch } = await recoverySession(t);
+  await create('Alpha same-key task');
+  const alphaUrl = process.env.GR8R_URL;
+  const alphaToken = process.env.GR8R_TOKEN;
+  const betaUrl = await betaWorkspace(t);
+  const host = register();
+  t.after(() => host.emit('session_shutdown'));
+  await host.emit('session_start', {}, ctx);
+  process.env.GR8R_URL = betaUrl;
+  process.env.GR8R_TOKEN = 'beta-token';
+  await host.emit('agent_settled', {}, ctx);
+  const input = { command: 'gr8r task start AA-201' };
+  const call = { toolName: 'bash', toolCallId: 'bash-beta' };
+  branch.push({
+    type: 'message',
+    id: 'assistant',
+    message: { role: 'assistant', content: [{ type: 'toolCall', id: call.toolCallId, name: 'bash', arguments: input }] },
+  });
+  await host.emit('tool_call', { ...call, input }, ctx);
+  /** @type {string[]} */
+  const lines = [];
+  assert.equal(
+    await runCli(['task', 'start', 'AA-201'], {
+      stdout: line => {
+        lines.push(line);
+      },
+    }),
+    0,
+  );
+  process.env.GR8R_URL = alphaUrl;
+  process.env.GR8R_TOKEN = alphaToken;
+  await host.emit('session_tree', {}, ctx);
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  const receipt = { ...call, role: 'toolResult', content: [{ type: 'text', text: lines.join('\n') }] };
+  await host.emit('tool_result', { ...receipt, input }, ctx);
+  branch.push({ type: 'message', id: 'result', message: receipt });
+  await host.emit('session_tree', {}, ctx);
+  assert.equal(requests.mock.callCount(), 0);
+  assert.equal(evidence({}, host.events), '');
+  process.env.GR8R_URL = betaUrl;
+  process.env.GR8R_TOKEN = 'beta-token';
+  await host.emit('agent_settled', {}, ctx);
+  await expect(/Beta same-key task/, {}, host.events);
+});
+
+await test('recovery isolates workspaces across branch replay and mid-session GR8R_URL switches', async t => {
+  const { direct, cli, evidence, expect, branch, ctx, lifecycle } = await recoverySession(t);
+  const alphaUrl = process.env.GR8R_URL;
+  const alphaToken = process.env.GR8R_TOKEN;
+  await direct({ action: 'task_create', project: 'AA', title: 'Alpha direct task' });
+  await direct({ action: 'task_create', project: 'AA', title: 'Alpha nested task' }, true);
+  await cli(['task', 'create', 'Alpha bash task', '-p', 'AA']);
+  await expect(/Alpha bash task.*\n.*Alpha nested task.*\n.*Alpha direct task/);
+  const betaUrl = await betaWorkspace(t);
+
+  // Switch GR8R_URL mid-session without session_start: synchronous evidence must immediately drop Alpha cache.
+  process.env.GR8R_URL = betaUrl;
+  process.env.GR8R_TOKEN = 'beta-token';
+  assert.equal(evidence(), '');
+  await lifecycle('agent_settled');
+  await flushImmediate();
+  assert.equal(evidence(), '');
+
+  // Replaying Alpha's branch (direct, nested, and top-level bash CLI receipts) on Beta emits zero evidence.
+  const requests = t.mock.method(Gr8rClient.prototype, 'request');
+  const replayed = register();
+  t.after(() => replayed.emit('session_shutdown'));
+  await replayed.emit('session_start', { type: 'session_start' }, ctx);
+  await flushImmediate();
+  assert.equal(evidence({}, replayed.events), '');
+  assert.equal(requests.mock.callCount(), 0);
+
+  // Switching back Alpha -> Beta -> Alpha restores Alpha's branch receipts cleanly on agent_settled.
+  process.env.GR8R_URL = alphaUrl;
+  process.env.GR8R_TOKEN = alphaToken;
+  assert.equal(evidence(), '');
+  await lifecycle('agent_settled');
+  await expect(/Alpha bash task/);
+
+  // Switching back to Beta and creating a Beta task produces ONLY Beta evidence.
+  process.env.GR8R_URL = betaUrl;
+  process.env.GR8R_TOKEN = 'beta-token';
+  const betaCustom = branch.find(entry => entry.type === 'custom');
+  assert.ok(betaCustom && isRecord(betaCustom.data) && typeof betaCustom.data.apiBase === 'string');
+  await direct({ action: 'task_create', project: 'AA', title: 'Beta created task' });
+  await expect(/Beta created task/);
+  assert.doesNotMatch(evidence(), /Alpha/);
+
+  // A bash command started on Alpha (tool_call) whose tool_result lands after switching GR8R_URL to Beta
+  // records Alpha's apiBase and never leaks into Beta's active recovery.
+  process.env.GR8R_URL = alphaUrl;
+  process.env.GR8R_TOKEN = alphaToken;
+  /** @type {string[]} */
+  const inFlightLines = [];
+  assert.equal(
+    await runCli(['task', 'create', 'Alpha in-flight bash', '-p', 'AA'], {
+      stdout: line => {
+        inFlightLines.push(line);
+      },
+    }),
+    0,
+  );
+  const inFlightCallId = 'call-inflight-bash';
+  const inFlightInput = { command: "gr8r task create 'Alpha in-flight bash' -p AA" };
+  branch.push({
+    type: 'message',
+    id: 'assistant-inflight',
+    message: { role: 'assistant', content: [{ type: 'toolCall', id: inFlightCallId, name: 'bash', arguments: inFlightInput }] },
+  });
+  const inFlightHost = register({}, (customType, data) => {
+    branch.push({ type: 'custom', id: `custom-inflight-${String(branch.length)}`, customType, data });
+  });
+  t.after(() => inFlightHost.emit('session_shutdown'));
+  await inFlightHost.emit('session_start', { type: 'session_start' }, ctx);
+  await inFlightHost.emit('tool_call', { type: 'tool_call', toolName: 'bash', toolCallId: inFlightCallId, input: inFlightInput }, ctx);
+  // Switch to Beta while bash is in flight, and append toolResult before firing tool_result
+  // so syncApiBase replays a branch that already contains the unscoped bash receipt.
+  process.env.GR8R_URL = betaUrl;
+  process.env.GR8R_TOKEN = 'beta-token';
+  const inFlightReceipt = {
+    role: 'toolResult',
+    toolName: 'bash',
+    toolCallId: inFlightCallId,
+    content: [{ type: 'text', text: inFlightLines.join('\n') }],
+  };
+  branch.push({ type: 'message', id: 'result-inflight', message: inFlightReceipt });
+  await inFlightHost.emit('tool_result', { type: 'tool_result', input: inFlightInput, ...inFlightReceipt }, ctx);
+  await flushImmediate();
+  assert.doesNotMatch(evidence({}, inFlightHost.events), /Alpha in-flight bash/);
+  const persistedInflight = branch.findLast(entry => entry.type === 'custom' && isRecord(entry.data) && entry.data.toolCallId === inFlightCallId);
+  assert.ok(persistedInflight && isRecord(persistedInflight.data));
+  assert.ok(alphaUrl !== undefined);
+  assert.equal(persistedInflight.data.apiBase, `${alphaUrl}/api`);
+  // Even after agent_settled on Beta, Beta must NOT refresh or emit the Alpha in-flight bash key.
+  await inFlightHost.emit('agent_settled', { type: 'agent_settled' }, ctx);
+  await flushImmediate();
+  assert.doesNotMatch(evidence({}, inFlightHost.events), /Alpha in-flight bash|Beta same-key task/);
+
+  // Tree-branching test 1: a branch forked right at result-inflight (dropping post-tool_result siblings)
+  // still sees the ancestor scope tag appended during tool_call and emits ZERO Beta evidence.
+  const resultIdx = branch.findIndex(entry => entry.id === 'result-inflight');
+  assert.ok(resultIdx >= 0);
+  const forkedAtResult = branch.slice(0, resultIdx + 1);
+  assert.ok(
+    forkedAtResult.some(
+      entry => entry.type === 'custom' && isRecord(entry.data) && entry.data.toolCallId === inFlightCallId && entry.data.apiBase === `${alphaUrl}/api`,
+    ),
+  );
+  const forkedHost = register();
+  t.after(() => forkedHost.emit('session_shutdown'));
+  await forkedHost.emit(
+    'session_start',
+    { type: 'session_start' },
+    {
+      sessionManager: {
+        getSessionId: () => ctx.sessionManager.getSessionId(),
+        getBranch: () => forkedAtResult,
+      },
+    },
+  );
+  await flushImmediate();
+  assert.equal(evidence({ branchLeafId: 'result-inflight' }, forkedHost.events), '');
+
+  // Tree-branching test 2: even without an ancestor scope tag on the branch, getEntries() discovers
+  // the sibling custom entry's origin apiBase for that toolCallId and blocks Beta leakage.
+  const forkedWithoutScope = forkedAtResult.filter(entry => !(entry.type === 'custom' && isRecord(entry.data) && entry.data.toolCallId === inFlightCallId));
+  const siblingHost = register();
+  t.after(() => siblingHost.emit('session_shutdown'));
+  await siblingHost.emit(
+    'session_start',
+    { type: 'session_start' },
+    {
+      sessionManager: {
+        getSessionId: () => ctx.sessionManager.getSessionId(),
+        getBranch: () => forkedWithoutScope,
+        getEntries: () => branch.slice(),
+      },
+    },
+  );
+  await flushImmediate();
+  assert.equal(evidence({ branchLeafId: 'result-inflight' }, siblingHost.events), '');
+});
+
+await test('bash recovery attributes node <path>/cli/gr8r.js invocations and rejects unrelated node scripts', async t => {
+  const { bash, evidence, expect } = await recoverySession(t);
+  /** @type {string[]} */
+  const createLines = [];
+  assert.equal(
+    await runCli(['task', 'create', 'Via node script', '-p', 'AA'], {
+      stdout: line => {
+        createLines.push(line);
+      },
+    }),
+    0,
+  );
+  const cliScriptPath = join(process.cwd(), 'cli', 'gr8r.js');
+  await bash(`node ${cliScriptPath} task create 'Via node script' -p AA`, createLines.join('\n'));
+  await expect(/AA-201 \[todo\] Via node script/);
+
+  /** @type {string[]} */
+  const startLines = [];
+  assert.equal(
+    await runCli(['task', 'start', 'AA-201'], {
+      stdout: line => {
+        startLines.push(line);
+      },
+    }),
+    0,
+  );
+  await bash('node ./cli/gr8r.js task start AA-201', startLines.join('\n'));
+  await expect(/AA-201 \[progress\] Via node script/);
+
+  // Unrelated node scripts must never be attributed even if stdout looks like a receipt.
+  await bash('node ./other/script.js task release AA-201', 'Released AA-201 -> todo: Via node script [rev 99]');
+  await bash('node -e "console.log(\'gr8r\')"', 'Released AA-201 -> todo: Via node script [rev 99]');
+  assert.match(evidence(), /AA-201 \[progress\] Via node script/);
+});
+
+await test('minimal tool-only host without pi.events, pi.appendEntry, or hasUI loads and executes cleanly', async t => {
+  const { api } = await startWorkspace(t);
+  await api('POST', '/projects', { name: 'Minimal', key: 'MIN' });
+
+  /** @type {import('../../extensions/gr8r.js').Gr8rRegisteredTool | undefined} */
+  let registeredTool;
+  gr8rExtension({
+    registerTool(def) {
+      registeredTool = def;
+    },
+  });
+  assert.ok(registeredTool);
+
+  const statusRes = expectToolResult(await registeredTool.execute('min-1', { action: 'status' }, undefined, undefined, {}));
+  assert.notEqual(statusRes.isError, true);
+  assert.match(firstText(statusRes), /connected/);
+
+  const createRes = expectToolResult(
+    await registeredTool.execute('min-2', { action: 'task_create', project: 'MIN', title: 'Tool-only task' }, undefined, undefined, {}),
+  );
+  assert.notEqual(createRes.isError, true);
+  assert.match(firstText(createRes), /Created MIN-201/);
+
+  // Host with lifecycle hooks but without pi.events or pi.appendEntry handles nested tool_result without throwing.
+  /** @typedef {{ sessionManager: import('../../extensions/gr8r-recovery.js').RecoverySessionManager; ui?: { notify: (message: string, type?: 'info' | 'warning' | 'error') => void } | undefined }} MinimalEventContext */
+  /** @type {Map<string, Array<(event: unknown, ctx: MinimalEventContext) => Promise<void> | void>>} */
+  const handlers = new Map();
+  gr8rExtension({
+    on(event, handler) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+    },
+    registerTool() {},
+  });
+  /**
+   * @param {string} event
+   * @param {unknown} payload
+   * @param {MinimalEventContext} eventCtx
+   */
+  const emitMinimal = async (event, payload, eventCtx) => {
+    for (const handler of handlers.get(event) ?? []) {
+      await handler(payload, eventCtx);
+    }
+  };
+  /** @type {MinimalEventContext} */
+  const minimalCtx = {
+    sessionManager: {
+      getBranch: () => [{ type: 'message', id: 'a1', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'codemode' }] } }],
+      getSessionId: () => 'min-session',
+    },
+  };
+  await emitMinimal('session_start', { type: 'session_start' }, minimalCtx);
+  await emitMinimal(
+    'tool_result',
+    {
+      type: 'tool_result',
+      toolName: 'gr8r',
+      toolCallId: 'c1/1',
+      parentToolCallId: 'c1',
+      input: { action: 'task_create' },
+      details: createRes.details,
+    },
+    minimalCtx,
+  );
+  await emitMinimal('turn_end', {}, minimalCtx);
+  await emitMinimal('agent_settled', {}, minimalCtx);
+  await emitMinimal('session_shutdown', {}, minimalCtx);
 });

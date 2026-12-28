@@ -9,7 +9,7 @@ import * as domain from '../src/core/domain.js';
 
 /**
  * @import { WorkspaceActivity, WorkspaceComment, WorkspaceData, WorkspaceProject, WorkspaceState, WorkspaceTask } from '../types/fork-domain.js';
- * @import { ChangesResult, CommittedSnapshot, StoreSnapshot } from './store-sqlite.js';
+ * @import { ChangesResult, CommitState, CommittedSnapshot, IdempotentWrite, StoreSnapshot } from './store-sqlite.js';
  */
 
 /**
@@ -28,14 +28,15 @@ import * as domain from '../src/core/domain.js';
  *   hasAttachableBlob?: ((blobId: string) => boolean) | undefined;
  *   hasBlob?: ((blobId: string) => boolean) | undefined;
  *   getStore: () => StoreSnapshot;
- *   changesSince: (since: number) => ChangesResult;
- *   commitState: (state: WorkspaceState, opts?: { isFullSync?: boolean | undefined }) => CommittedSnapshot;
+ *   changesSince: (since: number, rev: number) => ChangesResult;
+ *   commitState: CommitState;
+ *   keyed: boolean;
  *   readBody: () => Promise<string>;
  *   send: (code: number, body: unknown) => void;
  *   readView: () => ViewSnapshot;
  *   mutationBase: (body: Body, progress?: Body) => StoreSnapshot | null;
- *   commitMutation: (cur: StoreSnapshot, body: Body, fn: MutateFn) => Body;
- *   replyMutate: (status: number, fn: MutateFn) => Promise<true>;
+ *   replyCommit: (state: WorkspaceState, status: number, format: (snapshot: CommittedSnapshot) => Body) => void;
+ *   replyMutate: (status: number | ((result: MutationOutput) => number), fn: MutateFn) => Promise<true>;
  *   replyGet: (fn: (view: ViewSnapshot) => unknown) => true;
  * }} ApiCtx
  */
@@ -102,16 +103,13 @@ function enrichActivity(data, a) {
 const resolveActor = (data, rawBy) =>
   rawBy === undefined || rawBy === null || rawBy === '' ? data.me : (domain.resolveMember(data, typeof rawBy === 'string' ? rawBy : null) ?? data.me);
 
-/** @param {ApiRequest} req @param {Body | null | undefined} body @returns {string | null} */
-function resolveRequestAgent(req, body) {
+/** @param {ApiRequest} req @param {Body | null} [body] @returns {string | null} */
+export function resolveRequestAgent(req, body) {
   if (body && body.agent !== undefined) {
     return domain.normalizeAgentName(body.agent);
   }
   const hdr = req.headers?.['x-gr8r-agent'];
-  const raw = Array.isArray(hdr) ? hdr[0] : hdr;
-  if (raw === undefined || raw === '') {
-    return null;
-  }
+  const raw = (Array.isArray(hdr) ? hdr[0] : hdr) ?? '';
   try {
     return domain.normalizeAgentName(decodeURIComponent(raw));
   } catch {
@@ -253,10 +251,19 @@ function patchTask(req, { data, prefs }, targetBefore, body) {
     .filter(t => t.archived !== true && !isClosedStatus(t.status) && domain.openDepsOfTask(data, t, tasks ?? undefined).length === 0)
     .map(({ key, title }) => ({ key, title }));
   return {
-    task: domain.formatTaskForApi(data, out.task),
-    spawned: out.spawned ? domain.formatTaskForApi(data, out.spawned) : null,
+    taskId: out.task.id,
+    spawnedId: out.spawned?.id,
     ...(comment ? { comment } : {}),
     ...(unblocked.length > 0 ? { unblocked } : {}),
+  };
+}
+
+/** @param {WorkspaceData} data @param {ReturnType<typeof patchTask>} item @param {ReturnType<typeof domain.taskFormatter>} [format] */
+function formatTaskPatch(data, { taskId, spawnedId, ...metadata }, format = task => domain.formatTaskForApi(data, task)) {
+  return {
+    task: format(domain.requireTask(data, taskId)),
+    spawned: spawnedId === undefined ? null : format(domain.requireTask(data, spawnedId)),
+    ...metadata,
   };
 }
 
@@ -300,12 +307,11 @@ function orderedProjects(d) {
   return list;
 }
 
-/** @param {ApiCtx} ctx @param {number} baseRev @param {number} curRev @param {WorkspaceState} state @param {{ rekeyed: boolean; reconciled: boolean; changed: boolean; droppedFiles: string[] }} result */
-function sendPatchResult(ctx, baseRev, curRev, state, result) {
+/** @param {ApiCtx} ctx @param {number} baseRev @param {number} curRev @param {CommittedSnapshot} committed @param {{ rekeyed: boolean; reconciled: boolean; changed: boolean; droppedFiles: string[] }} result */
+function patchResult(ctx, baseRev, curRev, committed, result) {
   const lite = ctx.url.searchParams.get('lite') === '1';
   const merged = baseRev !== curRev || result.rekeyed || result.changed || (!lite && result.reconciled);
-  const committed = ctx.commitState(state);
-  const changes = lite && !merged ? ctx.changesSince(baseRev) : null;
+  const changes = lite && !merged ? ctx.changesSince(baseRev, committed.rev) : null;
   const deltas = changes && 'deltas' in changes ? changes.deltas : undefined;
   /** @type {Body} */
   const payload = { rev: committed.rev, merged: merged || (lite && !deltas) };
@@ -319,7 +325,7 @@ function sendPatchResult(ctx, baseRev, curRev, state, result) {
   if (result.droppedFiles.length > 0) {
     payload.droppedFiles = result.droppedFiles;
   }
-  ctx.send(200, payload);
+  return payload;
 }
 
 /** @param {ApiCtx} ctx @returns {Promise<void>} */
@@ -348,7 +354,7 @@ async function handleWorkspacePatch(ctx) {
     const { rekeyed, reconciled } = domain.applyWorkspacePatch(draft, patchObj);
     return { rekeyed, reconciled, ...sanitizeStateBlobs(draft.data, prevCounts, ctx.hasBlob) };
   });
-  sendPatchResult(ctx, baseRev, cur.rev, state, result);
+  ctx.replyCommit(state, 200, committed => patchResult(ctx, baseRev, cur.rev, committed, result));
 }
 
 /** @param {ApiCtx} ctx @param {string[]} segments @returns {Promise<boolean>} */
@@ -420,8 +426,12 @@ async function handleGitHubPullRequests(ctx) {
     return true;
   }
   const { state, result } = editWorkspace(cur.state, draft => domain.syncGitHubPullRequests(draft.data, rawList, actorOpts(draft.data, body, ctx.req)));
-  const rev = result.changed ? ctx.commitState(state).rev : cur.rev;
-  ctx.send(200, { rev, changed: result.changed, updated: result.updatedTasks.map(domain.taskFormatter(state.data)) });
+  const updated = result.updatedTasks.map(domain.taskFormatter(state.data));
+  if (result.changed) {
+    ctx.replyCommit(state, 200, ({ rev }) => ({ rev, changed: true, updated }));
+  } else {
+    ctx.send(200, { rev: cur.rev, changed: false, updated });
+  }
   return true;
 }
 
@@ -640,16 +650,13 @@ async function handleDocs(ctx, segments) {
     return ctx.replyMutate(201, (data, body) => ({ doc: domain.formatDocForApi(data, domain.createDoc(data, body, actorOpts(data, body, ctx.req))) }));
   }
   if (ctx.method === 'PUT') {
-    const body = parseJsonBody(await ctx.readBody());
-    const cur = ctx.mutationBase(body);
-    if (cur) {
-      const result = ctx.commitMutation(cur, body, (data, input) => {
+    return ctx.replyMutate(
+      result => (result.created === true ? 201 : 200),
+      (data, input) => {
         const { created, doc } = domain.upsertDoc(data, input, actorOpts(data, input, ctx.req));
         return { created, doc: domain.formatDocForApi(data, doc) };
-      });
-      ctx.send(result.created === true ? 201 : 200, result);
-    }
-    return true;
+      },
+    );
   }
   return false;
 }
@@ -724,55 +731,63 @@ async function handleTasksPost(ctx) {
   });
 }
 
-/** @param {Body} result @param {string} prevKey @param {Set<string>} seen @param {Set<string>} moved @param {Body[]} results @param {Body} patch */
-function recordBatchSuccess(result, prevKey, seen, moved, results, patch) {
-  const outTask = isRecord(result.task) ? result.task : null;
-  if (outTask && typeof outTask.key === 'string' && outTask.key !== prevKey) {
+/** @param {ApiRequest} req @param {WorkspaceState} state @param {unknown} ref @param {Body} patch @param {Set<string>} seen @param {Set<string>} moved */
+function applyBatchItem(req, state, ref, patch, seen, moved) {
+  if (typeof ref !== 'string' || ref.trim() === '') {
+    throw new domain.DomainError('Task reference must be a non-empty string');
+  }
+  if (moved.has(ref.trim().toUpperCase()) && !domain.resolveTask(state.data, ref)) {
+    return null;
+  }
+  const task = domain.requireTask(state.data, ref);
+  if (seen.has(task.id)) {
+    return null;
+  }
+  const prevKey = task.key;
+  const result = patchTask(req, state, task, patch);
+  if (task.key !== prevKey) {
     moved.add(prevKey.toUpperCase());
   }
-  if (outTask && typeof outTask.id === 'string') {
-    seen.add(outTask.id);
-  }
-  results.push(result);
-  if (patch.ifRev !== undefined) {
-    patch.ifRev = result.rev;
-  }
+  seen.add(task.id);
+  return result;
 }
 
-/** @param {ApiCtx} ctx @param {unknown} ref @param {Body} patch @param {Set<string>} seen @param {Set<string>} moved @param {Body[]} results @returns {'continue' | 'stop'} */
-function processBatchPatchItem(ctx, ref, patch, seen, moved, results) {
+/** @param {ApiCtx} ctx @param {unknown[]} refs @param {Body} patch @param {Set<string>} seen @param {Set<string>} moved @param {Body[]} results */
+function commitBatchGroup(ctx, refs, patch, seen, moved, results) {
+  /** @type {unknown} */
+  let failedRef = refs[0];
   try {
-    const cur = ctx.mutationBase(patch, { failedRef: ref, results });
+    const cur = ctx.mutationBase(patch, { failedRef, results });
     if (!cur) {
-      return 'stop';
+      return false;
     }
-    if (typeof ref !== 'string' || ref.trim() === '') {
-      throw new domain.DomainError('Task reference must be a non-empty string');
-    }
-    const current = cur.state?.data ?? domain.createDefaultState().data;
-    if (moved.has(ref.trim().toUpperCase()) && !domain.resolveTask(current, ref)) {
-      return 'continue';
-    }
-    const task = domain.requireTask(current, ref);
-    if (seen.has(task.id)) {
-      return 'continue';
-    }
-    const result = ctx.commitMutation(cur, patch, (data, body, state) => {
-      const target = domain.findTask(data, task.id);
-      if (target === null) {
-        throw new domain.DomainError(`Task not found: ${task.id}`, 404);
+    const { state, result } = editWorkspace(cur.state ?? domain.createDefaultState(), draft =>
+      refs.flatMap(ref => {
+        failedRef = ref;
+        const item = applyBatchItem(ctx.req, draft, ref, patch, seen, moved);
+        return item ? [item] : [];
+      }),
+    );
+    if (ctx.keyed) {
+      ctx.replyCommit(state, 200, ({ rev, state: { data } }) => {
+        const format = domain.taskFormatter(data);
+        return { rev, results: result.map(item => ({ rev, ...formatTaskPatch(data, item, format) })) };
+      });
+    } else if (result[0]) {
+      const { rev, state: committed } = ctx.commitState(state);
+      results.push({ rev, ...formatTaskPatch(committed.data, result[0]) });
+      if (patch.ifRev !== undefined) {
+        patch.ifRev = rev;
       }
-      return patchTask(ctx.req, state, target, body);
-    });
-    recordBatchSuccess(result, task.key, seen, moved, results, patch);
-    return 'continue';
+    }
+    return true;
   } catch (err) {
     const known = err instanceof domain.DomainError;
     if (!known) {
       console.error(err);
     }
-    ctx.send(known ? err.status : 500, { error: known ? err.message : 'internal', failedRef: ref, rev: ctx.getStore().rev, results });
-    return 'stop';
+    ctx.send(known ? err.status : 500, { error: known ? err.message : 'internal', failedRef, rev: ctx.getStore().rev, results });
+    return false;
   }
 }
 
@@ -789,16 +804,17 @@ async function handleTasksBatchPatch(ctx) {
   const seen = new Set();
   /** @type {Set<string>} */
   const moved = new Set();
+  if (ctx.keyed) {
+    commitBatchGroup(ctx, refs, patch, seen, moved, []);
+    return;
+  }
   /** @type {Body[]} */
   const results = [];
   for (const [index, ref] of refs.entries()) {
     if (index > 0) {
       await setImmediate();
     }
-    if (ctx.res.destroyed === true || ctx.req.socket?.destroyed === true) {
-      return;
-    }
-    if (processBatchPatchItem(ctx, ref, patch, seen, moved, results) === 'stop') {
+    if (ctx.res.destroyed === true || ctx.req.socket?.destroyed === true || !commitBatchGroup(ctx, [ref], patch, seen, moved, results)) {
       return;
     }
   }
@@ -821,31 +837,21 @@ function claimNextFilters(body) {
   return filters;
 }
 
-/** @param {ApiCtx} ctx @returns {Promise<void>} */
-async function handleClaimNext(ctx) {
-  const body = parseJsonBody(await ctx.readBody());
-  const cur = ctx.mutationBase(body);
-  if (!cur) {
-    return;
-  }
-  const agent = resolveRequestAgent(ctx.req, body);
-  const filters = claimNextFilters(body);
-  const claimStatus = body.claimStatus === undefined ? undefined : (filterStr(body.claimStatus) ?? '');
-  const ttlMs = parseTtlMs(body.ttlMs);
-  const claimOpts = {
-    agent,
-    ...(claimStatus !== undefined ? { status: claimStatus } : {}),
-    ...(ttlMs !== undefined ? { ttlMs } : {}),
-    ...(body.sessionId !== undefined ? { sessionId: nullStr(body.sessionId) } : {}),
-  };
-  const { state, result: claimed } = editWorkspace(cur.state ?? domain.createDefaultState(), draft =>
-    domain.claimNextReadyTask(draft.data, filters, { ...claimOpts, by: resolveActor(draft.data, body.by) }),
-  );
-  if (!claimed) {
-    ctx.send(200, { rev: cur.rev, task: null });
-    return;
-  }
-  ctx.send(200, { rev: ctx.commitState(state).rev, task: domain.formatTaskForApi(state.data, claimed) });
+/** @param {ApiCtx} ctx @returns {Promise<true>} */
+function handleClaimNext(ctx) {
+  return ctx.replyMutate(200, (data, body) => {
+    const actor = actorOpts(data, body, ctx.req);
+    const filters = claimNextFilters(body);
+    const claimStatus = body.claimStatus === undefined ? undefined : (filterStr(body.claimStatus) ?? '');
+    const ttlMs = parseTtlMs(body.ttlMs);
+    const claimed = domain.claimNextReadyTask(data, filters, {
+      ...actor,
+      ...(claimStatus !== undefined ? { status: claimStatus } : {}),
+      ...(ttlMs !== undefined ? { ttlMs } : {}),
+      ...(body.sessionId !== undefined ? { sessionId: nullStr(body.sessionId) } : {}),
+    });
+    return claimed ? { task: domain.formatTaskForApi(data, claimed) } : { __unchanged: true, task: null };
+  });
 }
 
 /** @param {ApiCtx} ctx @param {string} ref @returns {Promise<boolean>} */
@@ -870,7 +876,7 @@ async function handleTaskItem(ctx, ref) {
     });
   }
   if (ctx.method === 'PATCH') {
-    return ctx.replyMutate(200, (data, body, state) => patchTask(ctx.req, state, domain.requireTask(data, ref), body));
+    return ctx.replyMutate(200, (data, body, state) => formatTaskPatch(data, patchTask(ctx.req, state, domain.requireTask(data, ref), body)));
   }
   if (ctx.method === 'DELETE') {
     return ctx.replyMutate(200, data => {
@@ -1011,8 +1017,7 @@ async function handleTasks(ctx, segments) {
   }
   if (segments.length === 2) {
     if (second === 'claim-next' && ctx.method === 'POST') {
-      await handleClaimNext(ctx);
-      return true;
+      return handleClaimNext(ctx);
     }
     return handleTaskItem(ctx, second);
   }
@@ -1073,8 +1078,9 @@ async function dispatchRoute(ctx, segments) {
  *   url: URL;
  *   getStore: () => StoreSnapshot;
  *   inboxRev: number;
- *   changesSince: (since: number) => ChangesResult;
- *   commitState: (state: WorkspaceState, opts?: { isFullSync?: boolean | undefined }) => CommittedSnapshot;
+ *   changesSince: (since: number, rev: number) => ChangesResult;
+ *   commitState: CommitState;
+ *   idempotency?: IdempotentWrite;
  *   readBody: (req: Req) => Promise<string>;
  *   send: (res: Res, code: number, body: unknown, type?: string, extra?: Record<string, string | number>) => void;
  *   hasBlob?: ((blobId: string) => boolean) | undefined;
@@ -1082,7 +1088,8 @@ async function dispatchRoute(ctx, segments) {
  * }} options
  * @returns {Promise<void>}
  */
-export async function handleDomainApi({ req, res, url, getStore, inboxRev, changesSince, commitState, readBody, send, hasBlob, hasAttachableBlob = hasBlob }) {
+export async function handleDomainApi(options) {
+  const { req, res, url, getStore, commitState, idempotency, readBody, send } = options;
   /** @type {string[]} */
   let segments;
   try {
@@ -1114,38 +1121,36 @@ export async function handleDomainApi({ req, res, url, getStore, inboxRev, chang
     }
     return cur;
   };
-  /** @param {StoreSnapshot} cur @param {Body} body @param {MutateFn} fn @returns {Body} */
-  const commitMutation = (cur, body, fn) => {
-    const { state, result: out } = editWorkspace(cur.state ?? domain.createDefaultState(), draft => fn(draft.data, body, draft));
-    if (out.__unchanged === true && cur.state) {
-      const rest = { ...out };
-      delete rest.__unchanged;
-      return { rev: cur.rev, ...rest };
-    }
-    return { rev: commitState(state).rev, ...out };
-  };
   /** @type {ApiCtx} */
   const ctx = {
-    req,
-    res,
-    url,
+    ...options,
     method: req.method ?? '',
-    inboxRev,
-    hasBlob,
-    hasAttachableBlob,
-    getStore,
-    changesSince,
-    commitState,
+    hasAttachableBlob: options.hasAttachableBlob ?? options.hasBlob,
+    keyed: idempotency !== undefined,
     readBody: () => readBody(req),
-    send: (code, body) => send(res, code, body),
+    send: (code, body) => {
+      if (idempotency && code >= 200 && code < 300) {
+        idempotency.save(code, body);
+      }
+      send(res, code, body);
+    },
     readView,
     mutationBase,
-    commitMutation,
+    replyCommit: (state, status, format) => {
+      send(res, status, idempotency ? idempotency.commit(commitState, state, status, format) : format(commitState(state)));
+    },
     replyMutate: async (status, fn) => {
       const body = parseJsonBody(await readBody(req));
       const cur = mutationBase(body);
       if (cur) {
-        send(res, status, commitMutation(cur, body, fn));
+        const { state, result } = editWorkspace(cur.state ?? domain.createDefaultState(), draft => fn(draft.data, body, draft));
+        const code = typeof status === 'function' ? status(result) : status;
+        if (result.__unchanged === true) {
+          delete result.__unchanged;
+          ctx.send(code, { rev: cur.rev, ...result });
+        } else {
+          ctx.replyCommit(state, code, ({ rev }) => ({ rev, ...result }));
+        }
       }
       return true;
     },

@@ -1,0 +1,249 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { cp, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { asRecord } from '../../cli/json.js';
+import { GR8R_ACTIONS } from '../../extensions/gr8r-schema.js';
+import { messages } from '../../roam/messages.ts';
+
+/** @import { NestedCall, ToolCall, ToolCard } from '@earendil-works/pi-roam/v1/web/transcript' */
+/** @import { JsonObject } from '@earendil-works/pi-roam/v1' */
+/** @typedef {Required<Pick<ToolCard, 'describe' | 'running' | 'description' | 'failure' | 'summary' | 'detail' | 'callDetail' | 'input'>>} Gr8rCard */
+
+const { createHost } = await import('@earendil-works/chord');
+const { BACKGROUND_CONTEXT: context } = await import('@earendil-works/chord/context');
+const { HostProvider } = await import('@earendil-works/chord/react');
+const { ids, testServer } = await import('@earendil-works/pi-roam/v1/testing');
+const { ServerRuntime } = await import('@earendil-works/pi-roam/v1/server');
+const { createElement } = await import('react');
+const { renderToStaticMarkup } = await import('react-dom/server');
+const { createServer } = await import('vite');
+const root = fileURLToPath(new URL('../../', import.meta.url));
+
+await test('the Roam plugin checker reports no errors or warnings', async () => {
+  const cli = fileURLToPath(new URL('../../../pi-roam.js', import.meta.resolve('@earendil-works/pi-roam/v1')));
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, 'plugin', 'check', '--json', '.'], { cwd: root });
+  assert.equal(stdout.trim(), '[]');
+});
+
+/** @param {JsonObject} args @param {Partial<ToolCall>} [fields] @returns {ToolCall} */
+function call(args, fields) {
+  return {
+    name: 'gr8r',
+    session: ids.session('gr8r'),
+    toolCall: '1',
+    args: { kind: 'object', value: args },
+    status: 'done',
+    output: '',
+    diagnostics: [],
+    images: [],
+    ...fields,
+  };
+}
+
+await test('Roam builds the worker and browser facets from a clean plugin source', async t => {
+  // Keep Roam's installed API outside the plugin source, as it is in a Git install.
+  const source = await mkdtemp(join(tmpdir(), 'gr8r-roam-'));
+  t.after(() => rm(source, { recursive: true, force: true }));
+  for (const path of ['package.json', 'roam', 'extensions', 'cli', 'src']) {
+    await cp(join(root, path), join(source, path), { recursive: true });
+  }
+  const server = await testServer({ plugins: [source] }, context);
+  t.after(() => server.close(context));
+  const runtime = await server.host.registry(ServerRuntime, context);
+  const worker = (await runtime.value.workerScripts(context)).find(({ plugin }) => plugin.dir.endsWith('/roam'));
+  assert.ok(worker);
+  assert.equal(worker.built.kind, 'script');
+  assert.ok(worker.built.inputs.some(input => input.file.endsWith('/roam/worker.ts')));
+  const page = await fetch(`http://127.0.0.1:${server.port}/`);
+  const scripts = (await page.text()).match(/src="([^"]*plugins\.[^"]+\.js)"/u)?.[1];
+  assert.ok(scripts !== undefined);
+  const bundle = await fetch(new URL(scripts, page.url));
+  assert.deepEqual(server.errors, []);
+  assert.ok((await bundle.text()).includes('data-gr8r-card'));
+});
+
+/** @param {unknown} value @returns {value is Gr8rCard} */
+function isCard(value) {
+  const card = asRecord(value);
+  return ['describe', 'running', 'description', 'failure', 'summary', 'detail', 'callDetail', 'input'].every(key => typeof card[key] === 'function');
+}
+
+await test('Gr8r transcript cards', async t => {
+  const host = createHost({ onError: error => assert.fail(error.kind) });
+  t.after(() => host.close(context));
+  const vite = await createServer({ root, configFile: false, server: { middlewareMode: true, watch: null, hmr: false }, optimizeDeps: { noDiscovery: true } });
+  t.after(() => vite.close());
+  /** @type {unknown} */
+  const card = (await vite.ssrLoadModule('/roam/gr8r-card.tsx')).gr8rToolCard;
+  assert.ok(isCard(card));
+  /** @param {ToolCall} tool */
+  const render = tool => renderToStaticMarkup(createElement(HostProvider, { host }, createElement(card.detail, { call: tool })));
+  /** @param {NestedCall} nested */
+  const renderNested = nested => renderToStaticMarkup(createElement(HostProvider, { host }, createElement(card.callDetail, { call: nested })));
+
+  await t.test('every supported action has a human title, past and running lines, and a second line', () => {
+    /** @type {Record<string, [string, string, string]>} */
+    const words = {
+      status: ['Workspace status', 'Checked workspace status', 'Checking workspace status'],
+      projects: ['Projects', 'Listed projects', 'Listing projects'],
+      tasks: ['Tasks', 'Listed tasks in AA', 'Listing tasks in AA'],
+      task_view: ['Task details', 'Viewed AA-12', 'Viewing AA-12'],
+      task_create: ['Create task', 'Created Launch', 'Creating Launch'],
+      task_update: ['Update task', 'Updated AA-12', 'Updating AA-12'],
+      task_claim: ['Claim task', 'Claimed AA-12', 'Claiming AA-12'],
+      task_release: ['Release task', 'Released AA-12', 'Releasing AA-12'],
+      task_done: ['Complete task', 'Completed AA-12', 'Completing AA-12'],
+      task_cancel: ['Cancel task', 'Canceled AA-12', 'Canceling AA-12'],
+      subtask_done: ['Complete subtask', 'Completed subtasks on AA-12', 'Completing subtasks on AA-12'],
+      comment_add: ['Add comment', 'Commented on AA-12', 'Commenting on AA-12'],
+      comment_update: ['Edit comment', 'Edited a comment on AA-12', 'Editing a comment on AA-12'],
+      doc_view: ['View document', 'Viewed guide', 'Viewing guide'],
+      doc_upsert: ['Save document', 'Saved guide', 'Saving guide'],
+      inbox: ['Inbox', 'Checked the inbox for AA', 'Checking the inbox for AA'],
+      search: ['Search', 'Searched for rocket', 'Searching for rocket'],
+    };
+    for (const action of GR8R_ACTIONS) {
+      const expected = words[action];
+      assert.ok(expected, action);
+      const tool = call({ action, project: 'AA', keys: ['AA-12'], title: 'Launch', doc: 'guide', query: 'rocket' }, { output: 'Result\nBody' });
+      assert.equal(messages.render(card.describe(tool).verb), expected[1]);
+      assert.equal(messages.render(card.running(tool).verb), expected[2]);
+      assert.equal(card.description(tool), 'Result');
+      assert.equal(card.input(tool), null);
+      assert.ok(render(tool).includes(`>${expected[0]}<`));
+    }
+    assert.equal(messages.render(card.describe(call({ action: 'task_done', keys: ['AA-1', 'AA-2'] })).verb), 'Completed 2 tasks');
+    assert.equal(messages.render(card.running(call({ action: 'task_update' })).verb), 'Updating a task');
+    assert.equal(messages.render(card.running(call({ action: 'constructor' })).verb), 'Using Gr8r Studio');
+    assert.equal(messages.render(card.describe(call({}, { args: { kind: 'cut', text: '{"action":"task_' } })).verb), 'Used Gr8r Studio');
+    assert.equal(messages.render(card.summary(1, 'first').message), 'Ran 1 Gr8r action');
+    assert.equal(messages.render(card.summary(3, 'later').message), 'ran 3 Gr8r actions');
+    const filters = card.description(call({ action: 'tasks', status: 'open', ready: true }));
+    assert.ok(filters !== undefined && typeof filters !== 'string');
+    assert.equal(messages.render(filters), 'open · Ready');
+  });
+
+  await t.test('headings use trimmed targets or the number of distinct tasks, never both', () => {
+    const keys = [' AA-1 ', 'AA-2', 'AA-1', ' '];
+    for (const [action, past, running] of /** @type {const} */ ([
+      ['comment_add', 'Commented on 2 tasks', 'Commenting on 2 tasks'],
+      ['comment_update', 'Edited comments on 2 tasks', 'Editing comments on 2 tasks'],
+      ['subtask_done', 'Completed subtasks on 2 tasks', 'Completing subtasks on 2 tasks'],
+    ])) {
+      const tool = call({ action, keys });
+      assert.equal(messages.render(card.describe(tool).verb), past);
+      assert.equal(messages.render(card.running(tool).verb), running);
+    }
+    assert.equal(messages.render(card.describe(call({ action: 'task_create', title: ' Launch ', keys })).verb), 'Created Launch');
+    assert.equal(messages.render(card.describe(call({ action: 'task_create', keys })).verb), 'Created a task');
+    assert.equal(messages.render(card.describe(call({ action: 'tasks', project: '  AA  ' })).verb), 'Listed tasks in AA');
+    const doc = call({ action: 'doc_upsert', project: '   ', slug: '   ', doc: ' guide ' });
+    assert.equal(messages.render(card.describe(doc).verb), 'Saved guide');
+    assert.equal(card.describe(doc).object, 'guide');
+    assert.doesNotMatch(render(doc), /> +</u);
+  });
+
+  await t.test('maps failures without repeating the failure badge as a subtitle', () => {
+    for (const [status, expected] of Object.entries({
+      400: 'Invalid request',
+      401: 'Authentication required',
+      403: 'Authentication required',
+      404: 'Not found',
+      409: 'Conflict',
+      500: 'Request failed',
+    })) {
+      const tool = call({ action: 'task_claim' }, { status: 'error', details: { httpStatus: Number(status) } });
+      const failure = card.failure(tool);
+      assert.ok(failure);
+      assert.equal(messages.render(failure), expected);
+      assert.equal(card.description(tool), undefined);
+      for (const text of [`HTTP ${status}`, expected]) {
+        const settled = call({ action: 'task_claim' }, { status: 'error', output: `task_claim failed: ${text}` });
+        const badge = card.failure(settled);
+        assert.ok(badge);
+        assert.equal(messages.render(badge), expected);
+        assert.equal(card.description(settled), undefined);
+        assert.equal(render(settled).match(/>Error</gu)?.length, 1);
+      }
+    }
+    for (const [output, expected] of Object.entries({
+      'Task AA-409 not found': 'Not found',
+      'Task 409: HTTP 401': 'Authentication required',
+      'Task 409: connection lost': 'Request failed',
+      'Task already claimed': 'Conflict',
+      'Bad request': 'Invalid request',
+      'Invalid task key': 'Invalid request',
+    })) {
+      const badge = card.failure(call({ action: 'task_view' }, { status: 'error', output }));
+      assert.ok(badge);
+      assert.equal(messages.render(badge), expected);
+    }
+  });
+
+  await t.test('keeps the uncertainty warning after codemode drops live details and retains only error text', () => {
+    const details = { apiBase: 'https://original.example/api', httpStatus: 409, operationId: 12 };
+    const tool = call(
+      { action: 'comment_add', keys: ['AA-12'], text: 'Please check.' },
+      { status: 'error', details: { ...details, outcomeUnknown: true }, diagnostics: [{ severity: 'error', message: 'Connection lost' }] },
+    );
+    const failure = card.failure(tool);
+    assert.ok(failure);
+    assert.equal(messages.render(failure), 'Uncertain write');
+    assert.equal(card.description(tool), undefined);
+    assert.deepEqual(card.description({ ...tool, status: 'done' }), failure);
+    const cards = [render(tool)];
+    for (const reason of [
+      `interrupted after dispatch. Inspect ${details.apiBase}.`,
+      `outcome is uncertain. Restore or use ${details.apiBase}, then verify.`,
+      `outcome is unknown. The configured endpoint changed from ${details.apiBase} to https://other.example/api.`,
+    ]) {
+      const error = `comment_add ${reason}\nConnection lost`;
+      cards.push(renderNested({ name: tool.name, args: tool.args, session: tool.session, depth: 1, toolCall: '1/c1', status: 'error', error }));
+      // Roam passes the nested error as output to ToolCard.failure.
+      const badge = card.failure(call({}, { status: 'error', output: error }));
+      assert.ok(badge);
+      assert.equal(messages.render(badge), 'Uncertain write');
+    }
+    for (const markup of cards) {
+      assert.match(markup, /data-gr8r-uncertain=""/u);
+      assert.match(markup, /data-semantic="warning"/u);
+      assert.match(markup, /Check the original workspace before retrying/u);
+      assert.match(markup, /Original workspace: https:\/\/original.example\/api</u);
+      assert.match(markup, />Uncertain</u);
+      assert.match(markup, /data-gr8r-section="comment".*Please check\./su);
+      assert.match(markup, /data-gr8r-section="error".*Connection lost/su);
+    }
+    assert.doesNotMatch(render(call({ action: 'doc_view' }, { output: 'The outcome is unknown' })), /data-gr8r-uncertain/u);
+  });
+
+  await t.test('only settled nested calls without retained content explain the missing output', () => {
+    const tool = call({ action: 'status' });
+    const nested = { ...tool, depth: 1 };
+    assert.match(renderNested(nested), /Output isn&#x27;t kept/u);
+    assert.doesNotMatch(render(tool), /isn&#x27;t kept/u);
+    assert.doesNotMatch(renderNested({ ...nested, status: 'running' }), /isn&#x27;t kept/u);
+    assert.doesNotMatch(renderNested({ ...nested, args: call({ action: 'comment_add', text: 'Ready' }).args }), /isn&#x27;t kept/u);
+  });
+
+  await t.test('keeps mutation text selectable, omits repeated bodies, and previews the first 12 lines', () => {
+    const task = render(
+      call({ action: 'task_update', keys: ['AA-12'], description: 'Plan', appendDescription: 'Next step', comment: 'Ready' }, { output: 'Updated\nPlan' }),
+    );
+    assert.doesNotMatch(task, /data-gr8r-section="description"/u);
+    assert.match(task, /Appended description.*Next step/su);
+    assert.match(task, /Comment.*Ready/su);
+    const lines = Array.from({ length: 13 }, (_, index) => `Line ${index + 1}`).join('\n');
+    const doc = render(call({ action: 'doc_upsert', slug: 'roster', body: lines }));
+    assert.match(doc, /roster.*Document body.*Line 12.*Show more/su);
+    assert.doesNotMatch(doc.replaceAll(/<[^>]+>/gu, ''), /Line 13/u);
+    const paged = render(call({ action: 'doc_view', doc: 'guide' }, { details: { page: { offset: 120, shownLines: 120, totalLines: 340 } }, output: lines }));
+    assert.match(paged, /Lines 121-240 of 340.*data-gr8r-output="".*Line 12.*Show more/su);
+    assert.doesNotMatch(paged.replaceAll(/<[^>]+>/gu, ''), /Line 13/u);
+    assert.match(render(call({ action: 'task_view' }, { details: { truncated: true } })), /More lines available/u);
+  });
+});

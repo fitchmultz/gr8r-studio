@@ -61,14 +61,19 @@ export function claimTask(data, taskOrRef, opts = {}) {
 
   function claimIdentity() {
     const nextPrevClaim = isClaimActive(t, now) ? t.claimedBy : null;
-    if (hasText(nextPrevClaim) && nextPrevClaim !== agent && opts.force !== true) {
-      throw new DomainError(`Task ${t.key} is already claimed by ${nextPrevClaim}`, 409);
-    }
     const nextSessionId =
       opts.sessionId === undefined && nextPrevClaim === agent ? (t.claimedSessionId ?? null) : (nonEmpty((opts.sessionId ?? '').trim()) ?? null);
+    if (hasText(nextPrevClaim) && nextPrevClaim !== agent && !upgradesLegacyClaim(nextPrevClaim, nextSessionId) && opts.force !== true) {
+      throw new DomainError(`Task ${t.key} is already claimed by ${nextPrevClaim}`, 409);
+    }
     const nextSameClaim = nextPrevClaim === agent && nextSessionId === (t.claimedSessionId ?? null) && opts.force !== true;
 
     return { prevClaim: nextPrevClaim, sessionId: nextSessionId, sameClaim: nextSameClaim };
+  }
+
+  /** @param {string} previous @param {string | null} id */
+  function upgradesLegacyClaim(previous, id) {
+    return hasText(id) && t.claimedSessionId === id && previous === `pi:${id.slice(0, 8)}` && agent === `${previous}-${id.slice(-8)}`;
   }
 
   function assertClaimable() {

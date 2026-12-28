@@ -2,19 +2,20 @@
 
 ## Overview
 
-This fork extends `gr8rstudio/gr8r-studio` with a self-hosted workspace, task claims, GitHub PR syncing, the `gr8r` CLI and a Pi tool. The browser can run standalone; CLI and Pi operations require a server.
+This fork extends `gr8rstudio/gr8r-studio` with a self-hosted workspace, task claims, GitHub PR syncing, the `gr8r` CLI, and Pi integrations for coding-agent, Durable (`gr8r-studio/durable`), and Roam (`roam/`). The browser can run standalone; CLI and Pi operations require a server.
 
 Follow the [agent baseline](https://fitchhub.com/standards/agent-baseline.md) and [Strict Oxlint and Oxfmt standard](https://fitchhub.com/standards/oxlint-oxfmt.md) for fork-owned additions. See [docs/adoption.md](docs/adoption.md) for the pinned versions, three-tier ownership split, and remaining migration work. Preserve the upstream architecture and JavaScript toolchain for upstream and mixed-ownership files.
 
 ## Architecture and code map
 
 - Browser: `src/main.js` boots the app. Follow `src/actions/events.js` → handlers in `src/actions/` → `src/core/store.js`. See `src/pages/home.js`, `inbox.js` and `shipped.js` for work queues and outcomes.
-- Persistence: `src/core/idb.js` stores local data. `src/core/sync.js` exchanges changes with `server/server.js`; `server/store-sqlite.js` stores workspace data and `server/blobs.js` stores attachments.
-- Agent requests: `extensions/gr8r.js` → `runAction` in `extensions/gr8r-actions.js` → `cli/gr8r.js` → `server/api.js`. Shared domain rules live in `src/core/domain.js`.
+- Persistence: `src/core/idb.js` stores local data. `src/core/sync.js` exchanges changes with `server/server.js`; `server/store-sqlite.js` stores workspace data (including the `idempotency_keys` table for atomic `Idempotency-Key` replay) and `server/blobs.js` stores attachments.
+- Agent requests: Coding agent (`extensions/gr8r.js` -> `extensions/gr8r-actions.js` -> `cli/client.js`), Pi Durable (`extensions/durable/index.js` -> `extensions/durable/core.js` + `http-client.js`), and Pi Roam (`roam/worker.ts` + `roam/web.tsx`, typed by `roam/tsconfig.json`) all share `extensions/gr8r-schema.js` and `extensions/gr8r-action-core.js`, calling `server/api.js` and `src/core/domain.js`.
 
 ## Documentation map
 
 - [README](README.md): standalone and shared setup. [Gr8r skill](skills/gr8r-studio/SKILL.md): tool actions, CLI-only operations and task workflows.
+- [Roam plugin](roam/README.md): worker facet, transcript card and browser test setup.
 - [Architecture](docs/architecture.md): rendering, sync and PR updates.
 - [Deployment](docs/deployment.md): authentication, backups, Docker, Tailscale and Mitch’s production runbook.
 
@@ -38,4 +39,4 @@ npm run build
 docker build .
 ```
 
-These match `.github/workflows/ci.yml` (which also runs checksum-verified `actionlint` and `shellcheck`). Tests live in `server/test/`; run `node --test server/test/extension.test.js server/test/cli.test.js` for focused agent-interface checks.
+These match `.github/workflows/ci.yml` (which also runs checksum-verified `actionlint` and `shellcheck`; `npm run typecheck` includes `roam/tsconfig.json`). Tests live in `server/test/`; run `node --test server/test/extension.test.js server/test/cli.test.js server/test/durable-compat.test.js server/test/roam-ui.test.js` for focused agent-interface checks. Run `npm run test:roam` locally when headless Chromium is available to verify `server/test/roam-card.test.tsx`, and run `node scripts/verify-6cell-matrix.mjs` locally when the 6 provisioned Pi 1.12.0 hosts are available.

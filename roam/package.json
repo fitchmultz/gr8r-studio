@@ -1,0 +1,15 @@
+{
+  "name": "@fitchmultz/gr8r-studio-roam",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Read and update Gr8r Studio projects, tasks, claims, comments, subtasks, and docs.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["pi-roam-plugin"],
+  "devDependencies": {
+    "@earendil-works/pi-roam": "1.12.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "^1.12.0"
+  }
+}

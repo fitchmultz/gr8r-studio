@@ -61,8 +61,12 @@ export default [
     },
   },
   {
-    files: ['vite.config.js', 'eslint.config.js', 'server/**/*.js', 'cli/**/*.js', 'extensions/**/*.js'],
+    files: ['vite.config.js', 'eslint.config.js', 'server/**/*.js', 'cli/**/*.js', 'extensions/**/*.js', 'scripts/**/*.mjs'],
     languageOptions: { globals: { ...globals.node } },
+  },
+  {
+    files: ['extensions/durable/**/*.js'],
+    languageOptions: { globals: { ...globals['shared-node-browser'] } },
   },
   {
     files: ['server/**/*.js', 'cli/**/*.js'],
