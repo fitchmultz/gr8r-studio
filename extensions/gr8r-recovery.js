@@ -1,5 +1,8 @@
+import { normalizeApiBase } from '../cli/client-helpers.js';
+import { Gr8rClient, resolveEffectiveApiBase } from '../cli/client.js';
 import { isRecord, optStr, parseJson, str } from '../cli/json.js';
 import { isClosedStatus, ST } from '../src/core/constants.js';
+import { ACTIVE_RECOVERY_ACTIONS, REMOVE_RECOVERY_ACTIONS } from './gr8r-schema.js';
 import { keyPattern, short, uncheckedPreview } from './gr8r-shared.js';
 
 /**
@@ -17,6 +20,7 @@ import { keyPattern, short, uncheckedPreview } from './gr8r-shared.js';
  * }} CandidateItem
  * @typedef {{
  *   getBranch: (leafId?: string, options?: { images?: 'defer' }) => unknown[];
+ *   getEntries?: (() => unknown[]) | undefined;
  *   getSessionId?: (() => string) | undefined;
  *   getLeafId?: (() => string | null | undefined) | undefined;
  * }} RecoverySessionManager
@@ -24,11 +28,11 @@ import { keyPattern, short, uncheckedPreview } from './gr8r-shared.js';
  *   sessionManager: RecoverySessionManager;
  * }} RecoveryEventContext
  * @typedef {{
- *   on: (event: string, handler: (event: unknown, ctx: RecoveryEventContext) => Promise<void> | void) => unknown;
- *   appendEntry: (customType: string, data?: unknown) => void;
- *   events: {
- *     on: (channel: string, handler: (data: unknown) => void) => () => void;
- *   };
+ *   on?: ((event: string, handler: (event: unknown, ctx: RecoveryEventContext) => Promise<void> | void) => unknown) | undefined;
+ *   appendEntry?: ((customType: string, data?: unknown) => void) | undefined;
+ *   events?: {
+ *     on?: ((channel: string, handler: (data: unknown) => void) => () => void) | undefined;
+ *   } | undefined;
  * }} RecoveryPi
  * @typedef {{
  *   version: 1;
@@ -40,9 +44,16 @@ import { keyPattern, short, uncheckedPreview } from './gr8r-shared.js';
  * }} RecoveryEvidenceRequest
  */
 
-const activeActions = new Set(['task_create', 'task_update', 'task_claim', 'subtask_done', 'comment_add']);
-const removeActions = new Set(['task_done', 'task_cancel', 'task_release']);
 const mutationEntry = 'gr8r-recovery:mutation';
+
+/** @returns {string} */
+function safeResolveEffectiveApiBase() {
+  try {
+    return resolveEffectiveApiBase();
+  } catch {
+    return normalizeApiBase(process.env.GR8R_URL);
+  }
+}
 
 /**
  * @param {unknown} value
@@ -124,14 +135,6 @@ const receipts = {
 };
 
 /**
- * @param {string | undefined} url
- * @returns {string | undefined}
- */
-function normalizeBaseUrl(url) {
-  return url?.replace(/\/+$/, '').replace(/\/api$/, '');
-}
-
-/**
  * @param {string} command
  * @returns {string[] | undefined}
  */
@@ -152,34 +155,46 @@ function tokenizeCommand(command) {
 
 /**
  * @param {string[]} words
- * @returns {boolean}
+ * @returns {{ apiBase: string | undefined } | undefined}
  */
 function consumeEnvAndBinary(words) {
+  let apiBase;
   if (words[0] === 'env') {
     words.shift();
   }
   while (words[0] !== undefined && /^\w+=/.test(words[0])) {
-    const assignment = words.shift();
-    if (assignment === undefined) {
-      break;
-    }
-    const [name = '', value = ''] = assignment.split(/=(.*)/s);
-    if (name === 'GR8R_URL' && normalizeBaseUrl(value) !== normalizeBaseUrl(process.env.GR8R_URL)) {
-      return false;
+    const [name = '', value = ''] = words[0].split(/=(.*)/s);
+    words.shift();
+    if (name === 'GR8R_URL') {
+      apiBase = value.trim() !== '' ? normalizeApiBase(value) : undefined;
     }
     if (['GR8R_CONFIG', 'HOME', 'XDG_CONFIG_HOME'].includes(name) && value !== process.env[name]) {
-      return false;
+      return;
     }
   }
   const binary = words.shift();
-  return binary !== undefined && /(?:^|\/)gr8r$/.test(binary);
+  if (binary === undefined) {
+    return;
+  }
+  if (/(?:^|\/)gr8r$/.test(binary)) {
+    return { apiBase };
+  }
+  if (/(?:^|\/)node$/.test(binary)) {
+    const script = words.shift();
+    if (script !== undefined && /(?:^|[\\/])cli[\\/]gr8r\.js$/.test(script)) {
+      return { apiBase };
+    }
+  }
+  return;
 }
 
 /**
  * @param {string[]} words
- * @returns {{ args: string[]; json: boolean } | undefined}
+ * @param {string | undefined} envApiBase
+ * @returns {{ args: string[]; json: boolean; apiBase: string | undefined } | undefined}
  */
-function parseCliFlags(words) {
+function parseCliFlags(words, envApiBase) {
+  let apiBase = envApiBase;
   /** @type {string[]} */
   const args = [];
   let json = false;
@@ -192,16 +207,17 @@ function parseCliFlags(words) {
       json = true;
     } else if (/^--url(?:=|$)/.test(word)) {
       const url = word === '--url' ? words[++i] : word.slice(6);
-      if (url === undefined || url === '' || normalizeBaseUrl(url) !== normalizeBaseUrl(process.env.GR8R_URL)) {
+      if (url === undefined || url.trim() === '') {
         return;
       }
+      apiBase = normalizeApiBase(url);
     } else if (/^--(?:agent|proxy|token)$/.test(word)) {
       i += 1;
     } else if (!/^--(?:agent|proxy|token)=/.test(word)) {
       args.push(word);
     }
   }
-  return { args, json };
+  return { args, json, apiBase };
 }
 
 /**
@@ -230,17 +246,18 @@ function expectedKeysForArgs(action, argsAfterVerb) {
  * Accept a single literal invocation. Shell pipelines, substitutions and compound
  * commands cannot reliably attribute stdout to the gr8r process.
  * @param {unknown} command
- * @returns {{ action: CliActionKind; json: boolean; expected: Set<string> | undefined } | undefined}
+ * @returns {{ action: CliActionKind; json: boolean; expected: Set<string> | undefined; apiBase: string | undefined } | undefined}
  */
 function commandArgs(command) {
   if (typeof command !== 'string' || !command.includes('gr8r')) {
     return;
   }
   const words = tokenizeCommand(command);
-  if (!words || !consumeEnvAndBinary(words)) {
+  const env = words && consumeEnvAndBinary(words);
+  if (!words || !env) {
     return;
   }
-  const parsed = parseCliFlags(words);
+  const parsed = parseCliFlags(words, env.apiBase);
   if (!parsed) {
     return;
   }
@@ -250,7 +267,7 @@ function commandArgs(command) {
   if (action === undefined) {
     return;
   }
-  return { action, json: parsed.json, expected: expectedKeysForArgs(action, argsAfterVerb) };
+  return { action, json: parsed.json, apiBase: parsed.apiBase, expected: expectedKeysForArgs(action, argsAfterVerb) };
 }
 
 /**
@@ -416,16 +433,12 @@ function finalizeCliChanges(action, changes, expected) {
 
 /**
  * @param {JsonRecord} event
- * @param {JsonRecord | undefined} input
+ * @param {ReturnType<typeof commandArgs>} command
  * @returns {MutationChange[]}
  */
-function cliChanges(event, input) {
+function cliChanges(event, command) {
   const output = extractBashOutput(event);
-  if (output === undefined) {
-    return [];
-  }
-  const command = commandArgs(input?.command);
-  if (!command) {
+  if (output === undefined || !command) {
     return [];
   }
   const { action, json, expected } = command;
@@ -462,32 +475,31 @@ function gr8rToolMutations(rawEvent, input) {
   }
   const { action, keys } = parsed;
   const inputAction = input ? optStr(input, 'action') : undefined;
-  if ((inputAction !== undefined && inputAction !== '' && inputAction !== action) || (!activeActions.has(action) && !removeActions.has(action))) {
+  if (
+    (inputAction !== undefined && inputAction !== '' && inputAction !== action) ||
+    (!ACTIVE_RECOVERY_ACTIONS.has(action) && !REMOVE_RECOVERY_ACTIONS.has(action))
+  ) {
     return [];
   }
-  const remove = removeActions.has(action) || isClosedStatus(input?.status);
+  const remove = REMOVE_RECOVERY_ACTIONS.has(action) || isClosedStatus(input?.status);
   return keys.filter(key => typeof key === 'string' && keyPattern.test(key)).map(key => ({ key: String(key), remove }));
 }
 
 /**
- * @param {unknown} rawEvent
+ * @param {JsonRecord} event
  * @param {unknown} [rawInput]
- * @returns {MutationChange[]}
+ * @returns {{ changes: MutationChange[]; apiBase: string | undefined }}
  */
-function mutations(rawEvent, rawInput) {
-  if (!isRecord(rawEvent)) {
-    return [];
+function toolReceipt(event, rawInput = event.input) {
+  const input = isRecord(rawInput) ? rawInput : undefined;
+  if (event.toolName === 'bash') {
+    const command = commandArgs(input?.command);
+    return { changes: cliChanges(event, command), apiBase: command?.apiBase };
   }
-  const inputSource = rawInput !== undefined ? rawInput : rawEvent.input;
-  const input = isRecord(inputSource) ? inputSource : undefined;
-  const toolName = optStr(rawEvent, 'toolName');
-  if (toolName === 'bash') {
-    return cliChanges(rawEvent, input);
+  if (event.toolName === 'gr8r') {
+    return { changes: gr8rToolMutations(event, input), apiBase: receiptApiBase(event.details) };
   }
-  if (toolName === 'gr8r') {
-    return gr8rToolMutations(rawEvent, input);
-  }
-  return [];
+  return { changes: [], apiBase: undefined };
 }
 
 /**
@@ -690,11 +702,84 @@ function recordAssistantToolCalls(message, calls) {
 }
 
 /**
+ * @param {unknown} data
+ * @returns {string | undefined}
+ */
+function receiptApiBase(data) {
+  const raw = isRecord(data) ? optStr(data, 'apiBase') : undefined;
+  return raw !== undefined && raw.trim() !== '' ? normalizeApiBase(raw) : undefined;
+}
+
+/**
+ * @param {unknown[]} entries
+ * @param {Map<string, string>} customApiBaseByCallId
+ * @returns {void}
+ */
+function collectCustomApiBases(entries, customApiBaseByCallId) {
+  for (const entry of entries) {
+    if (!isRecord(entry) || entry.type !== 'custom' || entry.customType !== mutationEntry || !isRecord(entry.data)) {
+      continue;
+    }
+    const callId = optStr(entry.data, 'toolCallId');
+    const apiBase = receiptApiBase(entry.data);
+    if (callId !== undefined && callId !== '' && apiBase !== undefined) {
+      customApiBaseByCallId.set(callId, apiBase);
+    }
+  }
+}
+
+/**
+ * @param {unknown[]} branch
+ * @param {unknown[] | undefined} allEntries
+ * @param {Map<string, string>} recordedApiBaseByCallId
+ * @returns {Set<string>}
+ */
+function collectBranchScoping(branch, allEntries, recordedApiBaseByCallId) {
+  /** @type {Set<string>} */
+  const toolResultCallIds = new Set();
+  if (allEntries) {
+    collectCustomApiBases(allEntries, recordedApiBaseByCallId);
+  }
+  collectCustomApiBases(branch, recordedApiBaseByCallId);
+  for (const entry of branch) {
+    if (!isRecord(entry)) {
+      continue;
+    }
+    const message = isRecord(entry.message) ? entry.message : undefined;
+    if (message?.role === 'toolResult') {
+      const callId = optStr(message, 'toolCallId');
+      if (callId !== undefined && callId !== '') {
+        toolResultCallIds.add(callId);
+      }
+    }
+  }
+  return toolResultCallIds;
+}
+
+/**
+ * @param {RecoverySessionManager} manager
+ * @returns {unknown[] | undefined}
+ */
+function safeSessionEntries(manager) {
+  if (typeof manager.getEntries !== 'function') {
+    return;
+  }
+  try {
+    return manager.getEntries();
+  } catch {
+    return;
+  }
+}
+
+/**
  * @param {RecoveryPi} pi
  * @param {Gr8rTransports} transports
  * @returns {void}
  */
 export function registerRecovery(pi, transports) {
+  if (typeof pi.on !== 'function') {
+    return;
+  }
   /** @type {string | undefined} */
   let sessionId;
   /** @type {RecoverySessionManager | undefined} */
@@ -703,6 +788,7 @@ export function registerRecovery(pi, transports) {
   let controller;
   /** @type {string | undefined} */
   let indexedLeaf;
+  let currentApiBase = safeResolveEffectiveApiBase();
   /** @type {Map<string, number>} */
   let positions = new Map();
   // Keep all open anchors in mutation order, but cache live data only for the
@@ -713,6 +799,8 @@ export function registerRecovery(pi, transports) {
   let candidates = new Map();
   /** @type {Set<Promise<void>>} */
   const inflightRefreshes = new Set();
+  /** @type {Map<string, string>} */
+  const recordedApiBaseByCallId = new Map();
   /** @type {(() => void) | undefined} */
   let unsubscribeRecovery;
 
@@ -759,7 +847,6 @@ export function registerRecovery(pi, transports) {
     item.loading = true;
     item.changed = false;
     try {
-      const { Gr8rClient } = await import('../cli/gr8r.js');
       if (isAborted(signal) || candidates.get(key) !== item) {
         return;
       }
@@ -864,25 +951,33 @@ export function registerRecovery(pi, transports) {
 
   /**
    * @param {JsonRecord} rawEntry
+   * @param {Set<string>} toolResultCallIds
    * @returns {void}
    */
-  function replayCustomEntry(rawEntry) {
-    if (rawEntry.type !== 'custom' || rawEntry.customType !== mutationEntry) {
+  function replayCustomEntry(rawEntry, toolResultCallIds) {
+    if (rawEntry.type !== 'custom' || rawEntry.customType !== mutationEntry || !isRecord(rawEntry.data)) {
       return;
     }
-    const data = isRecord(rawEntry.data) ? rawEntry.data : undefined;
-    const entryId = data ? optStr(data, 'entryId') : undefined;
-    if (entryId !== undefined && positions.has(entryId)) {
-      apply(parseCustomChanges(data?.changes), entryId);
+    const data = rawEntry.data;
+    const callId = optStr(data, 'toolCallId');
+    if (callId !== undefined && toolResultCallIds.has(callId)) {
+      return;
     }
+    const entryId = optStr(data, 'entryId');
+    const origin = receiptApiBase(data) ?? recordedApiBaseByCallId.get(callId ?? '');
+    if (entryId === undefined || !positions.has(entryId) || origin !== currentApiBase) {
+      return;
+    }
+    apply(parseCustomChanges(data.changes), entryId);
   }
 
   /**
    * @param {unknown} rawEntry
    * @param {Map<string, unknown>} calls
+   * @param {Set<string>} toolResultCallIds
    * @returns {void}
    */
-  function replayBranchEntry(rawEntry, calls) {
+  function replayBranchEntry(rawEntry, calls, toolResultCallIds) {
     if (!isRecord(rawEntry)) {
       return;
     }
@@ -893,11 +988,54 @@ export function registerRecovery(pi, transports) {
     }
     const id = optStr(rawEntry, 'id');
     if (message?.role === 'toolResult' && id !== undefined) {
-      const callId = optStr(message, 'toolCallId');
-      apply(mutations(message, callId !== undefined ? calls.get(callId) : undefined), id);
+      const callId = optStr(message, 'toolCallId') ?? '';
+      const { changes, apiBase } = toolReceipt(message, calls.get(callId));
+      // A resumed branch may have been written against an entirely different workspace.
+      if ((apiBase ?? recordedApiBaseByCallId.get(callId)) === currentApiBase) {
+        apply(changes, id);
+      }
       return;
     }
-    replayCustomEntry(rawEntry);
+    replayCustomEntry(rawEntry, toolResultCallIds);
+  }
+
+  /**
+   * @param {RecoverySessionManager} manager
+   * @returns {void}
+   */
+  function replayBranch(manager) {
+    const branch = index(manager);
+    const toolResultCallIds = collectBranchScoping(branch, safeSessionEntries(manager), recordedApiBaseByCallId);
+    /** @type {Map<string, unknown>} */
+    const calls = new Map();
+    for (const entry of branch) {
+      replayBranchEntry(entry, calls, toolResultCallIds);
+    }
+  }
+
+  /**
+   * @param {RecoverySessionManager | undefined} manager
+   * @param {boolean} shouldSchedule
+   * @returns {boolean}
+   */
+  function syncApiBase(manager, shouldSchedule) {
+    const nextApiBase = safeResolveEffectiveApiBase();
+    if (nextApiBase === currentApiBase) {
+      return false;
+    }
+    controller?.abort();
+    controller = new AbortController();
+    active.clear();
+    candidates.clear();
+    positions.clear();
+    currentApiBase = nextApiBase;
+    if (manager) {
+      replayBranch(manager);
+      if (shouldSchedule && active.size > 0) {
+        schedule();
+      }
+    }
+    return true;
   }
 
   /**
@@ -911,17 +1049,110 @@ export function registerRecovery(pi, transports) {
     active.clear();
     candidates.clear();
     positions.clear();
+    currentApiBase = safeResolveEffectiveApiBase();
     sessionManager = ctx.sessionManager;
+    if (!isCurrentSession(sessionManager)) {
+      recordedApiBaseByCallId.clear();
+    }
     sessionId = sessionManager.getSessionId?.();
     if (sessionId === undefined || sessionId === '') {
       return;
     }
-    /** @type {Map<string, unknown>} */
-    const calls = new Map();
-    for (const entry of index(sessionManager)) {
-      replayBranchEntry(entry, calls);
-    }
+    replayBranch(sessionManager);
     schedule();
+  }
+
+  /**
+   * @param {RecoverySessionManager} manager
+   * @returns {boolean}
+   */
+  function isCurrentSession(manager) {
+    return sessionId !== undefined && sessionId !== '' && sessionId === manager.getSessionId?.();
+  }
+
+  /**
+   * @param {string} anchorId
+   * @param {string} toolCallId
+   * @param {boolean} isNested
+   * @param {string} apiBase
+   * @param {MutationChange[]} changes
+   * @returns {void}
+   */
+  function persistMutationScope(anchorId, toolCallId, isNested, apiBase, changes) {
+    if (typeof pi.appendEntry !== 'function') {
+      return;
+    }
+    pi.appendEntry(mutationEntry, {
+      entryId: anchorId,
+      ...(!isNested && toolCallId !== '' ? { toolCallId } : {}),
+      apiBase,
+      changes,
+    });
+  }
+
+  /**
+   * @param {boolean} switched
+   * @returns {void}
+   */
+  function scheduleIfSwitched(switched) {
+    if (switched && active.size > 0) {
+      schedule();
+    }
+  }
+
+  /**
+   * @param {JsonRecord} rawEvent
+   * @param {RecoverySessionManager} manager
+   * @returns {void}
+   */
+  function handleToolResult(rawEvent, manager) {
+    const toolCallId = optStr(rawEvent, 'toolCallId') ?? '';
+    const parentToolCallId = optStr(rawEvent, 'parentToolCallId');
+    const isNested = parentToolCallId !== undefined && parentToolCallId !== '';
+    const callId = isNested ? parentToolCallId : toolCallId;
+    const { changes, apiBase } = toolReceipt(rawEvent);
+    const origin = apiBase ?? recordedApiBaseByCallId.get(toolCallId) ?? currentApiBase;
+    if (toolCallId !== '') {
+      recordedApiBaseByCallId.set(toolCallId, origin);
+    }
+    const anchorId = changes.length > 0 ? findAnchorEntryId(index(manager), toolCallId, callId) : undefined;
+    // Bash lacks receipt details and nested results never enter the transcript.
+    // Tag them before a URL switch can replay an already-appended result.
+    if (anchorId !== undefined && (rawEvent.toolName === 'bash' || isNested)) {
+      persistMutationScope(anchorId, toolCallId, isNested, origin, changes);
+    }
+    const switched = syncApiBase(manager, false);
+    if (anchorId === undefined || origin !== currentApiBase) {
+      scheduleIfSwitched(switched);
+      return;
+    }
+    apply(changes, anchorId, isNested ? undefined : callId);
+    schedule();
+  }
+
+  /**
+   * @param {RecoveryEvidenceRequest} request
+   * @returns {void}
+   */
+  function handleRecoveryEvidence(request) {
+    if (!sessionManager || syncApiBase(sessionManager, false) || active.size === 0) {
+      return;
+    }
+    // Posthorse can run first at turn_end. Catch up from Pi's in-memory branch
+    // without starting or awaiting a workspace refresh on the event bus.
+    const missingStart = request.chainStartId !== null && !positions.has(request.chainStartId);
+    if (!positions.has(request.branchLeafId) || missingStart) {
+      index(sessionManager);
+    }
+    const start = request.chainStartId === null ? 0 : positions.get(request.chainStartId);
+    const leaf = positions.get(request.branchLeafId);
+    if (start === undefined || leaf === undefined || start > leaf) {
+      return;
+    }
+    const section = buildRecoverySection(candidates, active, positions, start, leaf, request.maxChars);
+    if (section !== undefined) {
+      request.addSection(section);
+    }
   }
 
   for (const event of ['session_start', 'session_switch', 'session_tree']) {
@@ -935,37 +1166,37 @@ export function registerRecovery(pi, transports) {
     sessionManager = undefined;
     active.clear();
     candidates.clear();
+    recordedApiBaseByCallId.clear();
     if (inflightRefreshes.size > 0) {
       await Promise.allSettled(inflightRefreshes);
       inflightRefreshes.clear();
     }
   });
+  pi.on('tool_call', (rawEvent, ctx) => {
+    if (!isCurrentSession(ctx.sessionManager) || !isRecord(rawEvent) || (rawEvent.toolName !== 'bash' && rawEvent.toolName !== 'gr8r')) {
+      return;
+    }
+    const toolCallId = optStr(rawEvent, 'toolCallId');
+    if (toolCallId === undefined || toolCallId === '') {
+      return;
+    }
+    const input = isRecord(rawEvent.input) ? rawEvent.input : undefined;
+    const command = rawEvent.toolName === 'bash' ? commandArgs(input?.command) : undefined;
+    const startApiBase = command?.apiBase ?? safeResolveEffectiveApiBase();
+    recordedApiBaseByCallId.set(toolCallId, startApiBase);
+    if (command && typeof pi.appendEntry === 'function') {
+      // Tag the origin workspace as an ancestor before toolResult is appended to any branch.
+      pi.appendEntry(mutationEntry, { toolCallId, apiBase: startApiBase });
+    }
+  });
   pi.on('tool_result', (rawEvent, ctx) => {
-    if (sessionId === undefined || sessionId === '' || sessionId !== ctx.sessionManager.getSessionId?.() || !isRecord(rawEvent)) {
+    if (!isCurrentSession(ctx.sessionManager) || !isRecord(rawEvent) || (rawEvent.toolName !== 'bash' && rawEvent.toolName !== 'gr8r')) {
       return;
     }
-    const changes = mutations(rawEvent);
-    if (changes.length === 0) {
-      return;
-    }
-    const branch = index(ctx.sessionManager);
-    const toolCallId = optStr(rawEvent, 'toolCallId') ?? '';
-    const parentToolCallId = optStr(rawEvent, 'parentToolCallId');
-    const callId = parentToolCallId ?? toolCallId;
-    const anchorId = findAnchorEntryId(branch, toolCallId, callId);
-    if (anchorId === undefined) {
-      return;
-    }
-    // Nested results never enter the transcript. Persist only their confirmed
-    // keys and disposition, not the script, its output or the task contents.
-    if (parentToolCallId !== undefined && parentToolCallId !== '') {
-      pi.appendEntry(mutationEntry, { entryId: anchorId, changes });
-    }
-    apply(changes, anchorId, parentToolCallId !== undefined && parentToolCallId !== '' ? undefined : callId);
-    schedule();
+    handleToolResult(rawEvent, ctx.sessionManager);
   });
   pi.on('turn_end', (_event, ctx) => {
-    if (active.size === 0 || sessionId !== ctx.sessionManager.getSessionId?.()) {
+    if (active.size === 0 || !isCurrentSession(ctx.sessionManager)) {
       return;
     }
     sessionManager = ctx.sessionManager;
@@ -974,30 +1205,20 @@ export function registerRecovery(pi, transports) {
     }
   });
   pi.on('agent_settled', (_event, ctx) => {
-    if (sessionId === undefined || sessionId === '' || sessionId !== ctx.sessionManager.getSessionId?.()) {
+    if (!isCurrentSession(ctx.sessionManager)) {
       return;
     }
     sessionManager = ctx.sessionManager;
+    syncApiBase(sessionManager, false);
     schedule();
   });
-  unsubscribeRecovery = pi.events.on('pi-posthorse:recovery-evidence', rawRequest => {
-    const request = parseRecoveryRequest(rawRequest);
-    if (!request || sessionId === undefined || sessionId === '' || request.sessionId !== sessionId || active.size === 0 || !sessionManager) {
-      return;
-    }
-    // Posthorse can run first at turn_end. Catch up from Pi's in-memory branch
-    // without starting or awaiting a workspace refresh on the event bus.
-    if (!positions.has(request.branchLeafId) || (request.chainStartId !== null && !positions.has(request.chainStartId))) {
-      index(sessionManager);
-    }
-    const start = request.chainStartId === null ? 0 : positions.get(request.chainStartId);
-    const leaf = positions.get(request.branchLeafId);
-    if (start === undefined || leaf === undefined || start > leaf) {
-      return;
-    }
-    const section = buildRecoverySection(candidates, active, positions, start, leaf, request.maxChars);
-    if (section !== undefined) {
-      request.addSection(section);
-    }
-  });
+  if (typeof pi.events?.on === 'function') {
+    unsubscribeRecovery = pi.events.on('pi-posthorse:recovery-evidence', rawRequest => {
+      const request = parseRecoveryRequest(rawRequest);
+      if (!request || sessionId === undefined || sessionId === '' || request.sessionId !== sessionId) {
+        return;
+      }
+      handleRecoveryEvidence(request);
+    });
+  }
 }

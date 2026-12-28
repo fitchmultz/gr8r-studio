@@ -12,6 +12,13 @@ import { MAX_SUMMARY_CHARS } from '../src/core/domain.js';
  * @typedef {{ id: string; at?: number | null; read?: boolean | undefined; [key: string]: unknown }} WorkspaceRow
  * @typedef {{ rev: number; state: WorkspaceState | null }} StoreSnapshot
  * @typedef {{ rev: number; state: WorkspaceState }} CommittedSnapshot
+ * @typedef {{ key: string; method: string; path: string; bodyHash: string; status: number; responseJson: string; createdAt: number }} IdempotencyEntry
+ * @typedef {{ isFullSync?: boolean | undefined; idempotency?: IdempotencyEntry | ((snapshot: CommittedSnapshot) => IdempotencyEntry) | undefined }} CommitOptions
+ * @typedef {(state: WorkspaceState, opts?: CommitOptions) => CommittedSnapshot} CommitState
+ * @typedef {{
+ *   save: (status: number, body: unknown) => void;
+ *   commit: (commitState: CommitState, state: WorkspaceState, status: number, format: (snapshot: CommittedSnapshot) => unknown) => string;
+ * }} IdempotentWrite
  * @typedef {{ set?: Record<string, unknown> | undefined; unset?: string[] | undefined }} MetaPatch
  * @typedef {{ old: Map<string, number>; upserts: WorkspaceRow[]; deletes: string[]; positions: Array<[string, number]> }} RowDiff
  * @typedef {{
@@ -42,6 +49,8 @@ export const FEED_PAGE_SIZE = 200;
 export const MAX_FEED_PAGE_SIZE = 500;
 // Measured on m1-mbp: 7,928 revisions across 21 days (15.7/hr avg, 266/hr peak burst); 4,000 covers ~10 days of normal sync or 15h of continuous peak agent bursts.
 const REV_LOG_WINDOW = 4000;
+const DAY_MS = 86_400_000;
+const IDEMPOTENCY_TTL_MS = 7 * DAY_MS;
 
 /** @type {WeakMap<SqliteWorkspaceStore, WeakMap<readonly WorkspaceRow[], WorkspaceRow[]>>} */
 const storePagesCache = new WeakMap();
@@ -797,7 +806,12 @@ export class SqliteWorkspaceStore {
     try {
       this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS kv_meta(key TEXT PRIMARY KEY, json TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS rev_log(rev INTEGER PRIMARY KEY, at INTEGER NOT NULL, delta_json TEXT NOT NULL);`);
+        CREATE TABLE IF NOT EXISTS rev_log(rev INTEGER PRIMARY KEY, at INTEGER NOT NULL, delta_json TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS idempotency_keys (
+          key TEXT PRIMARY KEY, method TEXT NOT NULL, path TEXT NOT NULL, body_hash TEXT NOT NULL,
+          status INTEGER NOT NULL, response_json TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idempotency_created ON idempotency_keys(created_at);`);
       for (const table of tables) {
         const atCol = FEED_SET.has(table) ? 'at INTEGER,' : '';
         const readCol = table === 'notifs' ? 'read INTEGER,' : '';
@@ -841,25 +855,109 @@ export class SqliteWorkspaceStore {
     return { rev, state };
   }
 
+  /** @param {string} key @param {number} [now] @returns {IdempotencyEntry | undefined} */
+  getIdempotency(key, now = Date.now()) {
+    const row = this.db.prepare('SELECT * FROM idempotency_keys WHERE key = ? AND created_at > ?').get(key, now - IDEMPOTENCY_TTL_MS);
+    if (!row) {
+      return;
+    }
+    const { method, path: pathname, body_hash: bodyHash, status, response_json: responseJson, created_at: createdAt } = row;
+    if (
+      typeof method !== 'string' ||
+      typeof pathname !== 'string' ||
+      typeof bodyHash !== 'string' ||
+      typeof status !== 'number' ||
+      typeof responseJson !== 'string' ||
+      typeof createdAt !== 'number'
+    ) {
+      throw new Error('Invalid stored idempotency receipt');
+    }
+    return { key, method, path: pathname, bodyHash, status, responseJson, createdAt };
+  }
+
+  /**
+   * @param {Pick<IdempotencyEntry, 'key' | 'method' | 'path' | 'bodyHash'>} request
+   * @returns {{ replay: IdempotencyEntry } | { conflict: true } | { write: IdempotentWrite }}
+   */
+  resolveIdempotency(request) {
+    const previous = this.getIdempotency(request.key);
+    if (previous) {
+      return previous.method === request.method && previous.path === request.path && previous.bodyHash === request.bodyHash
+        ? { replay: previous }
+        : { conflict: true };
+    }
+    /** @param {number} status @param {unknown} body */
+    const receipt = (status, body) => ({ ...request, status, responseJson: JSON.stringify(body), createdAt: Date.now() });
+    return {
+      write: {
+        save: (status, body) => this.saveIdempotency(receipt(status, body)),
+        commit: (commitState, state, status, format) => {
+          // Lite workspace responses need the just-written revision log, before COMMIT.
+          let responseJson = '';
+          commitState(state, {
+            idempotency: snapshot => {
+              const entry = receipt(status, format(snapshot));
+              responseJson = entry.responseJson;
+              return entry;
+            },
+          });
+          return responseJson;
+        },
+      },
+    };
+  }
+
+  /** @param {IdempotencyEntry} entry */
+  #insertIdempotency({ key, method, path: pathname, bodyHash, status, responseJson, createdAt }) {
+    const now = Date.now();
+    this.db.prepare('DELETE FROM idempotency_keys WHERE created_at <= ?').run(now - IDEMPOTENCY_TTL_MS);
+    this.db.prepare('INSERT INTO idempotency_keys VALUES(?,?,?,?,?,?,?)').run(key, method, pathname, bodyHash, status, responseJson, createdAt);
+    // Protect the entire 24-hour recovery window even during a burst of writes.
+    this.db
+      .prepare(`DELETE FROM idempotency_keys WHERE rowid IN (
+      SELECT rowid FROM idempotency_keys WHERE created_at < ? ORDER BY created_at, rowid
+      LIMIT max(0, (SELECT count(*) FROM idempotency_keys) - 10000)
+    )`)
+      .run(now - DAY_MS);
+  }
+
+  /** @template T @param {() => T} write @returns {T} */
+  #transaction(write) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = write();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** @param {IdempotencyEntry} entry */
+  saveIdempotency(entry) {
+    this.#transaction(() => this.#insertIdempotency(entry));
+  }
+
   /**
    * @param {WorkspaceState} state
    * @param {StoreSnapshot} previous
-   * @param {{ rev?: number | undefined; isFullSync?: boolean | undefined }} [opts]
+   * @param {CommitOptions & { rev?: number | undefined }} [opts]
    * @returns {CommittedSnapshot}
    */
-  commit(state, previous, { rev = previous.rev + 1, isFullSync = false } = {}) {
+  commit(state, previous, { rev = previous.rev + 1, isFullSync = false, idempotency } = {}) {
     const nextState = clampNotifSnippets(state, previous.state);
+    const snapshot = { rev, state: nextState };
     /** @type {CommitDelta} */
     const delta = { upserts: {}, deletes: {} };
     const db = this.db;
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    const inboxChanged = this.#transaction(() => {
       writeAllTableChanges(db, delta, previous.state, nextState);
       writeMetaChanges(db, delta, previous.state, nextState);
       const putMeta = db.prepare('INSERT OR REPLACE INTO kv_meta VALUES(?,?)');
       putMeta.run('rev', JSON.stringify(rev));
-      const inboxChanged = Boolean(delta.upserts.notifs || delta.deletes.notifs || delta.positions?.notifs);
-      if (inboxChanged) {
+      const changed = Boolean(delta.upserts.notifs || delta.deletes.notifs || delta.positions?.notifs);
+      if (changed) {
         putMeta.run('inboxRev', JSON.stringify(rev));
       }
       if (previous.state && hasFeedChange(delta)) {
@@ -871,15 +969,15 @@ export class SqliteWorkspaceStore {
         JSON.stringify(isFullSync || !previous.state ? { fullReset: true } : delta),
       );
       db.prepare('DELETE FROM rev_log WHERE rev < ?').run(rev - REV_LOG_WINDOW);
-      db.exec('COMMIT');
-      if (inboxChanged) {
-        this.inboxRev = rev;
+      if (idempotency) {
+        this.#insertIdempotency(typeof idempotency === 'function' ? idempotency(snapshot) : idempotency);
       }
-      return { rev, state: nextState };
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
+      return changed;
+    });
+    if (inboxChanged) {
+      this.inboxRev = rev;
     }
+    return snapshot;
   }
 
   /**

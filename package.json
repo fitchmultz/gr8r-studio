@@ -4,6 +4,11 @@
   "private": true,
   "description": "Gr8r Studio: a calm, structured project management workspace.",
   "type": "module",
+  "exports": {
+    ".": "./extensions/gr8r.js",
+    "./durable": "./extensions/durable/index.js",
+    "./package.json": "./package.json"
+  },
   "bin": {
     "gr8r": "./cli/gr8r.js"
   },
@@ -15,6 +20,11 @@
       "./skills"
     ]
   },
+  "chord": {
+    "plugins": [
+      "roam"
+    ]
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -23,8 +33,9 @@
     "lint": "eslint . && oxlint --type-aware --deny-warnings .",
     "format": "prettier --ignore-path .prettierignore.fork --write . && oxfmt --write .",
     "format:check": "prettier --ignore-path .prettierignore.fork --check . && oxfmt --check .",
-    "typecheck": "tsc -p tsconfig.fork-types.json --noEmit && tsc -p tsconfig.fork-node.json --noEmit && tsc -p tsconfig.fork-browser.json --noEmit",
-    "test": "node --test 'server/test/*.test.js'"
+    "typecheck": "tsc -p tsconfig.fork-types.json --noEmit && tsc -p tsconfig.fork-node.json --noEmit && tsc -p tsconfig.fork-browser.json --noEmit && tsc -p roam/tsconfig.json --noEmit",
+    "test": "node --test 'server/test/*.test.js'",
+    "test:roam": "node --import @earendil-works/pi-roam/v1/testing/register --test server/test/roam-card.test.tsx"
   },
   "engines": {
     "node": ">=24.5.0"
@@ -32,6 +43,9 @@
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-durable": "*",
+    "@earendil-works/pi-roam": "*",
+    "@earendil-works/pi-schema": "*",
     "@earendil-works/pi-tui": "*"
   },
   "peerDependenciesMeta": {
@@ -41,6 +55,15 @@
     "@earendil-works/pi-coding-agent": {
       "optional": true
     },
+    "@earendil-works/pi-durable": {
+      "optional": true
+    },
+    "@earendil-works/pi-roam": {
+      "optional": true
+    },
+    "@earendil-works/pi-schema": {
+      "optional": true
+    },
     "@earendil-works/pi-tui": {
       "optional": true
     }
@@ -48,9 +71,12 @@
   "devDependencies": {
     "@earendil-works/pi-ai": "1.12.0",
     "@earendil-works/pi-coding-agent": "1.12.0",
+    "@earendil-works/pi-durable": "1.12.0",
+    "@earendil-works/pi-roam": "1.12.0",
     "@earendil-works/pi-schema": "1.12.0",
     "@earendil-works/pi-tui": "1.12.0",
     "@eslint/js": "^10.0.1",
+    "@testing-library/dom": "10.4.2",
     "@types/node": "24.19.5",
     "eslint": "^10.14.0",
     "eslint-plugin-import-x": "4.20.0",

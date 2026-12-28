@@ -6,20 +6,43 @@ import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { writeFileAtomic } from '../server/atomic-file.js';
+import {
+  annotateError,
+  assertJsonRecordResponse,
+  DEFAULT_URL,
+  httpErrorDetail,
+  normalizeApiBase,
+  normalizeTaskStatus,
+  nullableOpt,
+  resolveSessionAgentIdentity,
+  resolveSubtaskTargetId,
+  TASK_STATUS_ALIASES,
+  taskReceiptOptions,
+} from './client-helpers.js';
 import { asRecord, errorCode, errorMessage, errorPayload, isOutcomeUnknown, isRecord, optStr, parseJson, rec, recs } from './json.js';
 import { Gr8rTransports } from './transports.js';
 
+export {
+  annotateError,
+  assertJsonRecordResponse,
+  DEFAULT_URL,
+  httpErrorDetail,
+  normalizeApiBase,
+  normalizeTaskStatus,
+  nullableOpt,
+  resolveSessionAgentIdentity,
+  resolveSubtaskTargetId,
+  TASK_STATUS_ALIASES,
+  taskReceiptOptions,
+};
+
 /**
+ * @typedef {import('./client-helpers.js').Gr8rError} Gr8rError
+ * @typedef {import('./client-helpers.js').ReceiptInput} ReceiptInput
  * @typedef {import('./json.js').JsonRecord} JsonRecord
  * @typedef {import('./transports.js').TransportAuthState} TransportAuthState
  * @typedef {import('./transports.js').TransportRoute} TransportRoute
  * @typedef {Record<string, string | undefined>} EnvMap
- * @typedef {Error & {
- *   code?: string | undefined;
- *   status?: number | undefined;
- *   payload?: unknown;
- *   outcomeUnknown?: boolean | undefined;
- * }} Gr8rError
  * @typedef {JsonRecord & {
  *   url?: string | undefined;
  *   token?: string | undefined;
@@ -41,6 +64,9 @@ import { Gr8rTransports } from './transports.js';
  *   json: unknown;
  * }} RawHttpResponse
  * @typedef {{
+ *   idempotencyKey?: string | undefined;
+ * }} RequestWriteOptions
+ * @typedef {{
  *   url?: string | undefined;
  *   token?: string | undefined;
  *   proxy?: string | undefined;
@@ -56,11 +82,6 @@ import { Gr8rTransports } from './transports.js';
  *   id?: string | undefined;
  * }} SessionAgentHints
  * @typedef {{
- *   commit?: string | undefined;
- *   pr?: string | undefined;
- *   verified?: string | undefined;
- * }} ReceiptInput
- * @typedef {{
  *   all?: boolean | undefined;
  *   onMarked?: ((result: JsonRecord) => void) | undefined;
  *   done?: boolean | undefined;
@@ -71,33 +92,9 @@ import { Gr8rTransports } from './transports.js';
  * }} MarkSubtasksDoneOptions
  */
 
-const DEFAULT_URL = 'https://m1-mbp.tail854973.ts.net:8443';
 const TAILSCALE_PROXY = 'http://127.0.0.1:1055';
 const PROXY_RETRY_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH']);
 const SESSION_SCAN_CHUNK_BYTES = 65536;
-
-/**
- * @param {Error} error
- * @param {{ code?: string | undefined; status?: number | undefined; payload?: unknown; outcomeUnknown?: boolean | undefined }} props
- * @returns {Gr8rError}
- */
-export function annotateError(error, props) {
-  /** @type {Gr8rError} */
-  const target = error;
-  if (props.code !== undefined) {
-    target.code = props.code;
-  }
-  if (props.status !== undefined) {
-    target.status = props.status;
-  }
-  if (props.payload !== undefined) {
-    target.payload = props.payload;
-  }
-  if (props.outcomeUnknown !== undefined) {
-    target.outcomeUnknown = props.outcomeUnknown;
-  }
-  return target;
-}
 
 /**
  * @param {EnvMap} [env]
@@ -152,13 +149,15 @@ export function writeUserConfig(next, env = process.env) {
 }
 
 /**
- * @param {string | undefined} rawUrl
+ * @param {EnvMap} [env]
  * @returns {string}
  */
-export function normalizeApiBase(rawUrl) {
-  const source = rawUrl !== undefined && rawUrl !== '' ? rawUrl : DEFAULT_URL;
-  const trimmed = source.trim().replace(/\/+$/, '');
-  return trimmed.endsWith('/api') ? trimmed : `${trimmed}/api`;
+export function resolveEffectiveApiBase(env = process.env) {
+  if (env.GR8R_URL !== undefined && env.GR8R_URL !== '') {
+    return normalizeApiBase(env.GR8R_URL);
+  }
+  const cfg = readUserConfig(env);
+  return normalizeApiBase(optStr(cfg, 'url'));
 }
 
 /**
@@ -397,31 +396,7 @@ export function resolveSessionId(env = process.env) {
 export function resolveSessionAgent({ name, file, id }) {
   const trimmedName = name?.trim();
   const sessionName = trimmedName !== undefined && trimmedName !== '' ? trimmedName : resolveSessionNameFromFile(file?.trim());
-  if (sessionName !== undefined && sessionName !== '') {
-    return `pi:${sessionName}`;
-  }
-  const sessionId = id?.trim();
-  if (sessionId !== undefined && sessionId !== '') {
-    const shortId = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(sessionId) ? sessionId.slice(0, 8) : sessionId;
-    return `pi:${shortId}`;
-  }
-  return;
-}
-
-/**
- * @param {string | null | undefined} val
- * @returns {string | null | undefined}
- */
-export function nullableOpt(val) {
-  if (val === undefined) {
-    return;
-  }
-  if (val === null) {
-    return null;
-  }
-  const s = val.trim();
-  const lower = s.toLowerCase();
-  return s === '' || lower === 'none' || lower === 'null' || lower === 'clear' ? null : s;
+  return resolveSessionAgentIdentity({ name: sessionName, id });
 }
 
 /**
@@ -437,57 +412,6 @@ function resolveDefaultAgent(explicitAgent, env) {
     return nullableOpt(env.GR8R_AGENT) ?? null;
   }
   return resolveSessionAgent({ name: env.PI_SESSION_NAME, file: env.PI_SESSION_FILE, id: resolveSessionId(env) }) ?? null;
-}
-
-/** @type {Record<string, string>} */
-const TASK_STATUS_ALIASES = {
-  'in-progress': 'progress',
-  in_progress: 'progress',
-  started: 'progress',
-  active: 'progress',
-  working: 'progress',
-  'in-review': 'review',
-  in_review: 'review',
-  pr: 'review',
-  completed: 'done',
-  closed: 'done',
-  shipped: 'done',
-  cancelled: 'canceled',
-  wontfix: 'canceled',
-  dropped: 'canceled',
-  queued: 'todo',
-  next: 'todo',
-};
-
-/**
- * @param {string | undefined} value
- * @returns {string | undefined}
- */
-export function normalizeTaskStatus(value) {
-  if (value === undefined) {
-    return;
-  }
-  return value
-    .split(',')
-    .map(item => {
-      const status = item.trim().toLowerCase();
-      return Object.hasOwn(TASK_STATUS_ALIASES, status) ? (TASK_STATUS_ALIASES[status] ?? status) : status;
-    })
-    .join(',');
-}
-
-/**
- * @param {ReceiptInput} receipt
- * @param {string | undefined} sessionId
- * @param {string | undefined} status
- * @returns {{ commit?: string | undefined; pr?: string | undefined; verified?: string | undefined; sessionId?: string | undefined }}
- */
-export function taskReceiptOptions({ commit, pr, verified }, sessionId, status) {
-  const hasReceipt = commit !== undefined || pr !== undefined || verified !== undefined;
-  return {
-    ...(hasReceipt ? { commit, pr, verified } : {}),
-    ...(sessionId !== undefined && sessionId !== '' && (hasReceipt || status === 'done') ? { sessionId } : {}),
-  };
 }
 
 /**
@@ -511,35 +435,6 @@ function firstNonEmpty(first, second, third, fallback) {
 }
 
 /**
- * @param {JsonRecord[]} subtasks
- * @param {string} taskKey
- * @param {string} target
- * @returns {string}
- */
-function resolveSubtaskTargetId(subtasks, taskKey, target) {
-  const exact = subtasks.find(s => s.id === target);
-  if (exact && typeof exact.id === 'string') {
-    return exact.id;
-  }
-  if (/^[1-9]\d*$/.test(target)) {
-    const indexed = subtasks[Number(target) - 1];
-    if (indexed && typeof indexed.id === 'string') {
-      return indexed.id;
-    }
-  }
-  const lower = target.toLowerCase();
-  const matches = subtasks.filter(s => typeof s.title === 'string' && s.title.toLowerCase() === lower);
-  if (matches.length > 1) {
-    throw new Error(`Multiple subtasks match "${target}" on ${taskKey}; use an ID or index`);
-  }
-  const firstMatch = matches[0];
-  if (!firstMatch || typeof firstMatch.id !== 'string') {
-    throw new Error(`Subtask "${target}" not found on ${taskKey}; use an ID, index, or exact title`);
-  }
-  return firstMatch.id;
-}
-
-/**
  * @param {TransportAuthState} auth
  * @returns {boolean}
  */
@@ -547,27 +442,19 @@ function hasActiveToken(auth) {
   return auth.token !== '';
 }
 
-/**
- * @param {RawHttpResponse} res
- * @returns {string}
- */
-function httpErrorDetail(res) {
-  const jsonErr = optStr(asRecord(res.json), 'error');
-  if (jsonErr !== undefined && jsonErr !== '') {
-    return jsonErr;
-  }
-  const trimmedText = res.text.trim();
-  if (trimmedText !== '') {
-    return trimmedText;
-  }
-  return `HTTP ${res.status}`;
-}
-
 export class Gr8rClient {
   /** @readonly @type {boolean} */
   #ownsTransports;
   /** @type {Promise<boolean> | undefined} */
   #proxyProbe;
+
+  /**
+   * @param {EnvMap} [env]
+   * @returns {string}
+   */
+  static resolveEffectiveApiBase(env = process.env) {
+    return resolveEffectiveApiBase(env);
+  }
 
   /**
    * @param {Gr8rClientOptions} [options]
@@ -847,19 +734,24 @@ export class Gr8rClient {
    * @param {string} apiPath
    * @param {unknown} [body]
    * @param {AbortSignal} [signal]
-   * @returns {Promise<unknown>}
+   * @param {RequestWriteOptions} [options]
+   * @returns {Promise<JsonRecord>}
    */
-  async request(method, apiPath, body, signal = this.signal) {
+  async request(method, apiPath, body, signal = this.signal, options) {
+    const idempotencyKey = options?.idempotencyKey;
     const res = await this.authorizedRequest(
       apiPath,
       {
         method,
-        headers: body !== undefined ? { 'content-type': 'application/json' } : {},
+        headers: {
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...(idempotencyKey !== undefined && idempotencyKey !== '' ? { 'idempotency-key': idempotencyKey } : {}),
+        },
         body: body !== undefined ? JSON.stringify(body) : undefined,
       },
       signal,
     );
-    return res.json;
+    return assertJsonRecordResponse(res, method, this.apiBase + apiPath);
   }
 
   /**
@@ -898,16 +790,23 @@ export class Gr8rClient {
   /**
    * @param {string[]} refs
    * @param {JsonRecord} patch
+   * @param {RequestWriteOptions} [options]
    * @returns {AsyncGenerator<JsonRecord, void, undefined>}
    */
-  async *patchTasks(refs, patch) {
+  async *patchTasks(refs, patch, options) {
     const singleRef = refs[0];
     if (refs.length === 1 && singleRef !== undefined) {
-      yield asRecord(await this.request('PATCH', `/tasks/${encodeURIComponent(singleRef)}`, patch));
+      const res = options
+        ? await this.request('PATCH', `/tasks/${encodeURIComponent(singleRef)}`, patch, this.signal, options)
+        : await this.request('PATCH', `/tasks/${encodeURIComponent(singleRef)}`, patch);
+      yield asRecord(res);
       return;
     }
     try {
-      const response = asRecord(await this.request('PATCH', '/tasks', { refs, patch }));
+      const raw = options
+        ? await this.request('PATCH', '/tasks', { refs, patch }, this.signal, options)
+        : await this.request('PATCH', '/tasks', { refs, patch });
+      const response = asRecord(raw);
       yield* recs(response, 'results');
     } catch (failure) {
       const payload = asRecord(errorPayload(failure));
@@ -959,7 +858,7 @@ export class Gr8rClient {
   /**
    * @param {Buffer | Uint8Array} buf
    * @param {string} fileName
-   * @returns {Promise<unknown>}
+   * @returns {Promise<JsonRecord>}
    */
   async uploadBlob(buf, fileName) {
     const res = await this.authorizedRequest('/blobs', {
@@ -968,7 +867,7 @@ export class Gr8rClient {
       body: buf,
       timeoutMs: 60000,
     });
-    return res.json;
+    return assertJsonRecordResponse(res, 'POST', `${this.apiBase}/blobs`);
   }
 
   /**

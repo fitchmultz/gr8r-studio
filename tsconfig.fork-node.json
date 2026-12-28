@@ -1,6 +1,7 @@
 {
   "compilerOptions": {
     "allowJs": true,
+    "allowImportingTsExtensions": true,
     "checkJs": true,
     "noEmit": true,
     "strict": true,
@@ -24,6 +25,7 @@
   "include": [
     "cli/**/*.js",
     "extensions/**/*.js",
+    "scripts/**/*.mjs",
     "server/**/*.js",
     "src/core/dates.js",
     "src/core/domain.js",

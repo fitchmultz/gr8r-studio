@@ -16,7 +16,7 @@ import { constants, createGzip, createBrotliCompress } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PCOLORS, PR, PSTAT, ST, VIEW_FILTER_FIELD_KEYS, VIEW_GROUP_LABELS, VIEW_MODES, VIEW_SORT_LABELS } from '../src/core/constants.js';
 import { DomainError, RECUR_DAYS, UNSAFE_OBJECT_IDS, isPlainObject, isTaskPrUrl, taskFormatter, syncGitHubPullRequests } from '../src/core/domain.js';
-import { handleDomainApi } from './api.js';
+import { handleDomainApi, resolveRequestAgent } from './api.js';
 import { writeFileAtomic } from './atomic-file.js';
 import {
   SAFE_INLINE_BLOB_MIMES,
@@ -33,7 +33,7 @@ import { editWorkspace } from './workspace-draft.js';
 /**
  * @import { IncomingMessage, Server, ServerResponse } from 'node:http';
  * @import { WorkspaceState } from '../types/fork-domain.js';
- * @import { CommittedSnapshot, StoreSnapshot } from './store-sqlite.js';
+ * @import { CommitOptions, CommittedSnapshot, StoreSnapshot } from './store-sqlite.js';
  */
 
 /**
@@ -91,10 +91,7 @@ const FORWARDING_HEADERS = ['x-forwarded-for', 'x-forwarded-proto', 'x-forwarded
 
 /** @param {string | string[] | undefined} value @returns {string} */
 function headerString(value) {
-  if (typeof value === 'string') {
-    return value;
-  }
-  return Array.isArray(value) ? (value[0] ?? '') : '';
+  return (Array.isArray(value) ? value[0] : value) ?? '';
 }
 
 /** @param {string | undefined} raw @returns {string} */
@@ -543,10 +540,10 @@ export function startServer({
     };
   }
 
-  /** @param {WorkspaceState} state @param {{ isFullSync?: boolean | undefined }} [opts] @returns {CommittedSnapshot} */
-  const commitState = (state, { isFullSync = false } = {}) => {
+  /** @param {WorkspaceState} state @param {CommitOptions} [opts] @returns {CommittedSnapshot} */
+  const commitState = (state, { isFullSync = false, idempotency } = {}) => {
     const prevCounts = blobRefCounts(store.state?.data);
-    const committed = sqliteStore.commit(state, store, { isFullSync });
+    const committed = sqliteStore.commit(state, store, { isFullSync, idempotency });
     store = committed;
     blobs.reconcileCommit(prevCounts, state.data, Date.now(), isFullSync);
     const msg = `event: rev\ndata: ${JSON.stringify({ rev: committed.rev })}\n\n`;
@@ -959,7 +956,8 @@ export function startServer({
       send(res, 200, Number.isSafeInteger(since) ? sqliteStore.changes(since, store.rev) : { rev: store.rev, reset: true });
     },
     'GET /api/status': (_req, res) => {
-      send(res, 200, { rev: store.rev, initialized: store.state !== null, storage: 'sqlite', blobIds: [...blobRefCounts(store.state?.data).keys()].sort() });
+      const blobIds = [...blobRefCounts(store.state?.data).keys()].sort();
+      send(res, 200, { rev: store.rev, initialized: store.state !== null, storage: 'sqlite', idempotencyKeys: true, blobIds });
     },
     'GET /api/backup/sqlite': (_req, res) => handleBackup(res),
     'POST /api/sync': handleSync,
@@ -975,7 +973,7 @@ export function startServer({
     if (canBootstrap) {
       setBlobCookieHeader(res);
     }
-    send(res, 200, { token: canBootstrap ? token : null, authRequired: !canBootstrap }, 'application/json', {
+    send(res, 200, { token: canBootstrap ? token : null, authRequired: !canBootstrap, idempotencyKeys: true }, 'application/json', {
       'cache-control': 'no-store',
       vary: 'Authorization, Host, Tailscale-User-Login, X-Forwarded-For',
     });
@@ -997,6 +995,49 @@ export function startServer({
     }
     setBlobCookieHeader(res);
     send(res, 200, { ok: true }, 'application/json', { 'cache-control': 'no-store' });
+  }
+
+  /** @param {IncomingMessage} req @param {ServerResponse} res @param {URL} url */
+  async function domainRequest(req, res, url) {
+    const method = req.method ?? '';
+    const header = req.headers['idempotency-key'];
+    const options = {
+      req,
+      res,
+      url,
+      getStore: () => store,
+      inboxRev: sqliteStore.inboxRev,
+      changesSince: (/** @type {number} */ since, /** @type {number} */ rev) => sqliteStore.changes(since, rev),
+      commitState,
+      readBody,
+      send,
+      hasBlob: blobs.hasBlob,
+      hasAttachableBlob: blobs.hasAttachableBlob,
+    };
+    if (header === undefined || !['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) || ['/api/sync', '/api/blobs'].includes(url.pathname)) {
+      return handleDomainApi(options);
+    }
+    res.setHeader('x-gr8r-idempotency', '1');
+    const key = headerString(header).trim();
+    if (!/^[\x21-\x7e]{1,200}$/.test(key)) {
+      send(res, 400, { error: 'Invalid Idempotency-Key header' });
+      return;
+    }
+    const raw = await readRawBody(req);
+    const requestPath = url.pathname + url.search;
+    const sessionId = headerString(req.headers['x-gr8r-session']).trim();
+    const scope = JSON.stringify({ method, path: requestPath, agent: resolveRequestAgent(req), sessionId });
+    const bodyHash = createHash('sha256').update(scope).update(raw).digest('hex');
+    const result = sqliteStore.resolveIdempotency({ key, method, path: requestPath, bodyHash });
+    if ('conflict' in result) {
+      send(res, 409, { error: 'Idempotency-Key already used with a different request' });
+      return;
+    }
+    if ('replay' in result) {
+      send(res, result.replay.status, parseJson(result.replay.responseJson), 'application/json', { 'x-idempotent-replay': 'true' });
+      return;
+    }
+    return handleDomainApi({ ...options, readBody: async () => raw.toString('utf8'), idempotency: result.write });
   }
 
   /** @param {IncomingMessage} req @param {ServerResponse} res @param {URL} url @returns {Promise<void>} */
@@ -1027,19 +1068,7 @@ export function startServer({
       await handler(req, res, url);
       return;
     }
-    await handleDomainApi({
-      req,
-      res,
-      url,
-      getStore: () => store,
-      inboxRev: sqliteStore.inboxRev,
-      changesSince: (/** @type {number} */ since) => sqliteStore.changes(since, store.rev),
-      commitState,
-      readBody,
-      send,
-      hasBlob: blobs.hasBlob,
-      hasAttachableBlob: blobs.hasAttachableBlob,
-    });
+    await domainRequest(req, res, url);
   }
 
   /** @param {ServerResponse} res @param {URL} url @returns {void} */

@@ -192,7 +192,7 @@ await test('SQLite commits only changed rows, rolls back failed writes, and prov
       ).status,
       200,
     );
-    assert.deepEqual(await get('/status'), { rev: 1, initialized: true, storage: 'sqlite', blobIds: [blobId] });
+    assert.deepEqual(await get('/status'), { rev: 1, initialized: true, storage: 'sqlite', idempotencyKeys: true, blobIds: [blobId] });
     const notice = required(full.data.notifs[0]);
     notice.snippet = string(notice.snippet).slice(0, 240);
     assert.deepEqual(await get('/state'), { rev: 1, state: full });
@@ -1249,6 +1249,259 @@ await test('domain API applies atomic project, task, subtask, comment, search, a
   assert.deepEqual(record(t202.json.task).deps, []);
 });
 
+/** @param {string} base @param {string} route @param {unknown} body @param {string} key @param {string} [method] @param {Record<string, string>} [headers] */
+async function keyedWrite(base, route, body, key, method = 'POST', headers = {}) {
+  const response = await fetch(base + '/api/' + route, {
+    method,
+    headers: { ...auth, 'content-type': 'application/json', 'Idempotency-Key': key, ...headers },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, replay: response.headers.get('x-idempotent-replay'), json: await jsonBody(response) };
+}
+
+const newTask = { project: 'PID', title: 'Persist once' };
+
+/** @param {TestContext} t */
+async function withProject(t) {
+  const server = await withServer(t);
+  assert.equal((await keyedWrite(server.base, 'projects', { name: 'Pi Durable', key: 'PID' }, 'project')).status, 201);
+  return server;
+}
+
+await test('Idempotency-Key replays a task across restart without another write or revision', async t => {
+  const server = await withProject(t);
+  const first = await keyedWrite(server.base, 'tasks', newTask, 'new-task');
+  assert.equal(first.status, 201);
+  assert.equal(first.replay, null);
+  assert.equal(first.json.rev, 2);
+  const replay = { ...first, replay: 'true' };
+  assert.deepEqual(await keyedWrite(server.base, 'tasks', newTask, 'new-task'), replay);
+  await server.close();
+  const reopened = await withServer(t, { dataFile: server.dataFile });
+  assert.deepEqual(await keyedWrite(reopened.base, 'tasks', newTask, 'new-task'), replay);
+  const list = await jsonBody(await fetch(reopened.base + '/api/tasks?project=PID', { headers: auth }));
+  assert.equal(list.rev, 2);
+  assert.deepEqual(
+    rows(list.tasks).map(task => task.id),
+    [record(first.json.task).id],
+  );
+  await reopened.close();
+});
+
+await test('Idempotency-Key rejects mismatched bodies, paths, and methods before executing the write', async t => {
+  const { base } = await withProject(t);
+  assert.equal((await keyedWrite(base, 'tasks', newTask, 'create')).status, 201);
+  for (const attempt of [
+    await keyedWrite(base, 'tasks', { ...newTask, title: 'Different' }, 'create'),
+    await keyedWrite(base, 'inbox', newTask, 'create'),
+    await keyedWrite(base, 'tasks', newTask, 'create', 'PATCH'),
+  ]) {
+    assert.equal(attempt.status, 409);
+    assert.deepEqual(attempt.json, { error: 'Idempotency-Key already used with a different request' });
+  }
+  assert.equal((await jsonBody(await fetch(base + '/api/status', { headers: auth }))).rev, 2);
+});
+
+await test('Idempotency-Key distinguishes the project query when deleting same-slug docs', async t => {
+  const { base } = await withServer(t);
+  for (const project of ['AA', 'BB']) {
+    assert.equal((await keyedWrite(base, 'projects', { key: project, name: project }, project)).status, 201);
+    assert.equal((await keyedWrite(base, 'docs', { project, title: 'Same' }, `doc-${project}`)).status, 201);
+  }
+  assert.equal((await keyedWrite(base, 'docs/same?project=AA', {}, 'delete', 'DELETE')).status, 200);
+  assert.equal((await keyedWrite(base, 'docs/same?project=BB', {}, 'delete', 'DELETE')).status, 409);
+  assert.equal((await fetch(base + '/api/docs/same?project=BB', { headers: auth })).status, 200);
+});
+
+await test('Idempotency-Key binds claims to the normalized agent and session headers', async t => {
+  const { base } = await withProject(t);
+  await keyedWrite(base, 'tasks', newTask, 'new-task');
+  /** @param {string} agent @param {string} session */
+  const claim = (agent, session) => keyedWrite(base, 'tasks/PID-201/claim', {}, 'claim', 'POST', { 'x-gr8r-agent': agent, 'x-gr8r-session': session });
+  const first = await claim('pi:Alice', 'session-1');
+  assert.equal(first.status, 200);
+  assert.deepEqual(await claim('pi%3AAlice', 'session-1'), { ...first, replay: 'true' });
+  for (const attempt of [await claim('pi:Bob', 'session-1'), await claim('pi:Alice', 'session-2')]) {
+    assert.equal(attempt.status, 409);
+    assert.deepEqual(attempt.json, { error: 'Idempotency-Key already used with a different request' });
+  }
+});
+
+await test('Idempotency-Key rejects blank, embedded whitespace, control characters, and oversized values', async t => {
+  const { base } = await withProject(t);
+  for (const key of ['   ', 'two words', 'a\tb', 'x'.repeat(201)]) {
+    const response = await keyedWrite(base, 'tasks', newTask, key);
+    assert.equal(response.status, 400);
+    assert.deepEqual(response.json, { error: 'Invalid Idempotency-Key header' });
+  }
+  assert.equal((await jsonBody(await fetch(base + '/api/status', { headers: auth }))).rev, 1);
+});
+
+await test('Idempotency-Key deduplicates concurrent comments and records unchanged claims', async t => {
+  const { base } = await withProject(t);
+  await keyedWrite(base, 'tasks', newTask, 'new-task');
+  const comment = () => keyedWrite(base, 'tasks/PID-201/comments', { text: 'Once' }, 'comment');
+  const [a, b] = await Promise.all([comment(), comment()]);
+  assert.equal(a.status, 201);
+  assert.deepEqual(a.json, b.json);
+  assert.deepEqual(new Set([a.replay, b.replay]), new Set([null, 'true']));
+  const claim = { agent: 'pi:claimer' };
+  const route = 'tasks/PID-201/claim';
+  const first = await keyedWrite(base, route, claim, 'first');
+  assert.equal(first.status, 200);
+  assert.equal(first.json.rev, 4);
+  const unchanged = await keyedWrite(base, route, claim, 'same');
+  assert.equal(unchanged.json.rev, first.json.rev);
+  assert.equal(unchanged.replay, null);
+  assert.deepEqual(await keyedWrite(base, route, claim, 'same'), { ...unchanged, replay: 'true' });
+  const task = await jsonBody(await fetch(base + '/api/tasks/PID-201', { headers: auth }));
+  assert.equal(task.rev, 4);
+  assert.equal(rows(task.comments).length, 1);
+});
+
+await test('keyed doc writes replay their original status and payload even after deletion', async t => {
+  const { base } = await withProject(t);
+  const put = () => keyedWrite(base, 'docs', { project: 'PID', title: 'Notes' }, 'put', 'PUT');
+  const created = await put();
+  assert.equal(created.status, 201);
+  const remove = () => keyedWrite(base, `docs/${string(record(created.json.doc).id)}`, {}, 'delete', 'DELETE');
+  const deleted = await remove();
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(await remove(), { ...deleted, replay: 'true' });
+  assert.deepEqual(await put(), { ...created, replay: 'true' });
+  assert.equal((await jsonBody(await fetch(base + '/api/status', { headers: auth }))).rev, 3);
+});
+
+await test('keyed lite workspace patches replay the delta generated by their own transaction', async t => {
+  const { base, dataFile } = await withProject(t);
+  const created = await keyedWrite(base, 'tasks', newTask, 'new-task');
+  const baseRev = numeric(created.json.rev);
+  const id = string(record(created.json.task).id);
+  const before = storedState(dataFile);
+  const after = structuredClone(before);
+  const task = required(after.data.tasks.find(item => item.id === id));
+  task.title = 'Changed once';
+  task.updated = Date.now() + 60_000;
+  const body = { baseRev, patch: diffWorkspacePatch(before, after) };
+  const patch = () => keyedWrite(base, 'workspace?lite=1', body, 'patch', 'PATCH');
+  const first = await patch();
+  assert.equal(first.status, 200);
+  assert.equal(first.json.rev, baseRev + 1);
+  assert.equal(rows(first.json.deltas).length, 1);
+  assert.deepEqual(await patch(), { ...first, replay: 'true' });
+});
+
+await test('keyed task batches discard failed drafts, then commit and replay all edits in one revision', async t => {
+  const { base } = await withProject(t);
+  await keyedWrite(base, 'tasks', { tasks: [newTask, { ...newTask, title: 'Second' }] }, 'tasks');
+  /** @param {string} second */
+  const batch = second => keyedWrite(base, 'tasks', { refs: ['PID-201', second], patch: { status: 'done', comment: 'Done', ifRev: 2 } }, 'batch', 'PATCH');
+  const failure = await batch('missing');
+  assert.equal(failure.status, 404);
+  assert.equal(failure.json.failedRef, 'missing');
+  assert.deepEqual(failure.json.results, []);
+  const before = await jsonBody(await fetch(base + '/api/tasks/PID-201', { headers: auth }));
+  assert.equal(before.rev, 2);
+  assert.equal(record(before.task).status, 'todo');
+  assert.deepEqual(before.comments, []);
+  const success = await batch('PID-202');
+  assert.equal(success.status, 200);
+  assert.equal(success.json.rev, 3);
+  assert.deepEqual(
+    rows(success.json.results).map(item => item.rev),
+    [3, 3],
+  );
+  assert.deepEqual(await batch('PID-202'), { ...success, replay: 'true' });
+  for (const ref of ['PID-201', 'PID-202']) {
+    const after = await jsonBody(await fetch(base + '/api/tasks/' + ref, { headers: auth }));
+    assert.equal(after.rev, 3);
+    assert.equal(record(after.task).status, 'done');
+    assert.equal(rows(after.comments).length, 1);
+  }
+});
+
+await test('keyed task batches format parent and child from the same final revision', async t => {
+  const { base } = await withProject(t);
+  await keyedWrite(base, 'tasks', newTask, 'parent');
+  assert.equal((await keyedWrite(base, 'tasks', { ...newTask, title: 'Child', parent: 'PID-201' }, 'child')).status, 201);
+  const refs = ['PID-201', 'PID-202'];
+  const close = () => keyedWrite(base, 'tasks', { refs, patch: { status: 'done', comment: 'Closed together' } }, 'close', 'PATCH');
+  const batch = await close();
+  assert.equal(batch.status, 200);
+  assert.equal(batch.json.rev, 4);
+  const items = rows(batch.json.results);
+  assert.equal(record(required(items[0]).task).childDoneCount, 1);
+  for (const [index, ref] of refs.entries()) {
+    const after = await jsonBody(await fetch(base + '/api/tasks/' + ref, { headers: auth }));
+    const item = required(items[index]);
+    assert.equal(after.rev, batch.json.rev);
+    assert.equal(item.rev, batch.json.rev);
+    assert.deepEqual(item.task, after.task);
+    assert.deepEqual(item.comment, required(rows(after.comments)[0]));
+  }
+  assert.deepEqual(await close(), { ...batch, replay: 'true' });
+});
+
+await test('a failed idempotency receipt insert rolls back the workspace and permits retry', async t => {
+  const { base, dataFile } = await withProject(t);
+  const db = new DatabaseSync(dataFile);
+  try {
+    const before = db.prepare('SELECT count(*) AS n FROM tasks').get();
+    db.exec("CREATE TRIGGER fail_receipt BEFORE INSERT ON idempotency_keys BEGIN SELECT RAISE(ABORT,'disk write failed'); END");
+    assert.equal((await keyedWrite(base, 'tasks', newTask, 'retry')).status, 500);
+    assert.equal((await jsonBody(await fetch(base + '/api/status', { headers: auth }))).rev, 1);
+    assert.deepEqual(db.prepare('SELECT count(*) AS n FROM tasks').get(), before);
+    db.exec('DROP TRIGGER fail_receipt');
+    const retry = await keyedWrite(base, 'tasks', newTask, 'retry');
+    assert.equal(retry.status, 201);
+    assert.equal(retry.json.rev, 2);
+  } finally {
+    db.close();
+  }
+});
+
+await test('receipts expire on read after seven idle days and the same key can be reused', t => {
+  const store = new SqliteWorkspaceStore(':memory:');
+  t.after(() => store.close());
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const request = { key: 'idle', method: 'POST', path: '/api/tasks', bodyHash: 'hash' };
+  const entry = { ...request, status: 201, responseJson: '{}', createdAt: now };
+  store.saveIdempotency(entry);
+  t.mock.timers.tick(7 * 86_400_000 - 1);
+  assert.deepEqual(store.getIdempotency(request.key), entry);
+  t.mock.timers.tick(1);
+  assert.equal(store.getIdempotency(request.key), undefined);
+  const fresh = store.resolveIdempotency(request);
+  assert.ok('write' in fresh);
+  fresh.write.save(201, { rev: 2 });
+  assert.equal(store.getIdempotency(request.key)?.responseJson, '{"rev":2}');
+});
+
+await test('receipt pruning protects 24 hours, evicts the oldest excess, and expires receipts older than seven days', t => {
+  const store = new SqliteWorkspaceStore(':memory:');
+  t.after(() => store.close());
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const day = 86_400_000;
+  const entry = { key: 'new', method: 'POST', path: '/api/tasks', bodyHash: 'hash', status: 201, responseJson: '{}', createdAt: now };
+  store.saveIdempotency({ ...entry, key: 'expired', createdAt: now - 7 * day - 1 });
+  assert.equal(store.getIdempotency('expired'), undefined);
+  store.db
+    .prepare(`WITH RECURSIVE keys(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM keys WHERE n < 10000)
+    INSERT INTO idempotency_keys SELECT n, 'POST', '/api/tasks', 'hash', 201, '{}', ? FROM keys`)
+    .run(now - day);
+  store.saveIdempotency(entry);
+  assert.deepEqual(store.getIdempotency('new'), entry);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM idempotency_keys').get()?.n, 10001);
+  t.mock.timers.tick(1);
+  store.saveIdempotency({ ...entry, key: 'next', createdAt: now + 1 });
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM idempotency_keys').get()?.n, 10000);
+  assert.equal(store.getIdempotency('1'), undefined);
+  assert.equal(store.getIdempotency('2'), undefined);
+  assert.ok(store.getIdempotency('3'));
+});
+
 await test('a failed disk write on a domain API mutation leaves in-memory state unchanged', async t => {
   const { base, dataFile } = await withServer(t);
   /** @param {string} p @param {unknown} body */
@@ -1458,7 +1711,7 @@ await test('gates /api/config token bootstrap to loopback and private Tailscale 
     'x-forwarded-for': '100.101.102.103',
     'x-forwarded-host': 'm1-mbp.tail854973.ts.net:8443',
   });
-  assert.deepEqual(tsServe.json, { token: 'secret', authRequired: false });
+  assert.deepEqual(tsServe.json, { token: 'secret', authRequired: false, idempotencyKeys: true });
 
   // Tailscale IPv6 ULA route also receives bootstrap token.
   const tsV6 = await rawGet(port, '/api/config', {
@@ -1466,7 +1719,7 @@ await test('gates /api/config token bootstrap to loopback and private Tailscale 
     'tailscale-user-login': 'mitchfultz@gmail.com',
     'x-forwarded-for': 'fd7a:115c:a1e0::1234',
   });
-  assert.deepEqual(tsV6.json, { token: 'secret', authRequired: false });
+  assert.deepEqual(tsV6.json, { token: 'secret', authRequired: false, idempotencyKeys: true });
 
   // Public exposure vectors withhold the token unless authenticated.
   for (const headers of [
@@ -1494,10 +1747,10 @@ await test('gates /api/config token bootstrap to loopback and private Tailscale 
   ]) {
     const denied = await rawGet(port, '/api/config', headers);
     assert.equal(denied.status, 200);
-    assert.deepEqual(denied.json, { token: null, authRequired: true });
+    assert.deepEqual(denied.json, { token: null, authRequired: true, idempotencyKeys: true });
 
     const authed = await rawGet(port, '/api/config', { ...headers, authorization: 'Bearer secret' });
-    assert.deepEqual(authed.json, { token: 'secret', authRequired: false });
+    assert.deepEqual(authed.json, { token: 'secret', authRequired: false, idempotencyKeys: true });
   }
 
   // POST /api/auth verifies explicit tokens without exposing the secret.
@@ -1516,7 +1769,7 @@ await test('gates /api/config token bootstrap to loopback and private Tailscale 
   // Explicit trustBootstrap: 'none' disables unauthenticated bootstrap even on loopback.
   const strict = await withServer(t, { trustBootstrap: 'none' });
   const strictCfg = await jsonBody(await fetch(strict.base + '/api/config'));
-  assert.deepEqual(strictCfg, { token: null, authRequired: true });
+  assert.deepEqual(strictCfg, { token: null, authRequired: true, idempotencyKeys: true });
 });
 
 await test('PATCH /api/workspace merges concurrent browser deltas with domain API writes and returns 409 when uninitialized', async t => {

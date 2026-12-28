@@ -6,7 +6,17 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead, truncateToVisualLin
 import { replaceControlCharacters, stripTerminalSequences, Text, TruncatedText } from '@earendil-works/pi-tui';
 import { Gr8rTransports } from '../cli/transports.js';
 import { branchEntries, registerRecovery } from './gr8r-recovery.js';
-import { keyPattern, short, TASK_BODY_FIELDS } from './gr8r-shared.js';
+import {
+  actionFields,
+  createGr8rOutputSchema,
+  createGr8rParameters,
+  GR8R_ACTIONS,
+  GR8R_PROMPT_GUIDELINES,
+  GR8R_PROMPT_SNIPPET,
+  GR8R_TOOL_DESCRIPTION,
+  PAGE_SIZE,
+} from './gr8r-schema.js';
+import { keyPattern, short } from './gr8r-shared.js';
 
 /**
  * @typedef {import('@earendil-works/pi-coding-agent').ExtensionContext} ExtensionContext
@@ -14,28 +24,17 @@ import { keyPattern, short, TASK_BODY_FIELDS } from './gr8r-shared.js';
  * @typedef {import('@earendil-works/pi-coding-agent').ToolExposure} PiToolExposure
  * @typedef {import('@earendil-works/pi-coding-agent').ToolRenderResultOptions} ToolRenderResultOptions
  * @typedef {import('@earendil-works/pi-tui').Component} Component
- * @typedef {import('./gr8r-actions.js').ActionResult} ActionResult
- * @typedef {import('./gr8r-actions.js').Gr8rActionArgs} Gr8rActionArgs
+ * @typedef {import('./gr8r-action-core.js').ActionResult} ActionResult
+ * @typedef {import('./gr8r-action-core.js').ActionRow} ActionRow
+ * @typedef {import('./gr8r-action-core.js').ActiveTaskSummary} ActiveTaskSummary
+ * @typedef {import('./gr8r-action-core.js').Gr8rActionArgs} Gr8rActionArgs
+ * @typedef {import('./gr8r-action-core.js').Gr8rStructuredResult} Gr8rStructuredResult
+ * @typedef {import('./gr8r-action-core.js').Gr8rToolDetails} Gr8rToolDetails
+ * @typedef {import('./gr8r-action-core.js').Gr8rToolResult} Gr8rToolResult
  * @typedef {import('./gr8r-actions.js').SessionManagerLike} SessionManagerLike
  * @typedef {import('./gr8r-recovery.js').RecoverySessionManager} RecoverySessionManager
  * @typedef {import('./gr8r-view.js').TaskViewContext} TaskViewContext
  * @typedef {Record<string, unknown>} JsonRecord
- * @typedef {{
- *   action: string;
- *   rev?: number | undefined;
- *   keys: string[];
- *   count: number;
- * }} Gr8rToolDetails
- * @typedef {Gr8rToolDetails & {
- *   text: string;
- *   nextOffset?: number | undefined;
- * }} Gr8rStructuredResult
- * @typedef {{
- *   isError?: boolean | undefined;
- *   content: Array<{ type: 'text'; text: string }>;
- *   details: Gr8rToolDetails;
- *   structuredContent?: Gr8rStructuredResult | undefined;
- * }} Gr8rToolResult
  * @typedef {{
  *   isError?: boolean | undefined;
  *   args?: JsonRecord | undefined;
@@ -65,22 +64,19 @@ import { keyPattern, short, TASK_BODY_FIELDS } from './gr8r-shared.js';
  *   handler: (args: string, ctx: unknown) => Promise<void>;
  * }} Gr8rRegisteredCommand
  * @typedef {{
- *   on: (event: string, handler: (event: unknown, ctx: { sessionManager: RecoverySessionManager; ui?: { notify: (message: string, type?: 'info' | 'warning' | 'error') => void } | undefined }) => Promise<void> | void) => unknown;
- *   appendEntry: (customType: string, data?: unknown) => void;
- *   events: {
- *     on: (channel: string, handler: (data: unknown) => void) => () => void;
- *   };
- *   registerCommand: (name: string, command: Gr8rRegisteredCommand) => void;
+ *   on?: ((event: string, handler: (event: unknown, ctx: { sessionManager: RecoverySessionManager; ui?: { notify: (message: string, type?: 'info' | 'warning' | 'error') => void } | undefined }) => Promise<void> | void) => unknown) | undefined;
+ *   appendEntry?: ((customType: string, data?: unknown) => void) | undefined;
+ *   events?: {
+ *     on?: ((channel: string, handler: (data: unknown) => void) => () => void) | undefined;
+ *   } | undefined;
+ *   registerCommand?: ((name: string, command: Gr8rRegisteredCommand) => void) | undefined;
  *   registerTool: (tool: Gr8rRegisteredTool) => void;
- *   getAllTools: () => ExtensionToolInfo[];
- *   getActiveTools: () => string[];
- *   setActiveTools: (toolNames: string[]) => void;
+ *   getAllTools?: (() => ExtensionToolInfo[]) | undefined;
+ *   getActiveTools?: (() => string[]) | undefined;
+ *   setActiveTools?: ((toolNames: string[]) => void) | undefined;
  * }} Gr8rExtensionAPI
  */
 
-const PAGE_SIZE = 25;
-const taskFields = [...TASK_BODY_FIELDS, 'description'];
-const receiptFields = ['commit', 'pr', 'verified'];
 /** @type {Record<string, string>} */
 const mutationLabels = {
   text: 'Comment',
@@ -89,103 +85,11 @@ const mutationLabels = {
   description: 'Description',
   appendDescription: 'Appended description',
 };
-const paging = ['offset', 'limit'];
-/** @type {Record<string, string[]>} */
-const actionFields = {
-  status: [],
-  inbox: ['project', 'unread', 'type', ...paging],
-  projects: ['archived', ...paging],
-  tasks: ['project', 'status', 'priority', 'assignee', 'parent', 'labels', 'ready', 'query', 'archived', ...paging],
-  task_view: ['keys', ...paging],
-  task_create: [...taskFields, 'subtasks', ...receiptFields],
-  task_update: ['keys', ...taskFields, 'appendDescription', 'comment', ...receiptFields],
-  task_done: ['keys', 'comment', 'needsOwner', ...receiptFields],
-  task_cancel: ['keys', 'comment', 'needsOwner'],
-  task_claim: ['keys', 'ttlMs', 'status', 'assignee', 'force'],
-  task_release: ['keys', 'status'],
-  comment_add: ['keys', 'text', 'needsOwner'],
-  comment_update: ['keys', 'commentId', 'text', 'needsOwner'],
-  subtask_done: ['keys', 'targets', 'all', 'note'],
-  doc_view: ['doc', 'project', ...paging],
-  doc_upsert: ['doc', 'project', 'title', 'slug', 'body', 'pinned'],
-  search: ['query', ...paging],
-};
-
-/** @param {string} description */
-const stringSchema = description => ({ type: 'string', description });
-/** @param {string} description */
-const flagSchema = description => ({ type: 'boolean', description });
-/** @param {string} description */
-const stringsSchema = description => ({ type: 'array', items: { type: 'string' }, description });
-/** @param {number} minimum @param {string} description */
-const integerSchema = (minimum, description) => ({ type: 'integer', minimum, description });
 
 /** @type {unknown} */
-const actionEnum = StringEnum(Object.keys(actionFields));
-
-/** @type {JsonRecord} */
-const parameters = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['action'],
-  properties: {
-    action: actionEnum,
-    keys: stringsSchema('Task keys or IDs. View, update, done, and cancel accept multiple; other task operations take one.'),
-    agent: stringSchema('Override the agent name; defaults to the current Pi session.'),
-    project: stringSchema('Project key or ID; tasks also accepts comma-separated project keys.'),
-    title: stringSchema('Task or document title.'),
-    description: stringSchema('Task description in Markdown.'),
-    appendDescription: stringSchema('Markdown to append to a task description.'),
-    status: stringSchema('Task status; use open or comma-separated statuses to filter tasks.'),
-    priority: stringSchema('Task priority.'),
-    assignee: stringSchema('Workspace member or me; use none to clear.'),
-    parent: stringSchema('Parent task key; use none to clear.'),
-    due: stringSchema('Due date (YYYY-MM-DD); use none to clear.'),
-    labels: stringsSchema('Workspace label names or IDs. Replaces labels on task_update.'),
-    deps: stringsSchema('Dependency task keys. Replaces dependencies on task_update.'),
-    discoveredFrom: stringSchema('Task key where this follow-up was discovered.'),
-    subtasks: stringsSchema('Initial subtask titles for task_create.'),
-    commit: stringSchema('Commit SHA for the verification receipt.'),
-    pr: stringSchema('Pull request URL or reference for the verification receipt.'),
-    verified: stringSchema('What was verified, for the verification receipt.'),
-    comment: stringSchema('Comment to post with a task change.'),
-    needsOwner: flagSchema('Flag this update for the owner; false clears the flag on an edited comment.'),
-    ttlMs: integerSchema(1, 'Claim duration in milliseconds (default 4 hours).'),
-    force: flagSchema('Claim even if blocked or already claimed.'),
-    text: stringSchema('Comment text.'),
-    commentId: stringSchema('ID from task_view.'),
-    targets: stringsSchema('Subtask IDs, 1-based indices, or exact titles.'),
-    all: flagSchema('Complete every incomplete subtask.'),
-    note: stringSchema('Note to record on each completed subtask.'),
-    doc: stringSchema('Document ID, slug, or exact title.'),
-    slug: stringSchema('Document slug.'),
-    body: stringSchema('Document body in Markdown.'),
-    pinned: flagSchema('Pin or unpin the document.'),
-    query: stringSchema('Text to search for.'),
-    archived: flagSchema('Include archived projects or tasks.'),
-    unread: flagSchema('Show only unread Inbox notifications.'),
-    type: stringSchema('Inbox notification type.'),
-    ready: flagSchema('Show only ready tasks.'),
-    offset: integerSchema(0, 'Zero-based item offset, or line offset for task_view and doc_view (default 0).'),
-    limit: integerSchema(1, `Items per page (default ${PAGE_SIZE}), or lines for task_view and doc_view (default ${DEFAULT_MAX_LINES - 2}).`),
-  },
-};
-
-/** @type {JsonRecord} */
-const outputSchema = {
-  description: 'Successful Gr8r result. Failed calls reject in scripts, including batches that partly applied.',
-  type: 'object',
-  additionalProperties: false,
-  required: ['action', 'keys', 'count', 'text'],
-  properties: {
-    action: actionEnum,
-    rev: integerSchema(0, 'Workspace revision when available.'),
-    keys: stringsSchema('Affected or displayed task, project, or document identifiers.'),
-    count: integerSchema(0, 'Total matches for paged results, or confirmed changes for mutations.'),
-    text: stringSchema('The result or error shown to the caller.'),
-    nextOffset: integerSchema(0, 'Offset for the next page when more results are available.'),
-  },
-};
+const actionEnum = StringEnum([...GR8R_ACTIONS]);
+const parameters = createGr8rParameters(actionEnum);
+const outputSchema = createGr8rOutputSchema(actionEnum);
 
 /**
  * @param {unknown} value
@@ -224,34 +128,11 @@ function optStr(record, key) {
 /**
  * @param {JsonRecord} record
  * @param {string} key
- * @returns {boolean | undefined}
- */
-function optBool(record, key) {
-  const value = record[key];
-  return typeof value === 'boolean' ? value : undefined;
-}
-
-/**
- * @param {JsonRecord} record
- * @param {string} key
  * @returns {number | undefined}
  */
 function optNum(record, key) {
   const value = record[key];
   return typeof value === 'number' ? value : undefined;
-}
-
-/**
- * @param {JsonRecord} record
- * @param {string} key
- * @returns {string[] | undefined}
- */
-function optStrArray(record, key) {
-  const value = record[key];
-  if (!Array.isArray(value)) {
-    return;
-  }
-  return value.filter(item => typeof item === 'string');
 }
 
 /**
@@ -513,7 +394,7 @@ function errToText(err) {
 /**
  * @param {TaskViewContext} viewCtx
  * @param {string} title
- * @param {import('./gr8r-actions.js').ActiveTaskSummary[]} tasks
+ * @param {ActiveTaskSummary[]} tasks
  * @param {string[]} options
  * @param {(id: string) => Promise<string>} read
  * @param {(err: unknown) => void} reportError
@@ -622,17 +503,31 @@ function wasToolSearchRemoved(manager) {
  * @returns {void}
  */
 function discovery(pi) {
+  if (
+    typeof pi.on !== 'function' ||
+    typeof pi.getAllTools !== 'function' ||
+    typeof pi.getActiveTools !== 'function' ||
+    typeof pi.setActiveTools !== 'function'
+  ) {
+    return;
+  }
+  const getAllTools = () => pi.getAllTools?.() ?? [];
+  const getActiveTools = () => pi.getActiveTools?.() ?? [];
+  /** @param {string[]} names */
+  const setActiveTools = names => {
+    pi.setActiveTools?.(names);
+  };
   let warned = false;
   /**
    * @param {unknown} _event
    * @param {{ sessionManager: RecoverySessionManager; ui?: { notify: (message: string, type?: 'info' | 'warning' | 'error') => void } | undefined }} ctx
    */
   const ensureDiscovery = (_event, ctx) => {
-    const tools = pi.getAllTools();
+    const tools = getAllTools();
     if (tools.find(tool => tool.name === 'gr8r')?.exposure !== 'deferred') {
       return;
     }
-    const active = pi.getActiveTools();
+    const active = getActiveTools();
     /** @param {string} name */
     const gateway = name => tools.find(tool => tool.name === name && tool.exposure !== 'hidden' && Boolean(tool.reachesTools));
     const search = gateway('tool_search');
@@ -642,7 +537,7 @@ function discovery(pi) {
     // Fitch Pi tracks deselection before the next prompt. Official Pi records it on the branch.
     const keepInactive = search?.deactivated === true || wasToolSearchRemoved(ctx.sessionManager);
     if (search && !keepInactive) {
-      pi.setActiveTools([...active, 'tool_search']);
+      setActiveTools([...active, 'tool_search']);
     } else if (!warned) {
       warned = true;
       ctx.ui?.notify('The gr8r tool is deferred. Enable tool_search or codemode to use it, or run the gr8r CLI.', 'warning');
@@ -650,146 +545,6 @@ function discovery(pi) {
   };
   pi.on('session_start', ensureDiscovery);
   pi.on('session_tree', ensureDiscovery);
-}
-
-/**
- * @param {unknown} rawArgs
- * @returns {Gr8rActionArgs}
- */
-function parseToolArgs(rawArgs) {
-  const args = isRecord(rawArgs) ? rawArgs : {};
-  const action = optStr(args, 'action') ?? '';
-  if (Object.hasOwn(actionFields, action)) {
-    const allowed = new Set(['action', 'agent', ...(actionFields[action] ?? [])]);
-    const unexpected = Object.keys(args).find(field => !allowed.has(field));
-    if (unexpected !== undefined) {
-      throw new Error(`${unexpected} does not apply to ${action}; omit it or choose another action.`);
-    }
-  }
-  return {
-    action,
-    keys: optStrArray(args, 'keys'),
-    agent: optStr(args, 'agent'),
-    project: optStr(args, 'project'),
-    title: optStr(args, 'title'),
-    description: optStr(args, 'description'),
-    appendDescription: optStr(args, 'appendDescription'),
-    status: optStr(args, 'status'),
-    priority: optStr(args, 'priority'),
-    assignee: optStr(args, 'assignee'),
-    parent: optStr(args, 'parent'),
-    due: optStr(args, 'due'),
-    labels: optStrArray(args, 'labels'),
-    deps: optStrArray(args, 'deps'),
-    discoveredFrom: optStr(args, 'discoveredFrom'),
-    subtasks: optStrArray(args, 'subtasks'),
-    commit: optStr(args, 'commit'),
-    pr: optStr(args, 'pr'),
-    verified: optStr(args, 'verified'),
-    comment: optStr(args, 'comment'),
-    needsOwner: optBool(args, 'needsOwner'),
-    ttlMs: optNum(args, 'ttlMs'),
-    force: optBool(args, 'force'),
-    text: optStr(args, 'text'),
-    commentId: optStr(args, 'commentId'),
-    targets: optStrArray(args, 'targets'),
-    all: optBool(args, 'all'),
-    note: optStr(args, 'note'),
-    doc: optStr(args, 'doc'),
-    slug: optStr(args, 'slug'),
-    body: optStr(args, 'body'),
-    pinned: optBool(args, 'pinned'),
-    query: optStr(args, 'query'),
-    archived: optBool(args, 'archived'),
-    unread: optBool(args, 'unread'),
-    type: optStr(args, 'type'),
-    ready: optBool(args, 'ready'),
-    offset: optNum(args, 'offset'),
-    limit: optNum(args, 'limit'),
-  };
-}
-
-/**
- * @param {unknown} err
- * @returns {string | undefined}
- */
-function readErrorCode(err) {
-  if (err instanceof Error && 'code' in err && typeof err.code === 'string') {
-    return err.code;
-  }
-  if (isRecord(err) && typeof err.code === 'string') {
-    return err.code;
-  }
-  return;
-}
-
-/**
- * @param {unknown} err
- * @returns {number | undefined}
- */
-function readErrorStatus(err) {
-  if (err instanceof Error && 'status' in err && typeof err.status === 'number') {
-    return err.status;
-  }
-  if (isRecord(err)) {
-    return optNum(err, 'status');
-  }
-  return;
-}
-
-/**
- * @param {unknown} err
- * @returns {boolean}
- */
-function readOutcomeUnknown(err) {
-  if (err instanceof Error && 'outcomeUnknown' in err) {
-    return err.outcomeUnknown === true;
-  }
-  return isRecord(err) && err.outcomeUnknown === true;
-}
-
-/**
- * @param {unknown} err
- * @returns {boolean}
- */
-function isTransportError(err) {
-  const code = readErrorCode(err);
-  const message = errToText(err);
-  return (code !== undefined && code !== '') || message.startsWith('Failed to obtain token') || message.includes('GR8R_TOKEN');
-}
-
-/**
- * @param {string} action
- * @param {Gr8rToolDetails} details
- * @param {unknown} err
- * @param {AbortSignal | undefined} signal
- * @returns {Gr8rToolResult}
- */
-function buildErrorResult(action, details, err, signal) {
-  const outcomeUnknown = readOutcomeUnknown(err);
-  const status = readErrorStatus(err);
-
-  let applied = 'No changes made.';
-  if (details.count > 0) {
-    applied = `${details.count} change(s) applied: ${short(details.keys.join(', '), 400)}.`;
-  } else if (outcomeUnknown) {
-    applied = 'No changes confirmed.';
-  }
-  const uncertain = outcomeUnknown ? ' The last write has an unknown outcome; inspect state before retrying.' : '';
-
-  let hint = 'Correct the inputs and call gr8r again if still needed.';
-  if (outcomeUnknown || details.count > 0 || (action === 'task_claim' && status === 409)) {
-    hint = action.startsWith('doc_')
-      ? 'Use gr8r with action "doc_view" to check the document.'
-      : 'Use gr8r with action "task_view" to check the affected tasks.';
-  } else if ((status !== undefined && status !== 0) || isTransportError(err)) {
-    hint = 'Check task or project keys with gr8r search, or check connectivity with gr8r status.';
-  }
-
-  const problem = signal?.aborted === true ? 'Cancelled' : short(errToText(err), 500);
-  const text = `${action} failed: ${problem}\n${applied}${uncertain}\n${hint}`;
-  // Codemode rejects failed calls only when there is no structured payload.
-  return { isError: true, content: [{ type: 'text', text }], details };
 }
 
 /**
@@ -825,9 +580,9 @@ async function buildContinuationLine({ result, rawArgs, next, total, paged, trun
 }
 
 /**
- * @param {import('./gr8r-actions.js').ActionRow[]} candidate
+ * @param {ActionRow[]} candidate
  * @param {string} heading
- * @returns {{ content: string; truncated: boolean; shown: import('./gr8r-actions.js').ActionRow[] }}
+ * @returns {{ content: string; truncated: boolean; shown: ActionRow[] }}
  */
 function truncatePageRows(candidate, heading) {
   if (candidate.length === 0) {
@@ -842,45 +597,20 @@ function truncatePageRows(candidate, heading) {
 }
 
 /**
- * @param {boolean} paged
- * @param {number} offset
- * @param {number} next
- * @param {number} shownCount
- * @param {number} total
- * @returns {string}
- */
-function formatPageBadge(paged, offset, next, shownCount, total) {
-  if (!paged) {
-    return '';
-  }
-  return shownCount > 0 ? ` [${offset + 1}-${next} of ${total}]` : ` [End of ${total}]`;
-}
-
-/**
- * @param {ActionResult} result
- * @param {Gr8rActionArgs} parsedArgs
- * @returns {{ offset: number; total: number; paged: boolean; candidate: import('./gr8r-actions.js').ActionRow[] }}
- */
-function selectCandidateRows(result, parsedArgs) {
-  const { rows = [], paged = false, linePage = false, total = rows.length, rowsOffset = 0 } = result;
-  const offset = paged ? Math.min(parsedArgs.offset ?? 0, total) : 0;
-  const start = Math.max(0, offset - rowsOffset);
-  const pageLimit = parsedArgs.limit ?? (linePage ? DEFAULT_MAX_LINES - 2 : PAGE_SIZE);
-  const candidate = paged ? rows.slice(start, start + pageLimit) : rows;
-  return { offset, total, paged, candidate };
-}
-
-/**
- * @param {ActionResult} result
- * @param {Gr8rActionArgs} parsedArgs
- * @param {JsonRecord} rawArgs
- * @param {Gr8rToolDetails} details
- * @param {AbortSignal | undefined} signal
- * @param {Set<string>} tempDirs
+ * @param {{
+ *   result: ActionResult & { apiBase: string };
+ *   parsedArgs: Gr8rActionArgs;
+ *   rawArgs: JsonRecord;
+ *   details: Gr8rToolDetails;
+ *   signal: AbortSignal | undefined;
+ *   tempDirs: Set<string>;
+ *   selectCandidateRows: typeof import('./gr8r-action-core.js').selectCandidateRows;
+ *   formatPageBadge: typeof import('./gr8r-action-core.js').formatPageBadge;
+ * }} params
  * @returns {Promise<Gr8rToolResult>}
  */
-async function buildSuccessResult(result, parsedArgs, rawArgs, details, signal, tempDirs) {
-  const { offset, total, paged, candidate } = selectCandidateRows(result, parsedArgs);
+async function buildSuccessResult({ result, parsedArgs, rawArgs, details, signal, tempDirs, selectCandidateRows, formatPageBadge }) {
+  const { offset, total, paged, candidate } = selectCandidateRows(result, parsedArgs, DEFAULT_MAX_LINES - 2);
   const { content, truncated, shown } = truncatePageRows(candidate, result.heading);
   const next = offset + shown.length;
   const output = [result.heading + formatPageBadge(paged, offset, next, shown.length, total), ...(content !== '' ? [content] : [])];
@@ -894,10 +624,14 @@ async function buildSuccessResult(result, parsedArgs, rawArgs, details, signal, 
     details.keys = result.keys ?? [...new Set(shown.map(item => item.key).filter(isNonEmptyString))];
     details.count = result.count ?? total;
   }
+  details.apiBase = result.apiBase;
   const text = output.join('\n');
   /** @type {Gr8rStructuredResult} */
   const structuredContent = {
-    ...details,
+    action: details.action,
+    ...(details.rev !== undefined ? { rev: details.rev } : {}),
+    keys: details.keys,
+    count: details.count,
     text,
     ...(paged && next < total ? { nextOffset: next } : {}),
   };
@@ -922,38 +656,37 @@ export default function gr8rExtension(pi) {
   /** @type {Set<string>} */
   const tempDirs = new Set();
   const transports = new Gr8rTransports();
-  pi.on('session_shutdown', async () => {
-    /** @type {PromiseSettledResult<void>[]} */
-    let removals;
-    try {
-      transports.destroy();
-      removals = await Promise.allSettled([...tempDirs].map(dir => rm(dir, { recursive: true, force: true })));
-    } finally {
-      tempDirs.clear();
-    }
-    const errors = removals.filter(result => result.status === 'rejected').map(rejectionReason);
-    if (errors.length > 0) {
-      throw new AggregateError(errors, 'Failed to remove temporary Gr8r output');
-    }
-  });
+  if (typeof pi.on === 'function') {
+    pi.on('session_shutdown', async () => {
+      /** @type {PromiseSettledResult<void>[]} */
+      let removals;
+      try {
+        transports.destroy();
+        removals = await Promise.allSettled([...tempDirs].map(dir => rm(dir, { recursive: true, force: true })));
+      } finally {
+        tempDirs.clear();
+      }
+      const errors = removals.filter(result => result.status === 'rejected').map(rejectionReason);
+      if (errors.length > 0) {
+        throw new AggregateError(errors, 'Failed to remove temporary Gr8r output');
+      }
+    });
+  }
   discovery(pi);
   registerRecovery(pi, transports);
-  pi.registerCommand('gr8r', {
-    description: 'View claimed or in-progress tasks by project or open a task by key',
-    handler: (args, ctx) => quickView(args, ctx, transports),
-  });
+  if (typeof pi.registerCommand === 'function') {
+    pi.registerCommand('gr8r', {
+      description: 'View claimed or in-progress tasks by project or open a task by key',
+      handler: (args, ctx) => quickView(args, ctx, transports),
+    });
+  }
   pi.registerTool({
     name: 'gr8r',
     label: 'Gr8r',
     exposure: 'deferred',
-    description:
-      'Read Gr8r Studio or apply targeted task, claim, comment, subtask, and document changes. Batch task changes run in order and stop on the first failure.',
-    promptSnippet: 'Track personal projects, tasks, claims, comments, and docs in Gr8r Studio',
-    promptGuidelines: [
-      'Use gr8r for personal project work; use the WorkOS tracker for WorkOS work.',
-      'Use gr8r task_view to find task keys, subtasks, and comment IDs before editing them.',
-      'Track multiple requested outcomes with gr8r subtasks.',
-    ],
+    description: GR8R_TOOL_DESCRIPTION,
+    promptSnippet: GR8R_PROMPT_SNIPPET,
+    promptGuidelines: [...GR8R_PROMPT_GUIDELINES],
     parameters,
     outputSchema,
     renderCall,
@@ -971,14 +704,30 @@ export default function gr8rExtension(pi) {
         }
         details.count += 1;
       };
+      const { buildErrorResult, formatPageBadge, parseToolArgs, selectCandidateRows } = await import('./gr8r-action-core.js');
+      /** @type {string | undefined} */
+      let effectiveApiBase;
       try {
         signal?.throwIfAborted();
         const parsedArgs = parseToolArgs(rawArgs);
-        const { runAction } = await import('./gr8r-actions.js');
+        const { resolveEffectiveApiBase, runAction } = await import('./gr8r-actions.js');
+        effectiveApiBase = resolveEffectiveApiBase();
         const actionArgs = parsedArgs.action === 'inbox' ? { ...parsedArgs, limit: parsedArgs.limit ?? PAGE_SIZE } : parsedArgs;
         const result = await runAction(actionArgs, extractSessionManager(ctx), signal, record, transports);
-        return await buildSuccessResult(result, parsedArgs, argRecord, details, signal, tempDirs);
+        return await buildSuccessResult({
+          result,
+          parsedArgs,
+          rawArgs: argRecord,
+          details,
+          signal,
+          tempDirs,
+          selectCandidateRows,
+          formatPageBadge,
+        });
       } catch (err) {
+        if (details.count > 0 && effectiveApiBase !== undefined && details.apiBase === undefined) {
+          details.apiBase = effectiveApiBase;
+        }
         return buildErrorResult(action, details, err, signal);
       }
     },
