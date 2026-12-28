@@ -108,8 +108,8 @@ export class FetchGr8rClient {
     const env = options.env ?? readGlobalProcessEnv();
     const url = first(options.url, env.GR8R_URL);
     const token = first(options.token, env.GR8R_TOKEN);
-    const config = url === undefined && token === undefined ? await resolveRemoteConfig(executionEnv, context) : {};
-    return new FetchGr8rClient({ ...options, env, url: url ?? optStr(config, 'url'), token: token ?? optStr(config, 'token') });
+    const config = url === undefined ? await resolveRemoteConfig(executionEnv, context) : {};
+    return new FetchGr8rClient({ ...options, env, url: url ?? first(optStr(config, 'url')), token: token ?? first(optStr(config, 'token')) });
   }
 
   /** @param {FetchOptions} [options] */
