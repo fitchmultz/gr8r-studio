@@ -375,3 +375,19 @@ export async function markTaskSubtasksDone(request, ref, targets, options = {}) 
   const last = results.at(-1);
   return { rev: last ? last.rev : fetched.rev, task: last ? rec(last, 'task') : task, results };
 }
+
+/**
+ * @param {string} apiBase
+ * @param {string} method
+ * @param {string} apiPath
+ * @param {unknown} body
+ * @returns {{ method: string; path: string; body: string }}
+ */
+export function buildIdempotencyReplayPayload(apiBase, method, apiPath, body) {
+  const target = new URL(apiBase + apiPath);
+  return {
+    method: method.toUpperCase(),
+    path: `${target.pathname}${target.search}`,
+    body: body !== undefined ? JSON.stringify(body) : '',
+  };
+}

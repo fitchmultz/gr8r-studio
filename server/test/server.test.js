@@ -27,7 +27,7 @@ import {
   applyTaskPatch,
   createTask,
 } from '../../src/core/domain.js';
-import { IdempotencyConflictError, SqliteWorkspaceStore, WORKSPACE_TABLES, liteState } from '../store-sqlite.js';
+import { IdempotencyConflictError, SqliteWorkspaceStore, StaleRevisionError, WORKSPACE_TABLES, liteState } from '../store-sqlite.js';
 import { editWorkspace } from '../workspace-draft.js';
 import { readAllInboxPages } from '../../src/core/inbox-pages.js';
 import {
@@ -545,7 +545,7 @@ await test('rebasing a rejected save preserves local edits, later clicks, and th
   assert.deepEqual(getSyncedBase(), remote);
 });
 
-await test('cold-boot offline edits rebase against editBase without deleting server seed or remote records, and paged feeds backfill cleanly', () => {
+await test('cold-boot offline edits rebase against editBase without deleting server seed or remote records, and paged feeds backfill cleanly', ctx => {
   hydrate(null);
   setColdWorkspace();
   const localProj = createProject(S.data, { name: 'Offline Ops', key: 'OFF' });
@@ -661,8 +661,11 @@ await test('cold-boot offline edits rebase against editBase without deleting ser
     appendFeedPage('notifs', rev1.state.data.notifs.slice(400, 600), { notifTotal: 1000, unreadInboxCount: 500 }, rev1.rev);
     const patchDraft = structuredClone(rev1.state);
     applyWorkspacePatch(patchDraft, { notifs: { created: [{ id: 'n_patch_new', at: 4000, read: false, text: 'assigned you', snippet: '' }] } });
-    const revPatch = feedStore.commit(patchDraft, rev1);
-    adoptDeltas(revPatch.rev, deltasSince(feedStore, rev1.rev, revPatch.rev));
+    const patchStore = new SqliteWorkspaceStore(':memory:');
+    ctx.after(() => patchStore.close());
+    const seed = patchStore.commit(rev1.state, patchStore.read(), { isFullSync: true });
+    const revPatch = patchStore.commit(patchDraft, seed);
+    adoptDeltas(revPatch.rev, deltasSince(patchStore, seed.rev, revPatch.rev));
     assert.equal(required(S.data.notifs[0]).id, 'n_patch_new');
     assert.equal(loadedCount(), 601);
     const sortedPatchServer = [...revPatch.state.data.notifs].sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
@@ -1267,7 +1270,11 @@ async function keyedWrite(base, route, body, key, method = 'POST', headers = {})
 }
 
 const newTask = { project: 'PID', title: 'Persist once' };
-const replayOnly = { 'X-Gr8r-Idempotency-Mode': 'replay-only' };
+
+/** @param {string} base @param {string} key @param {unknown} body */
+function replayTask(base, key, body) {
+  return keyedWrite(base, 'idempotency/replay', { method: 'POST', path: '/api/tasks', body: JSON.stringify(body) }, key);
+}
 
 /**
  * Release both request bodies in the same turn, in order, before either handler can commit.
@@ -1413,12 +1420,12 @@ await test('replay-only waits for the original commit and rejects a conflicting 
   const [first, probe] = await concurrentWrites(
     server,
     () => keyedWrite(base, 'tasks', newTask, 'probe'),
-    () => keyedWrite(base, 'tasks', newTask, 'probe', 'POST', replayOnly),
+    () => replayTask(base, 'probe', newTask),
   );
   assert.equal(first.status, 201);
   assert.equal(first.replay, null);
   assert.deepEqual(probe, { ...first, replay: 'true' });
-  const conflict = await keyedWrite(base, 'tasks', {}, 'probe', 'POST', replayOnly);
+  const conflict = await replayTask(base, 'probe', {});
   assert.equal(conflict.status, 409);
   assert.deepEqual(conflict.json, { error: 'Idempotency-Key already used with a different request' });
   assert.equal((await jsonBody(await fetch(base + '/api/status', { headers: auth }))).rev, 2);
@@ -1440,7 +1447,7 @@ await test('replay-only waits for a first keyed request whose body is still stre
   /** @type {PromiseWithResolvers<void>} */
   const drained = Promise.withResolvers();
   server.once('request', incoming => incoming.once('end', drained.resolve));
-  const probe = keyedWrite(base, 'tasks', newTask, 'stream', 'POST', replayOnly);
+  const probe = replayTask(base, 'stream', newTask);
   await drained.promise;
   req.end(body.slice(1));
   /** @type {unknown} */
@@ -1452,10 +1459,10 @@ await test('replay-only waits for a first keyed request whose body is still stre
 
 await test('replay-only misses never execute a mutation or create a receipt', async t => {
   const { base } = await withProject(t);
-  const miss = await fetch(base + '/api/tasks', {
+  const miss = await fetch(base + '/api/idempotency/replay', {
     method: 'POST',
-    headers: { ...auth, ...replayOnly, 'Idempotency-Key': 'missing' },
-    body: JSON.stringify(newTask),
+    headers: { ...auth, 'Idempotency-Key': 'missing' },
+    body: JSON.stringify({ method: 'POST', path: '/api/tasks', body: JSON.stringify(newTask) }),
   });
   assert.equal(miss.status, 404);
   assert.equal(miss.headers.get('x-gr8r-idempotency'), '1');
@@ -1466,21 +1473,81 @@ await test('replay-only misses never execute a mutation or create a receipt', as
   assert.equal(first.replay, null);
 });
 
-await test('idempotency mode rejects invalid values, missing keys, and ineligible routes', async t => {
+await test('receipt probes require authorization, a valid key, and an eligible request envelope', async t => {
   const { base } = await withProject(t);
-  const invalid = await keyedWrite(base, 'tasks', newTask, 'invalid', 'POST', { 'X-Gr8r-Idempotency-Mode': 'write' });
+  const url = base + '/api/idempotency/replay';
+  const method = 'POST';
+  const request = { method, path: '/api/tasks' };
+  const body = JSON.stringify(request);
+  assert.equal((await fetch(url, { method, body })).status, 401);
+  const missing = await fetch(url, { method, headers: auth, body });
+  assert.equal(missing.status, 400);
+  assert.deepEqual(await jsonBody(missing), { error: 'Idempotency-Key header is required' });
+  const invalid = await keyedWrite(base, 'idempotency/replay', request, 'bad key');
   assert.equal(invalid.status, 400);
-  assert.deepEqual(invalid.json, { error: 'Invalid X-Gr8r-Idempotency-Mode header' });
-  const headers = { ...auth, ...replayOnly, 'Idempotency-Key': 'invalid' };
-  for (const response of [
-    await fetch(base + '/api/tasks', { method: 'POST', headers: { ...auth, ...replayOnly }, body: JSON.stringify(newTask) }),
-    await fetch(base + '/api/tasks', { headers }),
-    await fetch(base + '/api/sync', { method: 'POST', headers, body: '{}' }),
+  assert.deepEqual(invalid.json, { error: 'Invalid Idempotency-Key header' });
+  const headers = { ...auth, 'Idempotency-Key': 'invalid' };
+  const paths = [
+    '/api/sync?test',
+    '/api/blobs',
+    '/api/blobs/id',
+    '/api/idempotency/replay',
+    '/api/config',
+    '/api/auth',
+    '/api/webhooks/github',
+    '/tasks',
+    '/api/t a',
+    '/api/x\u0001',
+  ];
+  for (const raw of [
+    '{',
+    'null',
+    '[]',
+    '{}',
+    '{"method":"GET","path":"/api/tasks"}',
+    JSON.stringify({ ...request, body: {} }),
+    ...paths.map(p => JSON.stringify({ method, path: p })),
   ]) {
-    assert.equal(response.status, 400);
-    assert.deepEqual(await jsonBody(response), { error: 'X-Gr8r-Idempotency-Mode requires Idempotency-Key' });
+    const response = await fetch(url, { method, headers, body: raw });
+    assert.equal(response.status, 400, raw);
+    assert.deepEqual(await jsonBody(response), { error: 'Invalid replay request body' });
   }
+  assert.equal((await keyedWrite(base, 'idempotency/replay', request, 'empty')).status, 404);
   assert.equal((await jsonBody(await fetch(base + '/api/status', { headers: auth }))).rev, 1);
+});
+
+await test('receipt probes allow JSON envelope escaping but enforce the original body limit', async t => {
+  const { base } = await withProject(t);
+  const limit = 10 * 1024 * 1024;
+  const raw = JSON.stringify(newTask).padStart(limit, '\t');
+  const headers = { ...auth, 'Idempotency-Key': 'large', 'content-type': 'application/json' };
+  const first = await fetch(base + '/api/tasks', { method: 'POST', headers, body: raw });
+  assert.equal(first.status, 201);
+  /** @param {string} body */
+  const probe = body => keyedWrite(base, 'idempotency/replay', { method: 'POST', path: '/api/tasks', body }, 'large');
+  assert.deepEqual(await probe(raw), { status: 201, replay: 'true', json: await jsonBody(first) });
+  const oversized = await probe(raw + ' ');
+  assert.equal(oversized.status, 413);
+  assert.deepEqual(oversized.json, { error: 'Body exceeds 10 MB limit' });
+  const envelope = await probe(raw + '\t'.repeat(64 * 1024));
+  assert.equal(envelope.status, 413);
+  assert.deepEqual(envelope.json, { error: 'Body exceeds 21037056 bytes limit' });
+  assert.equal((await jsonBody(await fetch(base + '/api/status', { headers: auth }))).rev, 2);
+});
+
+await test('receipt probes match the original method, query, raw body, and actor headers', async t => {
+  const { base } = await withProject(t);
+  const headers = { 'x-gr8r-agent': 'pi:Alice', 'x-gr8r-session': 's1' };
+  const body = { project: 'PID', title: 'Doc' };
+  const first = await keyedWrite(base, 'docs?project=PID', body, 'put', 'PUT', headers);
+  assert.equal(first.status, 201);
+  const request = { method: 'PUT', path: '/api/docs?project=PID', body: JSON.stringify(body) };
+  const route = 'idempotency/replay';
+  assert.deepEqual(await keyedWrite(base, route, request, 'put', 'POST', headers), { ...first, replay: 'true' });
+  assert.equal((await keyedWrite(base, route, request, 'put')).status, 409);
+  for (const change of [{ method: 'POST' }, { path: '/api/docs' }, { body: request.body + ' ' }]) {
+    assert.equal((await keyedWrite(base, route, { ...request, ...change }, 'put', 'POST', headers)).status, 409);
+  }
 });
 
 await test('keyed doc writes replay their original status and payload even after deletion', async t => {
@@ -1647,38 +1714,165 @@ await test('a receipt committed by another writer after lookup supersedes the pe
   assert.equal(peer.read().rev, first.json.rev);
 });
 
-await test('a peer commit winning the keyed race refreshes the revision and task counter before the next local write', async t => {
-  const startup = t.mock.method(SqliteWorkspaceStore.prototype, 'read', { times: 1 });
-  const { base, dataFile } = await withServer(t);
-  const store = required(startup.mock.calls[0]).this;
-  assert.ok(store instanceof SqliteWorkspaceStore);
-  assert.equal((await keyedWrite(base, 'projects', { key: 'AA', name: 'Alpha' }, 'alpha')).status, 201);
-  const peer = new SqliteWorkspaceStore(dataFile);
-  t.after(() => peer.close());
-  const input = { project: 'AA', title: 'Peer write' };
-  const resolve = store.resolveIdempotency.bind(store);
-  t.mock.method(
-    store,
-    'resolveIdempotency',
-    (/** @type {import('../store-sqlite.js').IdempotencyRequest} */ request) => {
-      const result = resolve(request);
-      const previous = peer.read();
-      const state = structuredClone(required(previous.state));
-      const task = createTask(state.data, input);
-      const responseJson = JSON.stringify({ rev: 2, task });
-      peer.commit(state, previous, { idempotency: { ...request, status: 201, responseJson, createdAt: Date.now() } });
-      return result;
-    },
-    { times: 1 },
-  );
-  const replay = await keyedWrite(base, 'tasks', input, 'peer');
-  assert.equal(replay.replay, 'true');
-  assert.equal(record(replay.json.task).key, 'AA-201');
-  assert.equal((await jsonBody(await fetch(base + '/api/status', { headers: auth }))).rev, 2);
-  const next = await keyedWrite(base, 'tasks', { ...input, title: 'Local write' }, 'local');
+const peerTask = { project: 'AA', title: 'Peer write', needsOwner: true, agent: 'pi:peer' };
+
+/** @param {TestContext} t */
+async function withPeer(t) {
+  const local = await withServer(t);
+  assert.equal((await keyedWrite(local.base, 'projects', { key: 'AA', name: 'Alpha' }, 'alpha')).status, 201);
+  const peer = await withServer(t, { dataFile: local.dataFile });
+  const receipt = await keyedWrite(peer.base, 'tasks', peerTask, 'peer');
+  assert.equal(receipt.status, 201);
+  assert.equal(record(receipt.json.task).key, 'AA-201');
+  await peer.close();
+  return { ...local, receipt };
+}
+
+/** @param {string} base */
+async function verifyPeerRefresh(base) {
+  const status = await jsonBody(await fetch(base + '/api/status', { headers: auth }));
+  assert.equal(status.rev, 2);
+  const inbox = await jsonBody(await fetch(base + '/api/inbox', { headers: auth }));
+  assert.equal(inbox.inboxRev, 2);
+  assert.equal(rows(inbox.notifications)[0]?.type, 'blocker');
+  const next = await keyedWrite(base, 'tasks', { ...peerTask, title: 'Local write' }, 'local');
   assert.equal(next.status, 201);
   assert.equal(next.json.rev, 3);
   assert.equal(record(next.json.task).key, 'AA-202');
+  const list = await jsonBody(await fetch(base + '/api/tasks?project=AA', { headers: auth }));
+  assert.deepEqual(new Set(rows(list.tasks).map(task => task.key)), new Set(['AA-201', 'AA-202']));
+}
+
+for (const probe of [true, false]) {
+  for (const conflict of [true, false]) {
+    await test(`immediate ${probe ? 'receipt probe' : 'write'} ${conflict ? 'conflict' : 'replay'} refreshes the peer workspace and inbox`, async t => {
+      const { base, receipt } = await withPeer(t);
+      const input = conflict ? { ...peerTask, title: 'Mismatch' } : peerTask;
+      const result = probe ? await replayTask(base, 'peer', input) : await keyedWrite(base, 'tasks', input, 'peer');
+      if (conflict) {
+        assert.equal(result.status, 409);
+        assert.deepEqual(result.json, { error: 'Idempotency-Key already used with a different request' });
+      } else {
+        assert.deepEqual(result, { ...receipt, replay: 'true' });
+      }
+      await verifyPeerRefresh(base);
+    });
+  }
+}
+
+for (const saveOnly of [true, false]) {
+  for (const conflict of [true, false]) {
+    await test(`a peer winning the ${saveOnly ? 'save' : 'commit'} race refreshes the workspace on ${conflict ? 'conflict' : 'replay'}`, async t => {
+      const startup = t.mock.method(SqliteWorkspaceStore.prototype, 'read', { times: 1 });
+      const { base, dataFile } = await withServer(t);
+      const store = required(startup.mock.calls[0]).this;
+      assert.ok(store instanceof SqliteWorkspaceStore);
+      assert.equal((await keyedWrite(base, 'projects', { key: 'AA', name: 'Alpha' }, 'alpha')).status, 201);
+      const peer = new SqliteWorkspaceStore(dataFile);
+      t.after(() => peer.close());
+      const resolve = store.resolveIdempotency.bind(store);
+      t.mock.method(
+        store,
+        'resolveIdempotency',
+        (/** @type {import('../store-sqlite.js').IdempotencyRequest} */ request) => {
+          const result = resolve(request);
+          const previous = peer.read();
+          const state = structuredClone(required(previous.state));
+          const task = createTask(state.data, peerTask, { agent: peerTask.agent, needsOwner: true });
+          const responseJson = JSON.stringify({ rev: 2, task });
+          const bodyHash = conflict ? 'different' : request.bodyHash;
+          peer.commit(state, previous, { idempotency: { ...request, bodyHash, status: 201, responseJson, createdAt: Date.now() } });
+          return result;
+        },
+        { times: 1 },
+      );
+      const result = saveOnly ? await keyedWrite(base, 'workspace', { patch: {} }, 'peer', 'PATCH') : await keyedWrite(base, 'tasks', peerTask, 'peer');
+      if (conflict) {
+        assert.equal(result.status, 409);
+        assert.deepEqual(result.json, { error: 'Idempotency-Key already used with a different request' });
+      } else {
+        assert.equal(result.replay, 'true');
+        assert.equal(record(result.json.task).key, 'AA-201');
+      }
+      await verifyPeerRefresh(base);
+    });
+  }
+}
+
+await test('stale SQLite commits cannot overwrite a peer revision, rows, or receipt', t => {
+  const store = new SqliteWorkspaceStore(':memory:');
+  t.after(() => store.close());
+  const previous = store.read();
+  const first = store.commit(createDefaultState(), previous);
+  const before = store.db.prepare('SELECT total_changes() AS n').get();
+  const revision = store.db.prepare('SELECT * FROM rev_log WHERE rev = 1');
+  const log = revision.get();
+  const idempotency = { key: 'stale', method: 'POST', path: '/api/tasks', bodyHash: 'hash', status: 201, responseJson: '{}', createdAt: Date.now() };
+  assert.throws(() => store.commit(createDefaultState(), previous, { idempotency }), StaleRevisionError);
+  assert.deepEqual(store.db.prepare('SELECT total_changes() AS n').get(), before);
+  assert.deepEqual(revision.get(), log);
+  assert.equal(store.currentRev(), first.rev);
+  assert.equal(store.getIdempotency('stale'), undefined);
+});
+
+await test('an unguarded task create rebuilds its draft after a peer write without replacing the peer log', async t => {
+  const { base, dataFile } = await withPeer(t);
+  const db = new DatabaseSync(dataFile);
+  t.after(() => db.close());
+  const revision = db.prepare('SELECT * FROM rev_log WHERE rev = 2');
+  const before = revision.get();
+  const created = await keyedWrite(base, 'tasks', { ...peerTask, title: 'Local write' }, 'new');
+  assert.equal(created.status, 201);
+  assert.equal(created.json.rev, 3);
+  assert.equal(record(created.json.task).key, 'AA-202');
+  assert.deepEqual(revision.get(), before);
+});
+
+await test('a stale guarded draft rechecks ifRev against the peer revision', async t => {
+  const { base } = await withPeer(t);
+  const stale = await keyedWrite(base, 'tasks', { ...peerTask, ifRev: 1 }, 'stale');
+  assert.equal(stale.status, 409);
+  assert.deepEqual(stale.json, { error: 'conflict', rev: 2 });
+  await verifyPeerRefresh(base);
+});
+
+await test('a second stale draft stops with 409 and a fresh cache instead of retrying indefinitely', async t => {
+  const startup = t.mock.method(SqliteWorkspaceStore.prototype, 'read', { times: 1 });
+  const { base, dataFile } = await withPeer(t);
+  const store = required(startup.mock.calls[0]).this;
+  assert.ok(store instanceof SqliteWorkspaceStore);
+  const peer = new SqliteWorkspaceStore(dataFile);
+  t.after(() => peer.close());
+  const read = store.read.bind(store);
+  t.mock.method(
+    store,
+    'read',
+    () => {
+      const fresh = read();
+      const state = structuredClone(required(fresh.state));
+      createTask(state.data, { ...peerTask, title: 'Second peer write' });
+      peer.commit(state, fresh);
+      return fresh;
+    },
+    { times: 1 },
+  );
+  const result = await keyedWrite(base, 'tasks', { ...peerTask, title: 'Local' }, 'local');
+  assert.equal(result.status, 409);
+  assert.deepEqual(result.json, { error: 'Workspace changed concurrently; retry' });
+  assert.equal((await jsonBody(await fetch(base + '/api/status', { headers: auth }))).rev, 3);
+  assert.equal(peer.getIdempotency('local'), undefined);
+});
+
+await test('a stale full sync returns 409 without retrying over the remote revision', async t => {
+  const { base } = await withPeer(t);
+  const sync = await fetch(base + '/api/sync', {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ baseRev: 1, state: createDefaultState() }),
+  });
+  assert.equal(sync.status, 409);
+  assert.deepEqual(await jsonBody(sync), { error: 'Workspace changed concurrently; retry' });
+  await verifyPeerRefresh(base);
 });
 
 await test('receipts remain readable after 14 idle days', t => {

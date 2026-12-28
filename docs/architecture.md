@@ -90,10 +90,19 @@ for a different request returns HTTP 409.
 
 `GET /api/config` and `GET /api/status` advertise `idempotencyKeys: true`
 and `idempotencyReplayOnly: true`. To recover a response without risking
-another write, resend the original keyed request with
-`X-Gr8r-Idempotency-Mode: replay-only`. The probe waits behind any write
-already processing that key. If no receipt exists, the server returns
-HTTP 404 with `code: "idempotency_miss"` without executing the mutation.
+another write, send `POST /api/idempotency/replay` with the original
+`Idempotency-Key`, agent, and session headers. The JSON request contains
+the original `method`, `path` (including `/api/` and the query string), and
+`body` as the exact UTF-8 string sent on the wire (omit for an empty body).
+The probe waits for earlier requests with that key, including uploads still
+in progress. If no receipt exists, it returns HTTP 404 with
+`code: "idempotency_miss"`. The replay route never executes a mutation.
+
+SQLite checks the workspace revision under the write lock before changing
+rows. On a competing commit, the server refreshes its cached workspace and
+rebuilds an atomic mutation once, rechecking any explicit `ifRev` guard.
+A second collision returns HTTP 409. Full syncs and partially completed
+unkeyed batches are not retried.
 
 GitHub PR auto-linking (`POST /api/github/pull-requests` with `GR8R_TOKEN` or
 `POST /api/webhooks/github` signed with `GR8R_GITHUB_WEBHOOK_SECRET`) links

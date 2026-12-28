@@ -295,7 +295,7 @@ function configOverride(phase, recovering) {
 async function restart(fixture, phase, beforeResume) {
   /** @type {PromiseWithResolvers<void>} */
   const reached = Promise.withResolvers();
-  /** @type {Array<{key: string | null; mode: string | null; status: number; task: unknown; replay: string | null}>} */
+  /** @type {Array<{pathname: string; key: string | null; status: number; task: unknown; replay: string | null; payload: Record<string, unknown> | undefined}>} */
   const writes = [];
   /** @type {ToolExecutionResult[]} */
   const results = [];
@@ -303,14 +303,16 @@ async function restart(fixture, phase, beforeResume) {
   let recovering = false;
   let recoveryRequests = 0;
   let hasReceipt = false;
-  /** @param {Headers} reqHeaders @param {number} status @param {unknown} task @param {string | null} replay */
-  const pushWrite = (reqHeaders, status, task, replay) => {
+  /** @param {string} pathname @param {Headers} reqHeaders @param {number} status @param {unknown} task @param {string | null} replay @param {unknown} [body] */
+  const pushWrite = (pathname, reqHeaders, status, task, replay, body) => {
+    const payload = typeof body === 'string' && body !== '' ? asRecord(parseJson(body)) : undefined;
     writes.push({
+      pathname,
       key: reqHeaders.get('idempotency-key'),
-      mode: reqHeaders.get('x-gr8r-idempotency-mode'),
       status,
       task,
       replay,
+      payload,
     });
   };
   /** @param {AbortSignal | null | undefined} signal */
@@ -319,10 +321,10 @@ async function restart(fixture, phase, beforeResume) {
     await untilClose(signal);
     signal?.throwIfAborted();
   };
-  /** @param {Response} response @param {Parameters<typeof fetch>[1]} init */
-  const handlePostTask = async (response, init) => {
+  /** @param {string} pathname @param {Response} response @param {Parameters<typeof fetch>[1]} init */
+  const handleWriteResponse = async (pathname, response, init) => {
     const task = rec(asRecord(parseJson(await response.clone().text())), 'task');
-    pushWrite(new Headers(init?.headers), response.status, task.key, response.headers.get('x-idempotent-replay'));
+    pushWrite(pathname, new Headers(init?.headers), response.status, task.key, response.headers.get('x-idempotent-replay'), init?.body);
     if (recovering) {
       return;
     }
@@ -334,18 +336,24 @@ async function restart(fixture, phase, beforeResume) {
       await pauseBeforeClose(init?.signal);
     }
   };
-  /** @type {typeof globalThis.fetch} */
-  const transport = async (input, init) => {
+  /** @param {Parameters<typeof fetch>[0]} input @param {Parameters<typeof fetch>[1]} init */
+  const beforeFetch = async (input, init) => {
+    const url = inputUrl(input);
     if (recovering) {
       recoveryRequests += 1;
-      if (phase === 'probe-failure' && typeof input === 'string' && input.endsWith('/config')) {
+      if (phase === 'probe-failure' && url.endsWith('/config')) {
         throw new Error('Connection lost during recovery probe');
       }
+      return;
     }
-    if (phase === 'never-reached' && !recovering && typeof input === 'string' && input.endsWith('/api/tasks') && init?.method === 'POST') {
-      pushWrite(new Headers(init.headers), 0, undefined, null);
+    if (phase === 'never-reached' && url.endsWith('/api/tasks') && init?.method === 'POST') {
+      pushWrite('/api/tasks', new Headers(init.headers), 0, undefined, null, init.body);
       await pauseBeforeClose(init.signal);
     }
+  };
+  /** @type {typeof globalThis.fetch} */
+  const transport = async (input, init) => {
+    await beforeFetch(input, init);
     const response = await fetch(input, init);
     const { pathname } = new URL(response.url);
     const override = pathname === '/api/config' ? configOverride(phase, recovering) : undefined;
@@ -356,8 +364,8 @@ async function restart(fixture, phase, beforeResume) {
     if (pathname === '/api/tasks' && init?.method === 'GET') {
       reads += 1;
     }
-    if (pathname === '/api/tasks' && init?.method === 'POST') {
-      await handlePostTask(response, init);
+    if ((pathname === '/api/tasks' || pathname === '/api/idempotency/replay') && init?.method === 'POST') {
+      await handleWriteResponse(pathname, response, init);
     }
     return response;
   };
@@ -434,9 +442,11 @@ await test('an interrupted keyed write recovers the original server receipt and 
   assert.equal(writes.length, 2);
   assert.ok(typeof writes[0]?.key === 'string');
   assert.match(writes[0].key, /^gr8r-durable-[\x21-\x7e]+$/u);
-  assert.equal(writes[0].mode, null);
-  assert.equal(writes[1]?.key, writes[0].key);
-  assert.equal(writes[1].mode, 'replay-only');
+  assert.equal(writes[0].pathname, '/api/tasks');
+  assert.equal(writes[1]?.pathname, '/api/idempotency/replay');
+  assert.equal(writes[1].key, writes[0].key);
+  assert.equal(writes[1].payload?.method, 'POST');
+  assert.equal(writes[1].payload.path, '/api/tasks');
   assert.equal(writes[1].replay, 'true');
   assert.equal(writes[0].task, 'AA-201');
   assert.deepEqual(result.details.keys, [writes[0].task]);
@@ -588,8 +598,8 @@ await test('an interrupted keyed write still recovers via replay-only after mult
     t.mock.method(Date, 'now', () => now() + 14 * 24 * 60 * 60 * 1000);
   });
   assert.equal(writes.length, 2);
-  assert.equal(writes[0]?.mode, null);
-  assert.equal(writes[1]?.mode, 'replay-only');
+  assert.equal(writes[0]?.pathname, '/api/tasks');
+  assert.equal(writes[1]?.pathname, '/api/idempotency/replay');
   assert.equal(writes[1].key, writes[0].key);
   assert.equal(writes[1].replay, 'true');
   assert.equal(result.isError, false, result.text);
@@ -612,8 +622,9 @@ await test('an interrupted write fails closed without duplicating when replay-on
     }
   });
   assert.equal(evicted.writes.length, 2);
-  assert.equal(evicted.writes[1]?.mode, 'replay-only');
-  assert.equal(evicted.writes[1].key, evicted.writes[0]?.key);
+  assert.equal(evicted.writes[0]?.pathname, '/api/tasks');
+  assert.equal(evicted.writes[1]?.pathname, '/api/idempotency/replay');
+  assert.equal(evicted.writes[1].key, evicted.writes[0].key);
   assert.equal(evicted.writes[1].status, 404);
   assert.equal(evicted.writes[1].replay, null);
   assert.equal(evicted.result.isError, true);
@@ -630,8 +641,9 @@ await test('an interrupted write fails closed without duplicating when replay-on
   const neverReachedFixture = await workspace(t);
   const neverReached = await restart(neverReachedFixture, 'never-reached');
   assert.equal(neverReached.writes.length, 2);
-  assert.equal(neverReached.writes[0]?.status, 0);
-  assert.equal(neverReached.writes[1]?.mode, 'replay-only');
+  assert.equal(neverReached.writes[0]?.pathname, '/api/tasks');
+  assert.equal(neverReached.writes[0].status, 0);
+  assert.equal(neverReached.writes[1]?.pathname, '/api/idempotency/replay');
   assert.equal(neverReached.writes[1].key, neverReached.writes[0].key);
   assert.equal(neverReached.writes[1].status, 404);
   assert.equal(neverReached.writes[1].replay, null);
@@ -894,13 +906,96 @@ await test('fetch rejects 307/308 redirects on both discovery and writes before 
   assert.equal(targetHits, 0);
 });
 
-await test('a 401 token refresh never retries a replay-only recovery when the server rolled back to keys-only', async t => {
+await test('a rolled-back keys-only server with the same valid token fails closed on POST /api/idempotency/replay with 0 duplicate writes', async t => {
+  const fixture = await workspace(t);
+  /** @type {PromiseWithResolvers<void>} */
+  const reached = Promise.withResolvers();
+  let recovering = false;
+  let recoveryReplayCalls = 0;
+  let recoveryTaskPostCalls = 0;
+  let hasReceipt = false;
+
+  /** @type {typeof globalThis.fetch} */
+  const transport = async (input, init) => {
+    const { pathname } = new URL(inputUrl(input));
+    if (recovering && pathname === '/api/idempotency/replay' && init?.method === 'POST') {
+      recoveryReplayCalls += 1;
+      // Rolled-back keys-only server with the exact same valid token has no /api/idempotency/replay route.
+      return Response.json({ error: 'not found' }, { status: 404 });
+    }
+    if (recovering && pathname === '/api/tasks' && init?.method === 'POST') {
+      recoveryTaskPostCalls += 1;
+    }
+    const response = await fetch(input, init);
+    if (!recovering && pathname === '/api/tasks' && init?.method === 'POST') {
+      reached.resolve();
+      await untilClose(init.signal);
+      init.signal?.throwIfAborted();
+    }
+    return response;
+  };
+
+  const install = () => {
+    const extension = createGr8rDurableExtension({ ...fixture.options, fetch: transport });
+    const tool = extension.tools?.[0];
+    assert.ok(tool);
+    /** @type {Extension} */
+    const instrumented = {
+      ...extension,
+      tools: [
+        {
+          ...tool,
+          async execute(args, api, ctx) {
+            const result = await tool.execute(args, api, ctx);
+            if (recovering) {
+              hasReceipt = (await api.memo('gr8r.receipt', ctx)) !== undefined;
+            }
+            return result;
+          },
+        },
+      ],
+    };
+    return instrumented;
+  };
+
+  const first = await fixture.open(install());
+  const submission = await fixture.submit(first.root, { action: 'task_create', project: 'AA', title: 'Same-token rollback' });
+  await Promise.race([reached.promise, submission.wait(context).then(() => assert.fail('Tool settled before interruption'))]);
+  await first.harness.close(context);
+
+  const db = new DatabaseSync(join(fixture.directory, 'state.sqlite'));
+  try {
+    db.exec('DELETE FROM idempotency_keys');
+  } finally {
+    db.close();
+  }
+
+  recovering = true;
+  const second = await fixture.open(install());
+  const resumed = await second.harness.submission(submission.id, context);
+  assert.ok(resumed);
+  assert.equal((await resumed.wait(context)).status, 'done');
+  const result = await lastToolResult(second.root);
+  assert.equal(recoveryReplayCalls, 1);
+  assert.equal(recoveryTaskPostCalls, 0);
+  assert.equal(result.isError, true);
+  assert.equal(result.details.status, 'uncertain');
+  assert.equal(result.details.outcomeUnknown, true);
+  assert.equal(hasReceipt, false);
+  assert.deepEqual(
+    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task.key),
+    ['AA-201'],
+  );
+});
+
+await test('a 401 token refresh never retries POST /api/idempotency/replay when the server rolled back to keys-only', async t => {
   const fixture = await workspace(t);
   /** @type {PromiseWithResolvers<void>} */
   const reached = Promise.withResolvers();
   let recovering = false;
   let recoveryConfigCalls = 0;
-  let recoveryPostCalls = 0;
+  let recoveryReplayCalls = 0;
+  let recoveryTaskPostCalls = 0;
   let hasReceipt = false;
 
   /** @type {typeof globalThis.fetch} */
@@ -918,13 +1013,15 @@ await test('a 401 token refresh never retries a replay-only recovery when the se
       return Response.json({ token: 'token-2', idempotencyKeys: true });
     }
     const headers = new Headers(init?.headers);
-    if (recovering && pathname === '/api/tasks' && init?.method === 'POST') {
-      recoveryPostCalls += 1;
+    if (recovering && pathname === '/api/idempotency/replay' && init?.method === 'POST') {
+      recoveryReplayCalls += 1;
       if (headers.get('authorization') === 'Bearer token-1') {
         return Response.json({ error: 'Token rotated' }, { status: 401 });
       }
-      // Simulate a rolled-back keys-only server ignoring replay-only mode if retried.
-      headers.delete('x-gr8r-idempotency-mode');
+      return Response.json({ error: 'not found' }, { status: 404 });
+    }
+    if (recovering && pathname === '/api/tasks' && init?.method === 'POST') {
+      recoveryTaskPostCalls += 1;
     }
     headers.set('authorization', `Bearer ${fixture.options.token}`);
     const response = await fetch(input, { ...init, headers });
@@ -978,7 +1075,8 @@ await test('a 401 token refresh never retries a replay-only recovery when the se
   assert.equal((await resumed.wait(context)).status, 'done');
   const result = await lastToolResult(second.root);
   assert.equal(recoveryConfigCalls, 2);
-  assert.equal(recoveryPostCalls, 1);
+  assert.equal(recoveryReplayCalls, 1);
+  assert.equal(recoveryTaskPostCalls, 0);
   assert.equal(result.isError, true);
   assert.equal(result.details.status, 'uncertain');
   assert.equal(result.details.outcomeUnknown, true);

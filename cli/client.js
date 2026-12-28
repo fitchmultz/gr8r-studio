@@ -9,6 +9,7 @@ import { writeFileAtomic } from '../server/atomic-file.js';
 import {
   annotateError,
   assertJsonRecordResponse,
+  buildIdempotencyReplayPayload,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_URL,
   fetchTaskViews,
@@ -733,20 +734,23 @@ export class Gr8rClient {
    */
   async request(method, apiPath, body, signal = this.signal, options) {
     const idempotencyKey = options?.idempotencyKey;
+    const replayOnly = options?.replayOnly === true;
+    const reqMethod = replayOnly ? 'POST' : method;
+    const reqPath = replayOnly ? '/idempotency/replay' : apiPath;
+    const reqBody = replayOnly ? buildIdempotencyReplayPayload(this.apiBase, method, apiPath, body) : body;
     const res = await this.authorizedRequest(
-      apiPath,
+      reqPath,
       {
-        method,
+        method: reqMethod,
         headers: {
-          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...(reqBody !== undefined ? { 'content-type': 'application/json' } : {}),
           ...(idempotencyKey !== undefined && idempotencyKey !== '' ? { 'idempotency-key': idempotencyKey } : {}),
-          ...(options?.replayOnly === true ? { 'x-gr8r-idempotency-mode': 'replay-only' } : {}),
         },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
+        body: reqBody !== undefined ? JSON.stringify(reqBody) : undefined,
       },
       signal,
     );
-    return assertJsonRecordResponse(res, method, this.apiBase + apiPath);
+    return assertJsonRecordResponse(res, reqMethod, this.apiBase + reqPath);
   }
 
   /**

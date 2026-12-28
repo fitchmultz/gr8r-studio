@@ -3,6 +3,7 @@ import {
   DEFAULT_URL,
   annotateError,
   assertJsonRecordResponse,
+  buildIdempotencyReplayPayload,
   fetchTaskViews,
   httpErrorDetail,
   markTaskSubtasksDone,
@@ -242,8 +243,20 @@ export class FetchGr8rClient {
       ...(this.agent !== null && this.agent !== '' ? { 'x-gr8r-agent': encodeURIComponent(this.agent) } : {}),
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
       ...(options.idempotencyKey !== undefined && options.idempotencyKey !== '' ? { 'idempotency-key': options.idempotencyKey } : {}),
-      ...(options.replayOnly === true ? { 'x-gr8r-idempotency-mode': 'replay-only' } : {}),
     };
+  }
+
+  /** @param {string} method @param {string} apiPath @param {unknown} body @param {RequestWriteOptions} options */
+  #prepareRequest(method, apiPath, body, options) {
+    if (options.replayOnly === true) {
+      return {
+        replayOnly: true,
+        method: 'POST',
+        apiPath: '/idempotency/replay',
+        body: buildIdempotencyReplayPayload(this.apiBase, method, apiPath, body),
+      };
+    }
+    return { replayOnly: false, method, apiPath, body };
   }
 
   /**
@@ -257,23 +270,24 @@ export class FetchGr8rClient {
   async request(method, apiPath, body, signal = this.signal, options = {}) {
     signal?.throwIfAborted();
     const token = this.#token ?? (await this.#refresh(signal));
-    const headers = this.#headers(token, body, options);
-    let res = await this.#send(method, apiPath, headers, body, signal);
+    const prepared = this.#prepareRequest(method, apiPath, body, options);
+    const headers = this.#headers(token, prepared.body, options);
+    let res = await this.#send(prepared.method, prepared.apiPath, headers, prepared.body, signal);
     if (res.status === 401 || res.status === 403) {
       const replacement = await this.#replacement(token, signal);
-      if (replacement !== undefined && (options.replayOnly !== true || this.#idempotentReplayOnly === true)) {
+      if (replacement !== undefined && (!prepared.replayOnly || this.#idempotentReplayOnly === true)) {
         headers.authorization = `Bearer ${replacement}`;
-        res = await this.#send(method, apiPath, headers, body, signal);
+        res = await this.#send(prepared.method, prepared.apiPath, headers, prepared.body, signal);
       }
     }
     if (res.status < 200 || res.status >= 300) {
       throw annotateError(new Error(httpErrorDetail(res)), {
         status: res.status,
         payload: res.json,
-        ...(method !== 'GET' && res.status >= 500 ? { outcomeUnknown: true } : {}),
+        ...(prepared.method !== 'GET' && res.status >= 500 ? { outcomeUnknown: true } : {}),
       });
     }
-    return assertJsonRecordResponse(res, method, this.apiBase + apiPath);
+    return assertJsonRecordResponse(res, prepared.method, this.apiBase + prepared.apiPath);
   }
 
   /**

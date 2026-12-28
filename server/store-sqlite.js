@@ -53,6 +53,48 @@ export const MAX_FEED_PAGE_SIZE = 500;
 // Measured on m1-mbp: 7,928 revisions across 21 days (15.7/hr avg, 266/hr peak burst); 4,000 covers ~10 days of normal sync or 15h of continuous peak agent bursts.
 const REV_LOG_WINDOW = 4000;
 
+/** @param {Buffer} raw */
+export function parseReplayRequest(raw) {
+  /** @type {unknown} */
+  let value;
+  try {
+    value = parseJson(raw.toString('utf8'));
+  } catch {
+    return;
+  }
+  if (!isPlainObject(value)) {
+    return;
+  }
+  const { method, path: requestPath, body = '' } = value;
+  if (typeof method !== 'string' || typeof requestPath !== 'string' || /[\s\p{Cc}]/u.test(requestPath) || typeof body !== 'string') {
+    return;
+  }
+  return { method, path: requestPath, raw: Buffer.from(body, 'utf8') };
+}
+
+export class StaleRevisionError extends Error {
+  status = 409;
+
+  /** @param {number} expected @param {number} actual */
+  constructor(expected, actual) {
+    super('Workspace changed concurrently; retry');
+    this.expected = expected;
+    this.actual = actual;
+  }
+}
+
+/** @template T @param {() => T | Promise<T>} build @returns {Promise<T>} */
+export async function retryStale(build) {
+  try {
+    return await build();
+  } catch (err) {
+    if (!(err instanceof StaleRevisionError)) {
+      throw err;
+    }
+    return build();
+  }
+}
+
 export class IdempotencyConflictError extends DomainError {
   constructor() {
     super('Idempotency-Key already used with a different request', 409);
@@ -861,6 +903,12 @@ export class SqliteWorkspaceStore {
     return { rev, state };
   }
 
+  currentRev() {
+    const row = this.db.prepare("SELECT json FROM kv_meta WHERE key = 'rev'").get();
+    const rev = typeof row?.json === 'string' ? parseJson(row.json) : undefined;
+    return typeof rev === 'number' ? rev : 0;
+  }
+
   /** @param {string} key @returns {IdempotencyEntry | undefined} */
   getIdempotency(key) {
     const row = this.db.prepare('SELECT * FROM idempotency_keys WHERE key = ?').get(key);
@@ -983,6 +1031,10 @@ export class SqliteWorkspaceStore {
     const delta = { upserts: {}, deletes: {} };
     const db = this.db;
     const inboxChanged = this.#transaction(idempotency, () => {
+      const persistedRev = this.currentRev();
+      if (persistedRev !== previous.rev) {
+        throw new StaleRevisionError(previous.rev, persistedRev);
+      }
       writeAllTableChanges(db, delta, previous.state, nextState);
       writeMetaChanges(db, delta, previous.state, nextState);
       const putMeta = db.prepare('INSERT OR REPLACE INTO kv_meta VALUES(?,?)');

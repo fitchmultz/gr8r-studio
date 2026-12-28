@@ -3,7 +3,7 @@
 import { setImmediate } from 'node:timers/promises';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
 import { blobRefCounts, normalizeBlobRef, sanitizeStateBlobs } from './blobs.js';
-import { FEED_PAGE_SIZE, IdempotencyConflictError, MAX_FEED_PAGE_SIZE, compareFeedRows, liteState } from './store-sqlite.js';
+import { FEED_PAGE_SIZE, IdempotencyConflictError, MAX_FEED_PAGE_SIZE, StaleRevisionError, compareFeedRows, liteState, retryStale } from './store-sqlite.js';
 import { editWorkspace } from './workspace-draft.js';
 import * as domain from '../src/core/domain.js';
 
@@ -290,20 +290,8 @@ function orderedProjects(d) {
   const projOrder = Array.isArray(d.projOrder) ? d.projOrder : [];
   const projects = Array.isArray(d.projects) ? d.projects : [];
   const orderedIds = new Set(projOrder);
-  /** @type {WorkspaceProject[]} */
-  const list = [];
-  for (const id of projOrder) {
-    const p = domain.findProject(d, id);
-    if (p !== null) {
-      list.push(p);
-    }
-  }
-  for (const p of projects) {
-    if (!orderedIds.has(p.id)) {
-      list.push(p);
-    }
-  }
-  return list;
+  const ordered = projOrder.map(id => domain.findProject(d, id)).filter(p => p !== null);
+  return [...ordered, ...projects.filter(p => !orderedIds.has(p.id))];
 }
 
 /** @param {ApiCtx} ctx @param {number} baseRev @param {number} curRev @param {CommittedSnapshot} committed @param {{ rekeyed: boolean; reconciled: boolean; changed: boolean; droppedFiles: string[] }} result */
@@ -781,10 +769,11 @@ function commitBatchGroup(ctx, refs, patch, seen, moved, results) {
     }
     return true;
   } catch (err) {
-    if (err instanceof IdempotencyConflictError) {
+    // Only keyed batches are atomic. Preserve the completed prefix of an unkeyed batch.
+    if (err instanceof IdempotencyConflictError || (ctx.keyed && err instanceof StaleRevisionError)) {
       throw err;
     }
-    const known = err instanceof domain.DomainError;
+    const known = err instanceof domain.DomainError || err instanceof StaleRevisionError;
     if (!known) {
       console.error(err);
     }
@@ -1057,7 +1046,8 @@ const RESOURCE_HANDLERS = {
 async function dispatchRoute(ctx, segments) {
   const head = segments[0];
   const handler = head !== undefined && Object.hasOwn(RESOURCE_HANDLERS, head) ? RESOURCE_HANDLERS[head] : undefined;
-  return handler ? handler(ctx, segments) : false;
+  // Rebuild an atomic draft once from the refreshed snapshot, including the caller's ifRev check.
+  return handler ? retryStale(() => handler(ctx, segments)) : false;
 }
 
 /**
@@ -1072,6 +1062,7 @@ async function dispatchRoute(ctx, segments) {
  *   changesSince: (since: number, rev: number) => ChangesResult;
  *   commitState: CommitState;
  *   idempotency?: IdempotentWrite;
+ *   syncStoreFromDisk?: () => void;
  *   readBody: (req: Req) => Promise<string>;
  *   send: (res: Res, code: number, body: unknown, type?: string, extra?: Record<string, string | number>) => void;
  *   hasBlob?: ((blobId: string) => boolean) | undefined;
@@ -1116,16 +1107,25 @@ export async function handleDomainApi(options) {
       send(res, result.replay.status, result.replay.responseJson, 'application/json', { 'x-idempotent-replay': 'true' });
     }
   };
+  /** @type {Promise<string> | undefined} */
+  let rawBody;
   /** @type {ApiCtx} */
   const ctx = {
     ...options,
     method: req.method ?? '',
     hasAttachableBlob: options.hasAttachableBlob ?? options.hasBlob,
     keyed: idempotency !== undefined,
-    readBody: () => readBody(req),
+    readBody: () => {
+      rawBody ??= readBody(req);
+      return rawBody;
+    },
     send: (code, body) => {
       if (idempotency && code >= 200 && code < 300) {
-        sendReceipt(code, idempotency.save(code, body));
+        const receipt = idempotency.save(code, body);
+        if (typeof receipt !== 'string') {
+          options.syncStoreFromDisk?.();
+        }
+        sendReceipt(code, receipt);
       } else {
         send(res, code, body);
       }
@@ -1140,7 +1140,7 @@ export async function handleDomainApi(options) {
       }
     },
     replyMutate: async (status, fn) => {
-      const body = parseJsonBody(await readBody(req));
+      const body = parseJsonBody(await ctx.readBody());
       const cur = mutationBase(body);
       if (cur) {
         const { state, result } = editWorkspace(cur.state ?? domain.createDefaultState(), draft => fn(draft.data, body, draft));
@@ -1164,7 +1164,10 @@ export async function handleDomainApi(options) {
       ctx.send(404, { error: 'not found' });
     }
   } catch (err) {
-    if (err instanceof domain.DomainError) {
+    if (err instanceof IdempotencyConflictError) {
+      options.syncStoreFromDisk?.();
+    }
+    if (err instanceof domain.DomainError || err instanceof StaleRevisionError) {
       ctx.send(err.status !== 0 ? err.status : 400, { error: err.message });
       return;
     }
