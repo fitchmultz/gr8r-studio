@@ -121,7 +121,7 @@ export const selectMenu = {
         this.close(true);
       } else if (e.key === 'Tab') {
         this.close(true);
-      } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      } else if (e.key.length === 1 && e.key !== ' ' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         e.stopPropagation();
         const now = Date.now();
