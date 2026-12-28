@@ -3,7 +3,7 @@
 - **Baseline:** [Agentic Engineering Baseline v1.5](https://fitchhub.com/standards/agent-baseline/v1.5.md) (agent instructions link [latest](https://fitchhub.com/standards/agent-baseline.md)).
 - **JavaScript/TypeScript standard:** [Strict Oxlint and Oxfmt Engineering Standard v6.2](https://fitchhub.com/standards/oxlint-oxfmt/v6.2.md) (agent instructions link [latest](https://fitchhub.com/standards/oxlint-oxfmt.md)).
 - **Repository type:** Upstream fork of `gr8rstudio/gr8r-studio` (`upstream/main` at `b432d9e`, fork base `origin/main` at `49aebf0`).
-- **Package manager and runtime:** `npm` (`npm ci --ignore-scripts`), `engines.node >= 24.5.0`, `.nvmrc` = `26`, local verification on Node `v26.15.1`.
+- **Package manager and runtime:** `npm` (`npm ci --ignore-scripts`), `engines.node >= 24.5.0`, `.nvmrc` = `26.15.1`, local verification on Node `v26.15.1`.
 
 ## Resolved toolchain
 
