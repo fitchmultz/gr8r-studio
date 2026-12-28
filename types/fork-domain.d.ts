@@ -33,7 +33,7 @@ export interface WorkspaceMember {
   title?: string;
   c?: string;
   status?: string;
-  last?: number;
+  last?: number | null;
   tz?: string;
 }
 
@@ -64,6 +64,8 @@ export interface WorkspaceProject {
   start?: string | null;
   fav?: boolean;
   archived?: boolean;
+  archivedAt?: number | null;
+  seq?: number;
   private?: boolean;
   members?: string[];
   desc?: string;
@@ -77,6 +79,8 @@ export interface Subtask {
   id: string;
   title: string;
   done: boolean;
+  assignee?: string | null;
+  due?: string | null;
   note?: string;
 }
 
@@ -88,8 +92,16 @@ export interface TaskPrLink {
   state?: string;
   draft?: boolean;
   merged?: boolean;
-  mergedAt?: string | null;
-  updatedAt?: string | null;
+  closing?: boolean;
+  headRef?: string;
+  mergedAt?: number;
+  mergedAtExact?: boolean;
+  updatedAt?: number;
+  createdAt?: number;
+  linkedSeq?: number;
+  mergedSeq?: number;
+  observedOpenAt?: number;
+  source?: string;
 }
 
 export interface TaskAttachment {
@@ -126,19 +138,25 @@ export interface WorkspaceTask {
   deps: string[];
   prs?: TaskPrLink[];
   desc?: string;
+  descMd?: string;
+  receipt?: Record<string, unknown> | null;
   estimate?: string | null;
   created?: number;
   updated?: number;
   completedAt?: number | null;
+  canceledAt?: number | null;
+  archivedAt?: number | null;
+  prevStatus?: string;
   order?: number;
   fav?: boolean;
   archived?: boolean;
-  recur?: TaskRecur | string | null;
+  recur?: string | null;
   claimedBy?: string | null;
   claimedAt?: number | null;
   claimExpiresAt?: number | null;
   claimStatus?: string | null;
-  claimSessionId?: string | null;
+  claimedSessionId?: string | null;
+  lastAgent?: string;
   [key: string]: unknown;
 }
 
@@ -151,12 +169,16 @@ export interface WorkspaceComment {
   at?: number;
   updated?: number;
   needsOwner?: boolean;
-  reactions?: Record<string, string[]>;
+  editedAt?: number;
+  re?: Record<string, string[]>;
   [key: string]: unknown;
 }
 
 export interface WorkspaceDoc {
   id: string;
+  by?: string;
+  updatedBy?: string;
+  agent?: string;
   project?: string | null;
   title: string;
   slug?: string;
@@ -169,6 +191,8 @@ export interface WorkspaceDoc {
 
 export interface WorkspaceFile {
   id: string;
+  by?: string;
+  agent?: string;
   project?: string | null;
   task?: string | null;
   name?: string;
@@ -184,6 +208,7 @@ export interface WorkspaceFile {
 
 export interface WorkspaceNotif {
   id: string;
+  snippet?: string;
   type?: string;
   by?: string | null;
   agent?: string | null;
@@ -250,6 +275,7 @@ export interface WorkspacePrefs {
 }
 
 export interface NotifPrefs {
+  assign_status?: boolean;
   email_mention?: boolean;
   email_assign?: boolean;
   email_digest?: boolean;
@@ -297,6 +323,189 @@ export interface WorkspaceState {
   views: Record<string, Record<string, unknown>>;
   collapsed: boolean;
   [key: string]: unknown;
+}
+
+export type TaskRef = string | WorkspaceTask;
+export type ProjectRef = string | WorkspaceProject;
+export type DocRef = string | Pick<WorkspaceDoc, 'id'>;
+export type SubtaskInput = string | Partial<Subtask>;
+
+export interface MutationOptions {
+  now?: number | undefined;
+  by?: string;
+  agent?: string | null | undefined;
+  sessionId?: string | null | undefined;
+  projectId?: string | null | undefined;
+  source?: string | undefined;
+  tz?: string | undefined;
+  fmtDate?: (date: string) => string;
+  needsOwner?: boolean;
+  skipNotif?: boolean;
+  skipNotifs?: boolean;
+  skipStatusNotif?: boolean;
+  skipAssignNotif?: boolean;
+  skipNeedsOwnerNotif?: boolean;
+  allowUntitled?: boolean;
+  comment?: string;
+  snippet?: string;
+  project?: ProjectRef;
+  starterTasks?: string[];
+  name?: string;
+  status?: string;
+  title?: string;
+  assignee?: string | null;
+  deps?: TaskRef[];
+  parent?: TaskRef | null;
+  force?: boolean;
+  ttlMs?: number | null;
+}
+
+export interface TaskInput {
+  project?: ProjectRef;
+  title?: string;
+  id?: string | undefined;
+  key?: string | undefined;
+  status?: string;
+  priority?: string | null | undefined;
+  assignee?: string | null;
+  parent?: TaskRef | null;
+  discoveredFrom?: TaskRef | { id: string } | null | undefined;
+  due?: string | null;
+  start?: string | null;
+  labels?: string[];
+  addLabels?: string[];
+  removeLabels?: string[];
+  deps?: TaskRef[];
+  addDeps?: TaskRef[];
+  removeDeps?: (TaskRef | null | undefined)[];
+  subtasks?: SubtaskInput[];
+  attachments?: TaskAttachment[];
+  prs?: unknown[];
+  desc?: string;
+  descMd?: string;
+  descHtml?: string;
+  descMarkdown?: string;
+  description?: string;
+  appendDesc?: string;
+  estimate?: string | number | null;
+  comment?: string;
+  receipt?: unknown;
+  commit?: string;
+  pr?: unknown;
+  verified?: unknown;
+  sessionId?: string;
+  created?: number;
+  updated?: number;
+  order?: number;
+  fav?: boolean;
+  recur?: string | null;
+  completedAt?: number | null;
+  canceledAt?: number | null;
+  claimedBy?: string | null;
+  claimedAt?: number | null;
+  claimExpiresAt?: number | null;
+  claimedSessionId?: string | null;
+  archived?: boolean | 0 | 1;
+}
+
+export interface DocInput {
+  id?: string;
+  doc?: DocRef | null;
+  project?: ProjectRef;
+  title?: string;
+  slug?: string | undefined;
+  pinned?: boolean | undefined;
+  body?: string;
+  bodyMarkdown?: string | undefined;
+  bodyHtml?: string;
+  appendBody?: string;
+}
+
+export type ProjectInput = { [K in keyof WorkspaceProject]?: WorkspaceProject[K] | undefined } & {
+  addMilestones?: Milestone[];
+  removeMilestones?: string[];
+};
+
+export interface FileInput {
+  name?: string;
+  task?: TaskRef;
+  project?: ProjectRef;
+  target?: string;
+  blobId?: string | null;
+  size?: string;
+  sizeBytes?: number;
+  mime?: string;
+  url?: string;
+  id?: string;
+  type?: string;
+}
+
+export interface QueryFilters {
+  project?: ProjectRef | undefined;
+  task?: TaskRef;
+  type?: string;
+  unread?: boolean | string;
+  status?: string;
+  priority?: string;
+  assignee?: string;
+  label?: string;
+  parent?: string;
+  claimed?: boolean | string;
+  archived?: boolean | string;
+  ready?: boolean | string;
+  due?: string;
+  q?: string;
+  sort?: string;
+  dir?: number | string;
+  limit?: number | string | null | undefined;
+}
+
+export interface FieldPatch {
+  set?: Record<string, unknown>;
+  deleted?: string[];
+}
+
+export interface ListPatch<Row, Update = FieldPatch> {
+  created?: Row[];
+  deleted?: string[];
+  updated?: Record<string, Update>;
+  order?: string[];
+}
+
+export interface TaskPatch {
+  fields?: FieldPatch;
+  subtasks?: ListPatch<Subtask>;
+}
+
+export interface CommentPatch {
+  fields?: FieldPatch;
+  re?: FieldPatch;
+}
+
+export interface WorkspacePatch {
+  projects?: ListPatch<WorkspaceProject>;
+  members?: ListPatch<WorkspaceMember>;
+  tasks?: ListPatch<WorkspaceTask, TaskPatch>;
+  comments?: ListPatch<WorkspaceComment, CommentPatch>;
+  teams?: ListPatch<WorkspaceTeam>;
+  labels?: ListPatch<WorkspaceLabel>;
+  workspaces?: ListPatch<WorkspaceInfo>;
+  files?: ListPatch<WorkspaceFile>;
+  docs?: ListPatch<WorkspaceDoc>;
+  notifs?: ListPatch<WorkspaceNotif>;
+  events?: ListPatch<WorkspaceEvent>;
+  savedViews?: ListPatch<SavedView>;
+  activityCleared?: boolean;
+  activityAdded?: WorkspaceActivity[];
+  projOrder?: string[];
+  ws?: FieldPatch;
+  notifPrefs?: FieldPatch;
+  me?: string;
+  recentSearches?: string[];
+  extraData?: Record<string, unknown>;
+  prefs?: FieldPatch;
+  views?: FieldPatch;
+  collapsed?: boolean;
 }
 
 export interface WorkspaceUiState {
@@ -353,14 +562,14 @@ export interface AppStoreState {
 }
 
 export interface FeedDeltaPayload {
-  upserts?: Record<string, Array<{ id: string; at?: number; [key: string]: unknown }>>;
+  upserts?: Record<string, Array<{ id: string; at?: number | null; [key: string]: unknown }>>;
   deletes?: Record<string, string[]>;
   positions?: Record<string, Array<[string, number]>>;
   counts?: Record<string, number>;
 }
 
 export interface WorkspaceDelta {
-  upserts?: Record<string, Array<{ id: string; at?: number; [key: string]: unknown }>>;
+  upserts?: Record<string, Array<{ id: string; at?: number | null; [key: string]: unknown }>>;
   deletes?: Record<string, string[]>;
   positions?: Record<string, Array<[string, number]>>;
   metaChanged?: Record<string, unknown>;

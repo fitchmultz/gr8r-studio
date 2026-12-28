@@ -29,8 +29,8 @@ export declare function blobNow(r: number): WorkspaceState & { rev: number };
 export declare function stampRev(r: number, blob?: WorkspaceState | null): void;
 export declare function adoptSyncedState(r: number, state: Partial<WorkspaceState> | null | undefined): void;
 export declare function clearSyncedBase(): void;
-export declare function applyDeltas(state: WorkspaceState, deltas: ReadonlyArray<WorkspaceDelta>): WorkspaceState;
-export declare function adoptDeltas(r: number, deltas: ReadonlyArray<WorkspaceDelta>): void;
+export declare function applyDeltas(state: WorkspaceState, deltas: unknown): WorkspaceState | null;
+export declare function adoptDeltas(r: number, deltas: ReadonlyArray<WorkspaceDelta>): boolean;
 export declare function appendFeedPage(
   kind: 'activity' | 'notifs',
   rows: ReadonlyArray<Record<string, unknown>>,

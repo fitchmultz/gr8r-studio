@@ -27,6 +27,7 @@
     "server/**/*.js",
     "src/core/dates.js",
     "src/core/domain.js",
+    "src/core/domain/**/*.js",
     "src/core/inbox-pages.js",
     "src/core/markdown.js"
   ],

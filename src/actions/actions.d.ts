@@ -1,6 +1,7 @@
 import type { WorkspaceProject, WorkspaceTask } from '../../types/fork-domain.js';
 
 export declare const A: Record<string, (el?: unknown, ev?: unknown) => unknown>;
+export declare const IN: Record<string, (el?: unknown, ev?: unknown) => unknown>;
 export declare const RECUR_DAYS: Record<string, number>;
 export declare function createTask(f: Record<string, unknown>): WorkspaceTask;
 export declare function applyPatch(t: WorkspaceTask, patch: Record<string, unknown>): void;

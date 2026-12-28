@@ -7,16 +7,16 @@
 
 ## Resolved toolchain
 
-| Tool             | Pinned version / digest                                                              | Role                                                    |
-| ---------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------- |
-| `oxlint`         | `1.99.0`                                                                             | Type-aware lint on Tier 2 fork-owned JS                 |
-| `oxfmt`          | `0.84.0`                                                                             | Formatting on Tier 2 fork-owned supported files         |
-| `tsrs`           | `7.1.0`                                                                              | Type-aware lint backend for Oxlint                      |
-| `typescript`     | `7.1.2`                                                                              | Reference compiler for fork JS and declaration projects |
-| `@types/node`    | `24.19.5`                                                                            | Node 24.5+ compatible ambient types                     |
-| `actionlint`     | `1.7.12` (`sha256:8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8`) | GitHub Actions workflow linting                         |
-| `shellcheck`     | `0.12.0` (`sha256:28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754`) | Inline workflow shell linting                           |
-| `node:26-alpine` | `sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33`            | Multi-arch build and runtime base image in `Dockerfile` |
+| Tool             | Pinned version / digest                                                                                                                                                              | Role                                                    |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------- |
+| `oxlint`         | `1.99.0`                                                                                                                                                                             | Type-aware lint on Tier 2 fork-owned JS                 |
+| `oxfmt`          | `0.84.0`                                                                                                                                                                             | Formatting on Tier 2 fork-owned supported files         |
+| `tsrs`           | `7.1.0`                                                                                                                                                                              | Type-aware lint backend for Oxlint                      |
+| `typescript`     | `7.1.2`                                                                                                                                                                              | Reference compiler for fork JS and declaration projects |
+| `@types/node`    | `24.19.5`                                                                                                                                                                            | Node 24.5+ compatible ambient types                     |
+| `actionlint`     | `1.7.12` (`amd64`: `sha256:8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8`, `arm64`: `sha256:325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6`)    | GitHub Actions workflow linting                         |
+| `shellcheck`     | `0.12.0` (`x86_64`: `sha256:28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754`, `aarch64`: `sha256:ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491`) | Inline workflow shell linting                           |
+| `node:26-alpine` | `sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33`                                                                                                            | Multi-arch build and runtime base image in `Dockerfile` |
 
 ## Ownership split (base `49aebf0` vs `upstream/main` `b432d9e`)
 
@@ -25,9 +25,9 @@ Note on live git inventory: `HEAD` at `49aebf0` has **137** tracked files: **24*
 ### Formatting and linting ownership
 
 - **Tier 1 (untouched upstream):** Keep upstream ESLint/Prettier native checks. Excluded from `.oxlintrc.json` and `.oxfmtrc.json`. Upstream `.prettierrc.json`, `.prettierignore`, and `.editorconfig` remain pristine.
-- **Tier 2 (fork-owned):** Enforced via `.oxlintrc.json` (v6.2 Appendix A, `typeAware: true`, `denyWarnings: true`, selecting the 38 fork-owned `.js` files plus the 12 fork-owned `.d.ts` seam declarations; 0 untouched or mixed `.js` files), `.oxfmtrc.json` (`printWidth: 160`, 2 spaces, `singleQuote: true`, `trailingComma: "all"`, `arrowParens: "avoid"`, LF, final newline, `sortImports: false`), `tsconfig.fork-node.json`, `tsconfig.fork-browser.json`, and `tsconfig.fork-types.json` (`skipLibCheck: false`).
+- **Tier 2 (fork-owned):** **100** total Tier 2 files on `HEAD` vs `upstream/main` (**60** `.js`, **13** `.d.ts`, and **27** other docs/config/image/style files; base `49aebf0` had **57** total with **38** `.js`). Enforced via `.oxlintrc.json` (v6.2 Appendix A, `typeAware: true`, `denyWarnings: true`, selecting all **73** Tier 2 lint targets: **60** fork-owned `.js` files plus **13** fork-owned `.d.ts` files; 0 untouched or mixed `.js` files), `.oxfmtrc.json` (`printWidth: 160`, 2 spaces, `singleQuote: true`, `trailingComma: "all"`, `arrowParens: "avoid"`, LF, final newline, `sortImports: false`), `tsconfig.fork-node.json`, `tsconfig.fork-browser.json`, and `tsconfig.fork-types.json` (`skipLibCheck: false`).
 - **Tier 3 (mixed ownership):** Checked by ESLint (`eslint .`) and Prettier (`prettier --ignore-path .prettierignore.fork --check .`). Axes 1 to 4 enforced on fork-changed hunks and seams (including `src/core/store.js`).
-- **Seam declarations (new Tier 2 `.d.ts`):** Sibling `.d.ts` files type the 11 directly imported upstream `.js` modules so `tsc` checks strictly the 38 fork-owned `.js` files without modifying upstream sources or using `@ts-nocheck`: `types/fork-domain.d.ts`, `src/actions/actions.d.ts`, `src/core/constants.d.ts`, `src/core/icons.d.ts`, `src/core/store.d.ts`, `src/core/utils.d.ts`, `src/data/seed.d.ts`, `src/overlays/modals.d.ts`, `src/shell/layout.d.ts`, `src/shell/render.d.ts`, `src/ui/helpers.d.ts`, `src/ui/toast.d.ts`.
+- **Seam declarations (new Tier 2 `.d.ts`):** Sibling `.d.ts` files type the 11 directly imported upstream `.js` modules so `tsc` checks strictly the **60** fork-owned `.js` files (out of **100** total Tier 2 files) without modifying upstream sources or using `@ts-nocheck`: `types/fork-domain.d.ts`, `src/actions/actions.d.ts`, `src/core/constants.d.ts`, `src/core/icons.d.ts`, `src/core/store.d.ts`, `src/core/utils.d.ts`, `src/data/seed.d.ts`, `src/overlays/modals.d.ts`, `src/shell/layout.d.ts`, `src/shell/render.d.ts`, `src/ui/helpers.d.ts`, `src/ui/toast.d.ts` (plus `types/vite-env.d.ts` for **13** `.d.ts` files total).
 - **Scoped `skipLibCheck: true`:** Confined solely to `tsconfig.fork-node.json` because transitive dependency `node_modules/@google/genai/dist/node/node.d.ts` (via `@earendil-works/pi-ai`) fails on missing browser globals (`RequestInfo`, `ErrorEvent`, `HeadersInit`). All maintained `.d.ts` declarations are checked with `skipLibCheck: false` in `tsconfig.fork-types.json`.
 
 ### Tier 1 — Untouched upstream files (24)
@@ -123,6 +123,10 @@ Added by this conformance migration:
 - `tsconfig.json`, `tsconfig.fork-node.json`, `tsconfig.fork-browser.json`, `tsconfig.fork-types.json`
 - `docs/adoption.md`
 - `types/fork-domain.d.ts`
+- `types/vite-env.d.ts`
+- `cli/client.js`, `cli/commands-tasks.js`, `cli/commands-workspace.js`, `cli/format.js`, `cli/help.js`, `cli/json.js`
+- `server/test/json-helpers.js`
+- `src/core/domain/{actions,activity,base,diff,edit-task,files,github,import,links,lookups,merge,projects,query,tasks,validation}.js`
 - `src/actions/actions.d.ts`
 - `src/core/constants.d.ts`
 - `src/core/icons.d.ts`
@@ -211,19 +215,24 @@ Added by this conformance migration:
 - `src/core/sync.js`: idempotent teardown returned by `initSync()` clearing the 30 s interval, `online`/`storage`/`visibilitychange` listeners, retry timer, `eventAbort`, and `setOnSave`; reuse canonical token helpers from `src/features/workspace-api.js`; track background tasks.
 - `src/features/workspace-api.js`: export canonical `TOKEN_KEY`, `readSavedToken`, `writeSavedToken` guarding `localStorage`.
 - `src/core/idb.js`: reset `opening` on transient failure, synchronous throw, `onblocked`, and `onversionchange`; track `abandoned` so late `onsuccess` connections close immediately.
-- `src/core/store.js` (Tier 3 seam): surface persistence failures (both rejections and `false` return) via `S.ui.persistError`; validate delta array shape, upsert rows, bounded unique `positions` tuples, safe own keys, and reject `state.data` overwrites in `applyDeltas` while keeping own data property `__proto__` safe inside nested metadata patches.
-- `extensions/gr8r-recovery.js`: unsubscribe `pi.events` on `session_shutdown` and track in-flight `refresh` promises.
+- `src/core/store.js` (Tier 3 seam): surface persistence failures (both rejections and `false` return) via `S.ui.persistError`; restrict `tables` in `applyDeltas` to `WORKSPACE_TABLE_KEYS` and `liteFeeds.counts` to `FEED_COUNT_KEYS` (non-negative safe integers); validate delta array shape, upsert rows, bounded unique `positions` tuples, and `data.prWatermarks` entries; reject `data`, `state.data`, and unsafe prototype keys; return `null` (and `adoptDeltas` returns `false`, triggering full `/state?lite=1` refresh in `src/core/sync.js`) on metadata changes/deletions targeting `WORKSPACE_TABLE_KEYS` or `STRUCTURED_DATA_KEYS` while keeping own data property `__proto__` safe inside non-collection nested metadata patches.
+- `extensions/gr8r-recovery.js`: unsubscribe `pi.events` on `session_shutdown`, attach a terminal `.catch(() => undefined)` handler on launched refreshes, and drain `inflightRefreshes` asynchronously during `session_shutdown`.
 - `src/overlays/popover-interaction.js`: return an idempotent cleanup handle removing viewport and `visualViewport` listeners.
 - `src/core/dates.js`: replace module-global mutable `cachedZone` with an immutable `KNOWN_ZONES` map and pure on-demand custom zone formatting.
 - `src/core/domain.js`: make `ensureTeams` and `ensureLabels` read-pure (no mutation on read); isolate write initialization in private `mutableTeams` / `mutableLabels`; export `UNSAFE_OBJECT_IDS` and `isPlainObject`.
 - `server/test/sync.test.js`: register `t.after(stop)` for `initSync()` tests to prevent stale `clearInterval` handles from corrupting Node 26 `mock.timers` across tests; align `server/test/extension.test.js` fake `EventBus` with `on(): () => void`.
 
-## Outstanding migration work (not suppressed or waived)
+## Verification status (branch `chore/standards-v1-5`)
 
-Strict configs are installed unweakened (`typeAware: true`, `denyWarnings: true`, strict compiler options, zero `@ts-nocheck`, zero `oxlint-suppressions.json`). Remaining work to bring the 38 Tier 2 `.js` files (19,907 lines) to green under `oxlint --type-aware --deny-warnings .` and `tsc`:
+All strict conformance gates pass with zero errors, zero warnings, zero `@ts-nocheck`, and zero `oxlint-suppressions.json` baselines:
 
-- Add JSDoc types and resolve type-checking diagnostics in `tsconfig.fork-node.json` (3,492 errors across 31 fork-owned files, 0 upstream errors) and `tsconfig.fork-browser.json` (1,399 errors across 16 fork-owned files, 0 upstream errors). Largest files: `src/core/domain.js` (1,070), `server/test/server.test.js` (370), `cli/gr8r.js` (341), `server/test/cli.test.js` (199), `server/test/domain.test.js` (184), `server/test/extension.test.js` (174), `server/api.js` (134).
-- Resolve 16,488 `oxlint --type-aware --deny-warnings .` diagnostics across the 38 fork-owned `.js` files (mostly cascading `typescript/no-unsafe-*` from untyped JS, `strict-boolean-expressions`, `curly`, `restrict-template-expressions`, `no-floating-promises`, 4 `import/no-cycle` edges across `src/core/sync.js` and `src/features/needs-inbox.js`, and 2 `max-lines` findings on `src/core/domain.js` and `cli/gr8r.js`).
+- `npm run typecheck`: 0 errors across `tsconfig.fork-types.json` (`skipLibCheck: false`), `tsconfig.fork-node.json`, and `tsconfig.fork-browser.json`.
+- `npm run lint`: 0 errors and 0 warnings across `eslint .` and `oxlint --type-aware --deny-warnings .` (73 Tier 2 files selected, 0 Tier 1/Tier 3 leaks).
+- `npm run format:check`: 0 errors across `prettier --ignore-path .prettierignore.fork --check .` and `oxfmt --check .` (87 files).
+- `actionlint -shellcheck "$(command -v shellcheck)" .github/workflows/ci.yml`: 0 errors (checksum-verified `amd64` and `arm64`/`aarch64` downloads).
+- `npm test`: 205 pass, 0 fail.
+- `npm run build`: succeeded (`vite build` in 393ms).
+- Tier 1 check: 24/24 untouched upstream files have zero diff vs `upstream/main`.
 
 ## Narrow tool-level exceptions
 

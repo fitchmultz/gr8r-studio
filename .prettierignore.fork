@@ -21,8 +21,7 @@ src/ui/helpers.d.ts
 src/ui/toast.d.ts
 docs/adoption.md
 AGENTS.md
-cli/gr8r.js
-cli/transports.js
+cli/
 docker-compose.yml
 docs/architecture.md
 docs/deployment.md
@@ -42,6 +41,7 @@ server/test/domain.test.js
 server/test/eslint-boundaries.test.js
 server/test/extension.test.js
 server/test/inbox-pages.test.js
+server/test/json-helpers.js
 server/test/server.test.js
 server/test/sync.test.js
 server/test/ui-mission-control.test.js
@@ -52,6 +52,7 @@ src/components/spec-reader.js
 src/components/work-row.js
 src/core/dates.js
 src/core/domain.js
+src/core/domain/
 src/core/idb.js
 src/core/inbox-pages.js
 src/core/markdown.js

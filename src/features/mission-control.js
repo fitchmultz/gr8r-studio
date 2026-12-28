@@ -1,98 +1,219 @@
 import { PR, isClosedStatus } from '../core/constants.js';
 import { isClaimActive, isTaskReady, projectLastAt, queryInbox, visibleProjectsOf } from '../core/domain.js';
 
-export const completedTime = t => t.completedAt || t.updated || 0;
-export const recentProject = (p, data) => (data ? projectLastAt(data, p) : typeof p.last === 'number' ? p.last : 0);
+/**
+ * @typedef {import('../../types/fork-domain.js').WorkspaceData} WorkspaceData
+ * @typedef {import('../../types/fork-domain.js').WorkspaceNotif} WorkspaceNotif
+ * @typedef {import('../../types/fork-domain.js').WorkspacePrefs} WorkspacePrefs
+ * @typedef {import('../../types/fork-domain.js').WorkspaceProject} WorkspaceProject
+ * @typedef {import('../../types/fork-domain.js').WorkspaceTask} WorkspaceTask
+ * @typedef {{
+ *   getData: () => WorkspaceData;
+ *   getRev: () => number;
+ *   getRoute: () => string;
+ *   isEnabled: () => boolean;
+ *   fetchOlder: () => Promise<WorkspaceNotif[]>;
+ *   patchRead: (id: string) => Promise<void>;
+ *   onUpdate?: () => void | Promise<void>;
+ * }} NeedsInboxControllerOptions
+ */
+
+/**
+ * @param {WorkspaceTask} t
+ * @returns {number}
+ */
+export const completedTime = t => {
+  if (typeof t.completedAt === 'number' && t.completedAt !== 0) {
+    return t.completedAt;
+  }
+  return t.updated ?? 0;
+};
+
+/**
+ * @param {WorkspaceProject} p
+ * @param {WorkspaceData | null} [data]
+ * @returns {number}
+ */
+export const recentProject = (p, data) => {
+  if (data) {
+    return projectLastAt(data, p);
+  }
+  return typeof p.last === 'number' ? p.last : 0;
+};
 
 const DEFAULT_PERSONAL_PROJECT_RE = /\b(finance|personal)\b/i;
 
+/**
+ * @param {ReadonlyArray<WorkspaceProject>} projects
+ * @param {WorkspacePrefs | null} [prefs]
+ * @returns {Set<string>}
+ */
 export function hiddenMissionProjectIds(projects, prefs) {
   const configured = Array.isArray(prefs?.hiddenProjects) ? prefs.hiddenProjects : [];
-  if (configured.length) {
+  if (configured.length > 0) {
     const set = new Set(configured);
     return new Set(projects.filter(p => set.has(p.id) || set.has(p.key)).map(p => p.id));
   }
-  return new Set(projects.filter(p => p.key === 'FIN' || DEFAULT_PERSONAL_PROJECT_RE.test(p.name || '')).map(p => p.id));
+  return new Set(projects.filter(p => p.key === 'FIN' || DEFAULT_PERSONAL_PROJECT_RE.test(p.name)).map(p => p.id));
 }
 
+/**
+ * @param {ReadonlyArray<WorkspaceProject>} projects
+ * @param {WorkspacePrefs | null} [prefs]
+ * @returns {Set<string>}
+ */
 export function activeHiddenMissionProjectIds(projects, prefs) {
-  return prefs?.hidePersonal ? hiddenMissionProjectIds(projects, prefs) : new Set();
+  return prefs?.hidePersonal === true ? hiddenMissionProjectIds(projects, prefs) : new Set();
 }
 
+/**
+ * @param {ReadonlyArray<WorkspaceProject>} projects
+ * @param {WorkspacePrefs | null | undefined} prefs
+ * @param {string} projectId
+ * @returns {{ hidden: boolean; hidePersonal: boolean; hiddenProjects: string[] }}
+ */
 export function toggleHiddenMissionProject(projects, prefs, projectId) {
   const cur = activeHiddenMissionProjectIds(projects, prefs);
   const hidden = !cur.has(projectId);
-  if (hidden) cur.add(projectId);
-  else cur.delete(projectId);
+  if (hidden) {
+    cur.add(projectId);
+  } else {
+    cur.delete(projectId);
+  }
   return { hidden, hidePersonal: cur.size > 0, hiddenProjects: [...cur] };
 }
 
+/**
+ * @param {Record<string, unknown>} ui
+ * @param {string} key
+ * @param {ReadonlyArray<string>} validValues
+ * @returns {string}
+ */
 export function resolveActiveFilter(ui, key, validValues) {
-  const cur = ui[key] || '';
-  if (!cur) return '';
-  if (validValues.includes(cur)) return cur;
+  const raw = ui[key];
+  const cur = typeof raw === 'string' ? raw : '';
+  if (cur.length === 0) {
+    return '';
+  }
+  if (validValues.includes(cur)) {
+    return cur;
+  }
   ui[key] = '';
   return '';
 }
 
+/**
+ * @param {ReadonlyArray<WorkspaceTask>} tasks
+ * @returns {WorkspaceTask[]}
+ */
 export const latestShipped = tasks => tasks.filter(t => t.status === 'done').sort((a, b) => completedTime(b) - completedTime(a));
 
+/**
+ * @param {ReadonlyArray<WorkspaceTask>} sortedTasks
+ * @param {string} status
+ * @param {string} [sort]
+ * @returns {WorkspaceTask[]}
+ */
 export function boardColumn(sortedTasks, status, sort = 'manual') {
   const column = sortedTasks.filter(t => t.status === status);
   return status === 'done' && (sort === 'manual' || sort === 'priority') ? column.sort((a, b) => completedTime(b) - completedTime(a)) : column;
 }
 
+/**
+ * @param {WorkspaceData} data
+ * @returns {Map<string, { project: WorkspaceProject; open: number; claimed: boolean }>}
+ */
 export function projectWork(data) {
   const work = new Map(visibleProjectsOf(data).map(p => [p.id, { project: p, open: 0, claimed: false }]));
   for (const t of data.tasks) {
     const w = work.get(t.project);
-    if (!w || t.archived) continue;
-    if (!isClosedStatus(t.status)) w.open++;
-    if (isClaimActive(t)) w.claimed = true;
+    if (!w || t.archived === true) {
+      continue;
+    }
+    if (!isClosedStatus(t.status)) {
+      w.open++;
+    }
+    if (isClaimActive(t)) {
+      w.claimed = true;
+    }
   }
   return work;
 }
 
+/**
+ * @param {WorkspaceData} data
+ * @param {boolean | WorkspacePrefs | null} [prefsOrHide]
+ * @param {number} [now]
+ * @returns {{ active: WorkspaceTask[]; needs: WorkspaceNotif[]; ready: WorkspaceTask[]; shipped: WorkspaceTask[]; byId: Map<string, WorkspaceTask> }}
+ */
 export function missionLanes(data, prefsOrHide = false, now = Date.now()) {
-  const prefs = typeof prefsOrHide === 'boolean' ? { hidePersonal: prefsOrHide } : prefsOrHide || {};
+  /** @type {WorkspacePrefs} */
+  const prefs = typeof prefsOrHide === 'boolean' ? { hidePersonal: prefsOrHide } : (prefsOrHide ?? {});
   const visible = visibleProjectsOf(data);
   const hidden = activeHiddenMissionProjectIds(visible, prefs);
   const projects = new Set(visible.filter(p => !hidden.has(p.id)).map(p => p.id));
-  const tasks = data.tasks.filter(t => projects.has(t.project) && !t.archived);
+  const tasks = data.tasks.filter(t => projects.has(t.project) && t.archived !== true);
   const byId = new Map(tasks.map(t => [t.id, t]));
-  const needs = queryInbox(data, { type: 'blocker,mention', unread: true }).filter(n => (n.task ? byId.has(n.task) : !n.project || projects.has(n.project)));
-  const ready = tasks.filter(t => isTaskReady(data, t, now)).sort((a, b) => (PR[b.priority]?.w || 0) - (PR[a.priority]?.w || 0) || b.updated - a.updated);
-  const active = tasks.filter(t => ['progress', 'review'].includes(t.status) || isClaimActive(t, now)).sort((a, b) => b.updated - a.updated);
+  const needs = queryInbox(data, { type: 'blocker,mention', unread: true }).filter(n => {
+    if (typeof n.task === 'string' && n.task.length > 0) {
+      return byId.has(n.task);
+    }
+    return typeof n.project !== 'string' || n.project.length === 0 || projects.has(n.project);
+  });
+  const ready = tasks
+    .filter(t => isTaskReady(data, t, now))
+    .sort((a, b) => {
+      const prioDiff = (PR[b.priority ?? '']?.w ?? 0) - (PR[a.priority ?? '']?.w ?? 0);
+      return prioDiff !== 0 ? prioDiff : (b.updated ?? 0) - (a.updated ?? 0);
+    });
+  const active = tasks.filter(t => ['progress', 'review'].includes(t.status) || isClaimActive(t, now)).sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
   const shipped = latestShipped(tasks);
   return { active, needs, ready, shipped, byId };
 }
 
+/**
+ * @param {NeedsInboxControllerOptions} options
+ */
 export function createNeedsInboxController({ getData, getRev, getRoute, isEnabled, fetchOlder, patchRead, onUpdate }) {
-  let revision,
-    failedAtRev,
-    loading = false,
-    older = [];
-  const partialInbox = () => Boolean(isEnabled()) && getData().unreadInboxCount > getData().notifs.filter(n => !n.read).length;
+  /** @type {number | undefined} */
+  let revision;
+  /** @type {number | undefined} */
+  let failedAtRev;
+  let loading = false;
+  /** @type {WorkspaceNotif[]} */
+  let older = [];
+  const partialInbox = () => isEnabled() && (getData().unreadInboxCount ?? 0) > getData().notifs.filter(n => n.read !== true).length;
   return {
     partialInbox,
+    /** @returns {WorkspaceData} */
     needsInboxData() {
       const data = getData();
-      if (!partialInbox()) return data;
+      if (!partialInbox()) {
+        return data;
+      }
       const recent = new Set(data.notifs.map(n => n.id));
       return { ...data, notifs: [...data.notifs, ...older.filter(n => !recent.has(n.id))] };
     },
+    /** @returns {string} */
     inboxCoverage() {
-      if (!partialInbox()) return '';
-      if (failedAtRev === getRev()) return 'Showing recent inbox items';
+      if (!partialInbox()) {
+        return '';
+      }
+      if (failedAtRev === getRev()) {
+        return 'Showing recent inbox items';
+      }
       return revision !== getRev() || loading ? 'Checking older inbox items…' : '';
     },
+    /** @returns {Promise<void>} */
     async load() {
       if (getRoute() !== 'home') {
         failedAtRev = undefined;
         return;
       }
       const targetRev = getRev();
-      if (!partialInbox() || loading || revision === targetRev || failedAtRev === targetRev) return;
+      if (!partialInbox() || loading || revision === targetRev || failedAtRev === targetRev) {
+        return;
+      }
       loading = true;
       try {
         older = await fetchOlder();
@@ -102,13 +223,19 @@ export function createNeedsInboxController({ getData, getRev, getRoute, isEnable
         failedAtRev = targetRev;
       } finally {
         loading = false;
-        if (getRoute() === 'home') onUpdate?.();
+        if (getRoute() === 'home') {
+          await onUpdate?.();
+        }
       }
     },
+    /**
+     * @param {string} id
+     * @returns {Promise<void>}
+     */
     async dismissOlder(id) {
       await patchRead(id);
       older = older.filter(n => n.id !== id);
-      onUpdate?.();
+      await onUpdate?.();
     },
   };
 }

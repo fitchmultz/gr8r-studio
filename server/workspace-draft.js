@@ -1,56 +1,199 @@
+/**
+ * @typedef {{
+ *   base: object;
+ *   copy: object;
+ *   shared: object;
+ * }} DraftRow
+ */
+
+/**
+ * @param {unknown} value
+ * @returns {value is object}
+ */
+function isObjectValue(value) {
+  return value !== null && typeof value === 'object';
+}
+
+/**
+ * @param {object} obj
+ * @param {PropertyKey} key
+ * @returns {unknown}
+ */
+function readProp(obj, key) {
+  if (!Object.hasOwn(obj, key)) {
+    return;
+  }
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc?.value;
+}
+
+/**
+ * @param {object} obj
+ * @param {PropertyKey} key
+ * @param {unknown} value
+ * @returns {void}
+ */
+function writeProp(obj, key, value) {
+  Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true });
+}
+
+/**
+ * @param {object | undefined} base
+ * @param {object} copy
+ * @param {object | undefined} shared
+ * @param {string[]} keys
+ * @returns {boolean}
+ */
+function hasShapeChange(base, copy, shared, keys) {
+  if (!base || shared !== base) {
+    return true;
+  }
+  if (Array.isArray(base)) {
+    return Array.isArray(copy) ? copy.length !== base.length : true;
+  }
+  const originalKeys = Object.keys(base);
+  return keys.length !== originalKeys.length || keys.some((k, i) => k !== originalKeys[i]);
+}
+
+/**
+ * @template {object} T
+ * @param {T} base
+ * @returns {T}
+ */
+function shallowClone(base) {
+  if (Array.isArray(base)) {
+    return Object.assign([], base);
+  }
+  return { ...base };
+}
+
+/**
+ * Every entry in `drafts` maps a draft proxy of type `U` to its `{ base: U, copy: U }`.
+ * @template U
+ * @param {WeakMap<object, DraftRow>} drafts
+ * @param {U} value
+ * @param {unknown} candidate
+ * @returns {candidate is U}
+ */
+function isUnwrappedDraft(drafts, value, candidate) {
+  if (!isObjectValue(value)) {
+    return false;
+  }
+  const row = drafts.get(value);
+  return row !== undefined && (candidate === row.copy || candidate === row.base);
+}
+
 // Workspace snapshots are trees of JSON records and arrays. Give the domain
 // mutable, shallow copies on demand, including nested lists and records.
 // Never put a proxy in the committed snapshot or in a batch response.
+/**
+ * @template {object} T
+ * @template R
+ * @param {T} state
+ * @param {(draft: T) => R} edit
+ * @returns {{ state: T; result: R }}
+ */
 export function editWorkspace(state, edit) {
+  /** @type {WeakMap<object, DraftRow>} */
   const drafts = new WeakMap();
-  function draft(base) {
-    const copy = Array.isArray(base) ? base.slice() : { ...base };
+
+  /**
+   * @template {object} U
+   * @param {U} base
+   * @returns {{ proxy: U; copy: U; row: DraftRow }}
+   */
+  function createDraft(base) {
+    const copy = shallowClone(base);
+    /** @type {DraftRow} */
     const row = { base, copy, shared: base };
     const proxy = new Proxy(copy, {
       get(target, key) {
         // Native unshift through a proxy would read and draft every historical
         // feed row. Shift the borrowed slots alongside the shallow copy instead.
-        if (key === 'unshift' && Array.isArray(target))
+        if (key === 'unshift' && Array.isArray(target) && Array.isArray(row.shared)) {
+          /** @param {...unknown} items */
           return (...items) => {
-            row.shared = new Array(items.length).concat(row.shared);
+            /** @type {unknown[]} */
+            const holes = [];
+            holes.length = items.length;
+            row.shared = holes.concat(row.shared);
             return target.unshift(...items);
           };
-        const value = target[key];
-        if (value && typeof value === 'object' && Object.hasOwn(target, key) && value === row.shared[key]) {
-          return (target[key] = draft(value));
         }
-        return value;
+        const value = readProp(target, key);
+        if (isObjectValue(value) && value === readProp(row.shared, key)) {
+          const nested = createDraft(value).proxy;
+          writeProp(target, key, nested);
+          return nested;
+        }
+        if (Object.hasOwn(target, key)) {
+          return value;
+        }
+        return /** @type {unknown} */ (Reflect.get(target, key, target));
       },
     });
     drafts.set(proxy, row);
-    return proxy;
+    return { proxy, copy, row };
   }
 
   // Reads alone don't change identity. Also resolve drafts that were moved
   // into a new array (filter, reorder) or returned in a response object.
+  /** @type {WeakMap<object, object>} */
   const resolved = new WeakMap();
-  function finish(value) {
-    if (!value || typeof value !== 'object') return value;
-    if (resolved.has(value)) return resolved.get(value);
-    const { base, copy, shared } = drafts.get(value) ?? { copy: value };
-    const keys = Object.keys(copy);
-    const originalKeys = base && !Array.isArray(base) ? Object.keys(base) : null;
-    let changed =
-      !base ||
-      shared !== base ||
-      (originalKeys ? keys.length !== originalKeys.length || keys.some((k, i) => k !== originalKeys[i]) : copy.length !== base.length);
+
+  /**
+   * @param {object} copy
+   * @param {object | undefined} base
+   * @param {object | undefined} shared
+   * @param {string[]} keys
+   * @returns {boolean}
+   */
+  function finalizeChildren(copy, base, shared, keys) {
+    let changed = hasShapeChange(base, copy, shared, keys);
     for (const key of keys) {
-      if (shared && copy[key] === shared[key] && Object.hasOwn(shared, key)) continue;
-      const child = finish(copy[key]);
-      if (child !== copy[key]) copy[key] = child;
-      if (!base || copy[key] !== base[key] || !Object.hasOwn(base, key)) changed = true;
+      const current = readProp(copy, key);
+      if (shared && current === readProp(shared, key) && Object.hasOwn(shared, key)) {
+        continue;
+      }
+      const child = finish(current);
+      if (child !== current) {
+        writeProp(copy, key, child);
+      }
+      if (!base || child !== readProp(base, key) || !Object.hasOwn(base, key)) {
+        changed = true;
+      }
     }
-    const result = changed ? copy : base;
-    resolved.set(value, result);
-    return result;
+    return changed;
   }
 
-  const workspace = draft(state);
-  const result = edit(workspace);
-  return { state: finish(workspace), result: finish(result) };
+  /**
+   * @param {unknown} value
+   * @returns {unknown}
+   */
+  function finish(value) {
+    if (!isObjectValue(value)) {
+      return value;
+    }
+    const cached = resolved.get(value);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const row = drafts.get(value);
+    const base = row?.base;
+    const copy = row ? row.copy : value;
+    const shared = row?.shared;
+    const changed = finalizeChildren(copy, base, shared, Object.keys(copy));
+    const out = changed || !base ? copy : base;
+    resolved.set(value, out);
+    return out;
+  }
+
+  const root = createDraft(state);
+  const rawResult = edit(root.proxy);
+  const rootChanged = finalizeChildren(root.copy, state, root.row.shared, Object.keys(root.copy));
+  const nextState = rootChanged ? root.copy : state;
+  resolved.set(root.proxy, nextState);
+  const unwrapped = finish(rawResult);
+  const nextResult = isUnwrappedDraft(drafts, rawResult, unwrapped) ? unwrapped : rawResult;
+  return { state: nextState, result: nextResult };
 }

@@ -4,49 +4,100 @@ import test from 'node:test';
 import { createDefaultState } from '../../src/core/domain.js';
 import { adoptSyncedState } from '../../src/core/store.js';
 
+/** @returns {string} */
+function requestUrl(/** @type {string | URL | Request} */ input) {
+  if (typeof input === 'string') {
+    return input;
+  }
+  if (input instanceof URL) {
+    return input.href;
+  }
+  return input.url;
+}
+
 // Supply Vite's build-time inputs and skip DOM rendering so Mission Control's
 // inbox loader runs against the real store and needs-inbox modules.
-globalThis.document = {
-  querySelectorAll: () => [],
-  querySelector: () => ({ appendChild() {} }),
-  createElement: () => ({ setAttribute() {}, querySelector: () => ({}) }),
+Object.defineProperty(globalThis, 'document', {
+  configurable: true,
+  writable: true,
+  value: {
+    querySelectorAll: () => [],
+    querySelector: () => ({ appendChild() {} }),
+    createElement: () => ({ setAttribute() {}, querySelector: () => ({}) }),
+  },
+});
+Object.defineProperty(globalThis, 'location', {
+  configurable: true,
+  writable: true,
+  value: { hash: '' },
+});
+/** @type {Storage} */
+const fakeStorage = {
+  length: 0,
+  clear() {},
+  getItem: () => 'test-token',
+  key: () => null,
+  removeItem() {},
+  setItem() {},
 };
-globalThis.location = { hash: '' };
-globalThis.localStorage = { getItem: () => 'test-token' };
+globalThis.localStorage = fakeStorage;
 const hooks = registerHooks({
   load(url, ctx, next) {
+    /** @param {string} source */
     const stub = source => ({ format: 'module', shortCircuit: true, source });
-    if (url === 'virtual:icons') return stub('export const ICONS = {};');
-    if (url.endsWith('/shell/render.js')) return stub('export function render() {}');
+    if (url === 'virtual:icons') {
+      return stub('export const ICONS = {};');
+    }
+    if (url.endsWith('/shell/render.js')) {
+      return stub('export function render() {}');
+    }
     const loaded = next(url, ctx);
-    if (url.endsWith('/features/workspace-api.js')) return stub(`import.meta.env = { VITE_SYNC_URL: '/api' };\n${loaded.source}`);
+    if (url.endsWith('/features/workspace-api.js')) {
+      const source = typeof loaded.source === 'string' ? loaded.source : new TextDecoder().decode(loaded.source);
+      return stub(`import.meta.env = { VITE_SYNC_URL: '/api' };\n${source}`);
+    }
     return loaded;
   },
 });
 const { loadNeedsInbox, needsInboxData } = await import('../../src/features/needs-inbox.js');
 hooks.deregister();
 
-test('Mission Control pages through older unread blockers', async t => {
+await test('Mission Control pages through older unread blockers', async t => {
   const state = createDefaultState();
   state.data.notifs = [];
   state.data.unreadInboxCount = 201;
   adoptSyncedState(5, state);
   const notifications = Array.from({ length: 201 }, (_, i) => ({ id: `n${i}`, type: 'blocker', read: false }));
+  /** @type {number[]} */
   const offsets = [];
-  t.mock.method(globalThis, 'fetch', async path => {
-    if (path === '/api/config') return Response.json({ token: 'test-token' });
-    const params = new URL(path, 'http://localhost').searchParams;
+  t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path) => {
+    const url = requestUrl(path);
+    if (url === '/api/config') {
+      return Response.json({ token: 'test-token' });
+    }
+    const params = new URL(url, 'http://localhost').searchParams;
     assert.equal(params.get('type'), 'blocker,mention');
     assert.equal(params.get('unread'), 'true');
     const offset = Number(params.get('offset'));
     offsets.push(offset);
-    if (offsets.length === 1) return Response.json({ total: notifications.length, rev: 4, inboxRev: 2, notifications: [{ id: 'outdated' }] });
+    if (offsets.length === 1) {
+      return Response.json({ total: notifications.length, rev: 4, inboxRev: 2, notifications: [{ id: 'outdated' }] });
+    }
     return Response.json({ total: notifications.length, rev: 5, inboxRev: 5, notifications: notifications.slice(offset, offset + 200) });
   });
   await loadNeedsInbox();
   assert.deepEqual(offsets, [0, 1, 0, 200]);
+  /** @type {unknown} */
+  const inbox = needsInboxData();
+  assert.ok(inbox !== null && typeof inbox === 'object' && 'notifs' in inbox && Array.isArray(inbox.notifs));
+  const ids = inbox.notifs.map(
+    /** @param {unknown} n */ n => {
+      assert.ok(n !== null && typeof n === 'object' && 'id' in n && typeof n.id === 'string');
+      return n.id;
+    },
+  );
   assert.deepEqual(
-    needsInboxData().notifs.map(n => n.id),
+    ids,
     notifications.map(n => n.id),
   );
 });

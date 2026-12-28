@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { numeric, parse, record, required, rows, string } from './json-helpers.js';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -11,13 +13,22 @@ import { Gr8rClient, resolveSessionNameFromFile, runCli, writeUserConfig } from 
 import { Gr8rTransports } from '../../cli/transports.js';
 import { startServer } from '../server.js';
 
+/** @param {http.Server} server */
+async function listen(server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address !== null && typeof address === 'object');
+  return `http://127.0.0.1:${String(address.port)}`;
+}
+
 async function startHttpProxy() {
   let hits = 0;
   const proxy = http.createServer((req, res) => {
     hits += 1;
-    const u = new URL(req.url);
+    const u = new URL(required(req.url));
     const up = http.request(u, { method: req.method, headers: req.headers }, upRes => {
-      res.writeHead(upRes.statusCode, upRes.headers);
+      res.writeHead(required(upRes.statusCode), upRes.headers);
       upRes.pipe(res);
     });
     up.on('error', () => res.writeHead(502).end());
@@ -25,56 +36,63 @@ async function startHttpProxy() {
   });
   proxy.on('connect', (req, clientSocket, head) => {
     hits += 1;
-    const [host, portStr] = req.url.split(':');
-    const upstream = net.connect(Number(portStr), host, () => {
+    const [host, portStr] = required(req.url).split(':');
+    const upstream = net.connect(Number(portStr), required(host), () => {
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-      if (head?.length) upstream.write(head);
+      if (head.length > 0) {
+        upstream.write(head);
+      }
       upstream.pipe(clientSocket);
       clientSocket.pipe(upstream);
     });
     upstream.on('error', () => clientSocket.destroy());
     clientSocket.on('error', () => upstream.destroy());
   });
-  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  const proxyUrl = await listen(proxy);
   return {
-    url: `http://127.0.0.1:${proxy.address().port}`,
+    url: proxyUrl,
     get hits() {
       return hits;
     },
     close: () => {
       proxy.closeAllConnections();
-      return new Promise(resolve => proxy.close(resolve));
+      return proxy[Symbol.asyncDispose]();
     },
   };
 }
 
+/** @param {import('node:test').TestContext} t @param {http.RequestListener} handler */
 async function startEndpoint(t, handler) {
   const server = http.createServer(handler);
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const serverUrl = await listen(server);
   const transports = new Gr8rTransports();
   t.after(() => {
     transports.destroy();
     server.closeAllConnections();
-    return new Promise(resolve => server.close(resolve));
+    return server[Symbol.asyncDispose]();
   });
-  return { url: `http://127.0.0.1:${server.address().port}`, env: { GR8R_CONFIG: '/dev/null' }, transports };
+  return { url: serverUrl, env: { GR8R_CONFIG: '/dev/null' }, transports };
 }
 
-test('task views overlap, retain argument order and stop at the first error without waiting for later keys', { timeout: 5000 }, async t => {
+await test('task views overlap, retain argument order and stop at the first error without waiting for later keys', { timeout: 5000 }, async t => {
+  /** @type {Map<string, http.ServerResponse>} */
   const pending = new Map();
+  /** @type {PromiseWithResolvers<void>} */
   const disconnected = Promise.withResolvers();
   const options = await startEndpoint(t, (req, res) => {
-    const key = req.url.split('/').at(-1);
-    pending.set(key, res);
-    if (key === 'hang') res.on('close', disconnected.resolve);
+    const key = required(req.url).split('/').at(-1);
+    pending.set(required(key), res);
+    if (key === 'hang') {
+      res.on('close', disconnected.resolve);
+    }
     if (pending.has('a') && pending.has('b')) {
-      pending.get('b').end('{"rev":2}');
-      pending.get('a').end('{"rev":1}');
+      required(pending.get('b')).end('{"rev":2}');
+      required(pending.get('a')).end('{"rev":1}');
       pending.clear();
     }
     if (pending.has('first') && pending.has('second') && pending.has('hang')) {
-      pending.get('second').writeHead(404).end('{"error":"second"}');
-      pending.get('first').writeHead(404).end('{"error":"first"}');
+      required(pending.get('second')).writeHead(404).end('{"error":"second"}');
+      required(pending.get('first')).writeHead(404).end('{"error":"first"}');
     }
   });
   using client = new Gr8rClient({ ...options, token: 'test' });
@@ -83,17 +101,24 @@ test('task views overlap, retain argument order and stop at the first error with
   await disconnected.promise;
 });
 
-test('clients share a connection and bootstrap per route, preserving agent and explicit token isolation', async t => {
+await test('clients share a connection and bootstrap per route, preserving agent and explicit token isolation', async t => {
+  /** @type {unknown[][]} */
   const seen = [];
+  /** @type {Set<net.Socket>} */
   const sockets = new Set();
   let configs = 0;
+  /** @type {http.RequestListener} */
   const handler = (req, res) => {
     sockets.add(req.socket);
-    if (req.url.endsWith('/api/config')) return res.end(JSON.stringify({ token: `auto-${++configs}` }));
+    if (required(req.url).endsWith('/api/config')) {
+      res.end(JSON.stringify({ token: `auto-${String(++configs)}` }));
+      return;
+    }
     seen.push([req.headers.authorization, req.headers['x-gr8r-agent']]);
     res.end('{}');
   };
   const options = await startEndpoint(t, handler);
+  /** @param {ConstructorParameters<typeof Gr8rClient>[0]} overrides */
   const get = async overrides => {
     using client = new Gr8rClient({ ...options, ...overrides });
     await client.request('GET', '/workspace');
@@ -118,10 +143,10 @@ test('clients share a connection and bootstrap per route, preserving agent and e
   ]);
 });
 
-test('default clients dispose their own sockets and bootstrap tokens independently', async t => {
+await test('default clients dispose their own sockets and bootstrap tokens independently', async t => {
   let bootstraps = 0;
   const { url, env } = await startEndpoint(t, (req, res) => {
-    res.end(req.url.endsWith('/config') ? JSON.stringify({ token: `token-${++bootstraps}` }) : '{}');
+    res.end(required(req.url).endsWith('/config') ? JSON.stringify({ token: `token-${String(++bootstraps)}` }) : '{}');
   });
   const first = new Gr8rClient({ url, env });
   const second = new Gr8rClient({ url, env });
@@ -132,6 +157,8 @@ test('default clients dispose their own sockets and bootstrap tokens independent
   const { agent, tokens } = first.transport;
   const [socket] = Object.values(agent.freeSockets).flat();
   const [other] = Object.values(second.transport.agent.freeSockets).flat();
+  assert.ok(socket);
+  assert.ok(other);
   first.destroy();
   assert.equal(socket.destroyed, true);
   assert.equal(tokens.size, 0);
@@ -142,11 +169,12 @@ test('default clients dispose their own sockets and bootstrap tokens independent
   assert.equal(other.destroyed, true);
 });
 
-test('concurrent Tailscale callers switch routes together and only cache bootstrap on the proxy', async t => {
+await test('concurrent Tailscale callers switch routes together and only cache bootstrap on the proxy', async t => {
+  /** @type {unknown[]} */
   const requests = [];
   const proxy = await startEndpoint(t, (req, res) => {
     requests.push([req.url, req.headers.authorization]);
-    res.end(req.url.endsWith('/config') ? '{"token":"proxy-only"}' : '{"ok":true}');
+    res.end(required(req.url).endsWith('/config') ? '{"token":"proxy-only"}' : '{"ok":true}');
   });
   const url = 'http://workspace.test.ts.net';
   const options = { url, env: proxy.env, transports: proxy.transports };
@@ -157,15 +185,16 @@ test('concurrent Tailscale callers switch routes together and only cache bootstr
   const proxied = new Gr8rClient({ ...options, proxy: 'http://127.0.0.1:1055' }).transport;
   const connect = net.connect;
   const port = Number(new URL(proxy.url).port);
-  const directAttempts = t.mock.method(direct.agent, 'createConnection', (_, callback) => {
+  const directAttempts = t.mock.method(direct.agent, 'createConnection', (/** @type {unknown} */ _, /** @type {(err: Error) => void} */ callback) => {
     queueMicrotask(() => callback(Object.assign(new Error('no direct route'), { code: 'ENOTFOUND' })));
   });
   // Redirect the local Tailscale port probe and HTTP proxy connections to our ephemeral listener.
-  t.mock.method(net, 'connect', opts => {
+  t.mock.method(net, 'connect', (/** @type {net.TcpNetConnectOpts} */ opts) => {
     assert.equal(opts.port, 1055);
     return connect({ ...opts, port });
   });
   t.mock.method(proxied.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
+  /** @param {Gr8rClient} c */
   const get = c => c.request('GET', '/workspace');
   await Promise.all([get(first), get(second)]);
   const later = client();
@@ -175,46 +204,53 @@ test('concurrent Tailscale callers switch routes together and only cache bootstr
   assert.equal(first.transport, proxied);
   assert.equal(first.transport, second.transport);
   assert.equal(later.transport, first.transport);
-  assert.equal(first.transport.tokens.get('').token, 'proxy-only');
-  assert.deepEqual(requests, [[`${url}/api/config`, undefined], ...Array(3).fill([`${url}/api/workspace`, 'Bearer proxy-only'])]);
+  assert.equal(required(first.transport.tokens.get('')).token, 'proxy-only');
+  assert.deepEqual(requests, [[`${url}/api/config`, undefined], ...Array.from({ length: 3 }, () => [`${url}/api/workspace`, 'Bearer proxy-only'])]);
 
   // Once direct connectivity recovers, a fresh client uses direct immediately without proxy pinning.
   t.mock.method(direct.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
   const recovered = client();
   assert.equal(recovered.transport, direct);
   await get(recovered);
-  assert.equal(direct.tokens.get('').token, 'proxy-only');
+  assert.equal(required(direct.tokens.get('')).token, 'proxy-only');
 });
 
-test('task views share one proxy probe and retry late direct failures on the selected route', { timeout: 5000 }, async t => {
+await test('task views share one proxy probe and retry late direct failures on the selected route', { timeout: 5000 }, async t => {
+  /** @type {PromiseWithResolvers<void>} */
   const switched = Promise.withResolvers();
   const proxy = await startEndpoint(t, (req, res) => {
     switched.resolve();
-    res.end(JSON.stringify({ key: req.url.split('/').at(-1) }));
+    res.end(JSON.stringify({ key: required(req.url).split('/').at(-1) }));
   });
   const options = { ...proxy, url: 'http://workspace.test.ts.net', token: 'explicit' };
   using client = new Gr8rClient(options);
   using proxied = new Gr8rClient({ ...options, proxy: 'http://127.0.0.1:1055' });
   const connect = net.connect;
   const port = Number(new URL(proxy.url).port);
-  const probes = t.mock.method(net, 'connect', opts => {
+  const probes = t.mock.method(net, 'connect', (/** @type {net.TcpNetConnectOpts} */ opts) => {
     assert.equal(opts.port, 1055);
     return connect({ ...opts, port });
   });
   t.mock.method(proxied.transport.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
   let attempts = 0;
-  t.mock.method(client.transport.agent, 'createConnection', (_, callback) => {
+  /** @type {Promise<void> | undefined} */
+  let lateFailure;
+  t.mock.method(client.transport.agent, 'createConnection', (/** @type {unknown} */ _, /** @type {(err: Error) => void} */ callback) => {
     const fail = () => callback(Object.assign(new Error('no direct route'), { code: 'ENOTFOUND' }));
-    if (++attempts === 3) switched.promise.then(fail);
-    else queueMicrotask(fail);
+    if (++attempts === 3) {
+      lateFailure = switched.promise.then(fail);
+    } else {
+      queueMicrotask(fail);
+    }
   });
   const views = await Promise.all([client.taskViews(['a', 'b']), client.taskViews(['c'])]);
+  await required(lateFailure);
   assert.deepEqual(views, [[{ key: 'a' }, { key: 'b' }], [{ key: 'c' }]]);
   assert.equal(attempts, 3);
   assert.equal(probes.mock.callCount(), 1);
 });
 
-test('concurrent clients refresh once on rotation, including blobs, and stop after a second rejection', async t => {
+await test('concurrent clients refresh once on rotation, including blobs, and stop after a second rejection', async t => {
   let token = 'first';
   let status = 401;
   let configs = 0;
@@ -222,10 +258,14 @@ test('concurrent clients refresh once on rotation, including blobs, and stop aft
   const options = await startEndpoint(t, (req, res) => {
     if (req.url === '/api/config') {
       configs++;
-      return res.end(JSON.stringify({ token }));
+      res.end(JSON.stringify({ token }));
+      return;
     }
     attempts++;
-    if (req.headers.authorization !== `Bearer ${token}` || req.url === '/api/deny') return res.writeHead(status).end();
+    if (req.headers.authorization !== `Bearer ${token}` || req.url === '/api/deny') {
+      res.writeHead(status).end();
+      return;
+    }
     res.end('{"ok":true}');
   });
   const client = () => new Gr8rClient(options);
@@ -248,11 +288,17 @@ test('concurrent clients refresh once on rotation, including blobs, and stop aft
   assert.equal(configs, 5);
 });
 
-test('a failed refresh does not permanently suppress an explicit token on routes without bootstrap', async t => {
+await test('a failed refresh does not permanently suppress an explicit token on routes without bootstrap', async t => {
   let ready = false;
   const options = await startEndpoint(t, (req, res) => {
-    if (req.url === '/api/config') return res.end('{"authRequired":true}');
-    if (!ready || req.headers.authorization !== 'Bearer manual') return res.writeHead(401).end();
+    if (req.url === '/api/config') {
+      res.end('{"authRequired":true}');
+      return;
+    }
+    if (!ready || req.headers.authorization !== 'Bearer manual') {
+      res.writeHead(401).end();
+      return;
+    }
     res.end('{"ok":true}');
   });
   const get = () => new Gr8rClient({ ...options, token: 'manual' }).request('GET', '/workspace');
@@ -261,17 +307,25 @@ test('a failed refresh does not permanently suppress an explicit token on routes
   assert.deepEqual(await get(), { ok: true });
 });
 
-test('a late auth rejection cannot invalidate a newer bootstrap that returned the same token', async t => {
+await test('a late auth rejection cannot invalidate a newer bootstrap that returned the same token', async t => {
+  /** @type {PromiseWithResolvers<http.ServerResponse>} */
   const delayed = Promise.withResolvers();
   let configs = 0;
   let reads = 0;
   const options = await startEndpoint(t, (req, res) => {
     if (req.url === '/api/config') {
       configs++;
-      return res.end('{"token":"same"}');
+      res.end('{"token":"same"}');
+      return;
     }
-    if (++reads === 1) return delayed.resolve(res);
-    if (reads === 2) return res.writeHead(401).end();
+    if (++reads === 1) {
+      delayed.resolve(res);
+      return;
+    }
+    if (reads === 2) {
+      res.writeHead(401).end();
+      return;
+    }
     res.end('{}');
   });
   const get = () => new Gr8rClient(options).request('GET', '/workspace');
@@ -284,18 +338,21 @@ test('a late auth rejection cannot invalidate a newer bootstrap that returned th
   assert.equal(configs, 2);
 });
 
-test('cancelling a bootstrap waiter leaves its peers running; a failed write is never replayed', { timeout: 5000 }, async t => {
+await test('cancelling a bootstrap waiter leaves its peers running; a failed write is never replayed', { timeout: 5000 }, async t => {
+  /** @type {PromiseWithResolvers<http.ServerResponse>} */
   const config = Promise.withResolvers();
   let configs = 0;
   let writes = 0;
   const options = await startEndpoint(t, (req, res) => {
     if (req.url === '/api/config') {
       configs++;
-      return config.resolve(res);
+      config.resolve(res);
+      return;
     }
     if (req.method === 'POST') {
       writes++;
-      return req.socket.destroy();
+      req.socket.destroy();
+      return;
     }
     res.end('{"ok":true}');
   });
@@ -312,13 +369,21 @@ test('cancelling a bootstrap waiter leaves its peers running; a failed write is 
   assert.equal(writes, 1);
 });
 
-test('cancelling the last waiter closes bootstrap and allows a new request', { timeout: 5000 }, async t => {
+await test('cancelling the last waiter closes bootstrap and allows a new request', { timeout: 5000 }, async t => {
+  /** @type {PromiseWithResolvers<void>} */
   const started = Promise.withResolvers();
+  /** @type {PromiseWithResolvers<void>} */
   const closed = Promise.withResolvers();
   let configs = 0;
   const options = await startEndpoint(t, (req, res) => {
-    if (req.url !== '/api/config') return res.end('{}');
-    if (++configs > 1) return res.end('{"token":"next"}');
+    if (req.url !== '/api/config') {
+      res.end('{}');
+      return;
+    }
+    if (++configs > 1) {
+      res.end('{"token":"next"}');
+      return;
+    }
     res.once('close', closed.resolve);
     started.resolve();
   });
@@ -332,23 +397,28 @@ test('cancelling the last waiter closes bootstrap and allows a new request', { t
   assert.equal(configs, 2);
 });
 
-async function invoke(args, { env, stdin = '', readStdin = () => stdin } = {}) {
+/** @typedef {{env?: NodeJS.ProcessEnv, stdin?: string, readStdin?: () => Promise<string>}} Invocation */
+/** @param {string[]} args @param {Invocation} [options] */
+async function invoke(args, { env, stdin = '', readStdin = () => Promise.resolve(stdin) } = {}) {
+  /** @type {string[]} */
   const out = [];
+  /** @type {string[]} */
   const err = [];
   const code = await runCli(args, {
-    env,
+    ...(env === undefined ? {} : { env }),
     readStdin,
-    stdout: s => out.push(s),
-    stderr: s => err.push(s),
+    stdout: (/** @type {string} */ s) => out.push(s),
+    stderr: (/** @type {string} */ s) => err.push(s),
   });
   return { code, stdout: out.join('\n'), stderr: err.join('\n') };
 }
 
-test('corrupt config is reported without overwriting it or exposing its contents', async t => {
+await test('corrupt config is reported without overwriting it or exposing its contents', async t => {
   const { env } = await startCliWorkspace(t);
   const broken = '{"token":"private"';
   fs.writeFileSync(env.GR8R_CONFIG, broken);
   await assert.rejects(invoke(['config', 'set', '--proxy', 'direct'], { env }), err => {
+    assert.ok(err instanceof Error);
     assert.match(err.message, /invalid.*JSON/i);
     assert.ok(err.message.includes(env.GR8R_CONFIG));
     assert.ok(!err.message.includes('private'));
@@ -358,41 +428,52 @@ test('corrupt config is reported without overwriting it or exposing its contents
 });
 
 for (const failure of ['write', 'rename']) {
-  test(`config ${failure} failure removes the temporary file`, t => {
+  await test(`config ${failure} failure removes the temporary file`, t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-config-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const file = path.join(dir, 'config.json');
-    if (failure === 'rename') fs.mkdirSync(file);
-    else {
+    if (failure === 'rename') {
+      fs.mkdirSync(file);
+    } else {
       fs.writeFileSync(file, '{}');
       const write = fs.writeFileSync;
-      t.mock.method(fs, 'writeFileSync', target => {
+      t.mock.method(fs, 'writeFileSync', (/** @type {fs.PathOrFileDescriptor} */ target) => {
         write(target, 'partial');
         throw new Error('disk full');
       });
     }
     assert.throws(() => writeUserConfig({ token: 'secret' }, { GR8R_CONFIG: file }));
-    if (failure === 'write') assert.equal(fs.readFileSync(file, 'utf8'), '{}');
+    if (failure === 'write') {
+      assert.equal(fs.readFileSync(file, 'utf8'), '{}');
+    }
     assert.deepEqual(fs.readdirSync(dir), ['config.json']);
   });
 }
 
-test('pr-sync rejects invalid --pr numbers before contacting the server', async t => {
+await test('pr-sync rejects invalid --pr numbers before contacting the server', async t => {
+  /** @type {unknown[]} */
   const requests = [];
-  const { url, env } = await startEndpoint(t, async (req, res) => {
+  const { url, env } = await startEndpoint(t, (req, res) => {
     let body = '';
-    for await (const chunk of req) body += chunk;
-    requests.push([req.url, JSON.parse(body).pullRequests[0].number]);
-    res.end('{}');
+    req.setEncoding('utf8').on('data', (/** @type {string} */ chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      requests.push([req.url, required(rows(parse(body).pullRequests)[0]).number]);
+      res.end('{}');
+    });
   });
+  /** @param {string} number */
   const sync = number => invoke(['--url', url, '--token', 'test', 'pr-sync', '--repo', 'owner/repo', `--pr=${number}`], { env });
-  for (const number of ['0', '000', '-1', '1.5', 'NaN', '1e3', '9007199254740993']) await assert.rejects(sync(number), /--pr.*positive integer/);
+  for (const number of ['0', '000', '-1', '1.5', 'NaN', '1e3', '9007199254740993']) {
+    await assert.rejects(sync(number), /--pr.*positive integer/);
+  }
   assert.deepEqual(requests, []);
   await sync('0042');
   assert.deepEqual(requests, [['/api/github/pull-requests', 42]]);
 });
 
-test('file download rejects unsafe remote names unless an explicit destination is supplied', async t => {
+await test('file download rejects unsafe remote names unless an explicit destination is supplied', async t => {
   const { dir, download } = await downloadFixture(t);
   for (const name of ['../escaped.txt', path.join(dir, 'absolute.txt'), 'a/b', 'a\\b', 'C:file', '', '.', '..']) {
     await assert.rejects(download(name), /filename.*--output/i);
@@ -402,56 +483,66 @@ test('file download rejects unsafe remote names unless an explicit destination i
   assert.equal(fs.readFileSync('chosen.txt', 'utf8'), 'contents');
 });
 
-test('file download stages privately, preserves regular file permissions and respects umask for new files', { skip: process.platform === 'win32' }, async t => {
-  const { download } = await downloadFixture(t);
-  const mask = process.umask(0o027);
-  t.after(() => process.umask(mask));
-  fs.writeFileSync('private.txt', 'original', { mode: 0o600 });
-  fs.writeFileSync('shared.txt', 'original');
-  fs.chmodSync('shared.txt', 0o664);
-  const write = fs.writeFileSync;
-  t.mock.method(fs, 'writeFileSync', (fd, data) => {
-    assert.equal(fs.fstatSync(fd).mode & 0o777, 0o600);
-    write(fd, data);
-  });
-  for (const [file, mode] of [
-    ['private.txt', 0o600],
-    ['shared.txt', 0o664],
-    ['new.txt', 0o640],
-  ]) {
-    await download('remote.txt', '--output', file);
-    assert.equal(fs.readFileSync(file, 'utf8'), 'contents');
-    assert.equal(fs.statSync(file).mode & 0o777, mode);
-  }
-  await download('default.txt');
-  assert.equal(fs.statSync('default.txt').mode & 0o777, 0o640);
-});
+await test(
+  'file download stages privately, preserves regular file permissions and respects umask for new files',
+  { skip: process.platform === 'win32' },
+  async t => {
+    const { download } = await downloadFixture(t);
+    const mask = process.umask(0o027);
+    t.after(() => {
+      process.umask(mask);
+    });
+    fs.writeFileSync('private.txt', 'original', { mode: 0o600 });
+    fs.writeFileSync('shared.txt', 'original');
+    fs.chmodSync('shared.txt', 0o664);
+    const write = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', (/** @type {number} */ fd, /** @type {Uint8Array} */ data) => {
+      assert.equal(fs.fstatSync(fd).mode & 0o777, 0o600);
+      write(fd, data);
+    });
+    for (const [file, mode] of /** @type {const} */ ([
+      ['private.txt', 0o600],
+      ['shared.txt', 0o664],
+      ['new.txt', 0o640],
+    ])) {
+      await download('remote.txt', '--output', file);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'contents');
+      assert.equal(fs.statSync(file).mode & 0o777, mode);
+    }
+    await download('default.txt');
+    assert.equal(fs.statSync('default.txt').mode & 0o777, 0o640);
+  },
+);
 
 for (const outcome of ['denied', 'ignored']) {
-  test(`file download keeps only owner permissions when restoring the original group is ${outcome}`, { skip: process.platform === 'win32' }, async t => {
+  await test(`file download keeps only owner permissions when restoring the original group is ${outcome}`, { skip: process.platform === 'win32' }, async t => {
     const { download } = await downloadFixture(t);
     const file = 'restricted.txt';
     fs.writeFileSync(file, 'original');
     const gid = fs.statSync(file).gid + 1;
     const lstat = fs.lstatSync;
-    t.mock.method(fs, 'lstatSync', (name, opts) => {
+    t.mock.method(fs, 'lstatSync', (/** @type {fs.PathLike} */ name, /** @type {{bigint?: false, throwIfNoEntry?: boolean}} */ opts) => {
       const stat = lstat(name, opts);
-      if (name === file) stat.gid = gid;
+      if (name === file) {
+        stat.gid = gid;
+      }
       return stat;
     });
     const chown = t.mock.method(fs, 'fchownSync', () => {
-      if (outcome === 'denied') throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+      if (outcome === 'denied') {
+        throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+      }
     });
     for (const mode of [0o640, 0o604]) {
       fs.chmodSync(file, mode);
       await download('remote.txt', '--output', file);
       assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-      assert.deepEqual(chown.mock.calls.at(-1).arguments.slice(1), [-1, gid]);
+      assert.deepEqual(required(chown.mock.calls.at(-1)).arguments.slice(1), [-1, gid]);
     }
   });
 }
 
-test('file download never overwrites by default and replaces explicit destinations atomically', async t => {
+await test('file download never overwrites by default and replaces explicit destinations atomically', async t => {
   const { download } = await downloadFixture(t);
   await download('report.txt');
   assert.equal(fs.readFileSync('report.txt', 'utf8'), 'contents');
@@ -469,12 +560,14 @@ test('file download never overwrites by default and replaces explicit destinatio
 });
 
 for (const code of ['EPERM', 'ENOTSUP', 'EXDEV']) {
-  test(`file download preserves no-overwrite behavior when hard links fail with ${code}`, async t => {
+  await test(`file download preserves no-overwrite behavior when hard links fail with ${code}`, async t => {
     const { download } = await downloadFixture(t);
     const open = fs.openSync;
-    t.mock.method(fs, 'openSync', (file, ...args) => {
-      if (file === 'report.txt') assert.ok(!fs.readdirSync('.').some(name => name.endsWith('.tmp')));
-      return open(file, ...args);
+    t.mock.method(fs, 'openSync', (/** @type {fs.PathLike} */ file, /** @type {string | number} */ flags, /** @type {fs.Mode | undefined} */ mode) => {
+      if (file === 'report.txt') {
+        assert.ok(!fs.readdirSync('.').some(name => name.endsWith('.tmp')));
+      }
+      return open(file, flags, mode);
     });
     t.mock.method(fs, 'linkSync', () => {
       throw Object.assign(new Error(code), { code });
@@ -488,26 +581,32 @@ for (const code of ['EPERM', 'ENOTSUP', 'EXDEV']) {
   });
 }
 
-for (const operation of ['writeFileSync', 'closeSync']) {
-  test(`file download removes an incomplete file on ${operation} failure without hard links`, async t => {
+for (const operation of /** @type {const} */ (['writeFileSync', 'closeSync'])) {
+  await test(`file download removes an incomplete file on ${operation} failure without hard links`, async t => {
     const { download } = await downloadFixture(t);
-    const original = fs[operation];
+    const { closeSync, writeFileSync } = fs;
+    /** @type {number | undefined} */
     let fd;
     t.mock.method(fs, 'linkSync', () => {
-      t.mock.method(fs, operation, target => {
+      t.mock.method(fs, operation, (/** @type {number} */ target) => {
         fd = target;
-        if (operation === 'closeSync') original(target);
-        else original(target, 'partial');
+        if (operation === 'closeSync') {
+          closeSync(target);
+        } else {
+          writeFileSync(target, 'partial');
+        }
         throw new Error('disk full');
       });
       throw Object.assign(new Error('no hard links'), { code: 'ENOTSUP' });
     });
     await assert.rejects(download('report.txt'), /disk full/);
-    assert.throws(() => fs.fstatSync(fd), { code: 'EBADF' });
+    assert.ok(fd !== undefined);
+    assert.throws(() => fs.fstatSync(required(fd)), { code: 'EBADF' });
     assert.deepEqual(fs.readdirSync('.'), []);
   });
 }
 
+/** @param {import('node:test').TestContext} t */
 async function downloadFixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-download-'));
   const cwd = process.cwd();
@@ -517,10 +616,12 @@ async function downloadFixture(t) {
   });
   fs.mkdirSync(path.join(dir, 'downloads'));
   process.chdir(path.join(dir, 'downloads'));
+  /** @type {string} */
   let name;
   const { url, env } = await startEndpoint(t, (req, res) => {
     res.end(req.url === '/api/files' ? JSON.stringify({ files: [{ id: 'file', blobId: 'blob', name }] }) : 'contents');
   });
+  /** @param {string} remote @param {string[]} args */
   const download = (remote, ...args) => {
     name = remote;
     return invoke(['file', 'download', 'file', ...args], { env: { ...env, GR8R_URL: url, GR8R_TOKEN: 'test' } });
@@ -528,7 +629,7 @@ async function downloadFixture(t) {
   return { dir, download };
 }
 
-test('gr8r help shows command usage, supported flags, vocabulary, and examples', async () => {
+await test('gr8r help shows command usage, supported flags, vocabulary, and examples', async () => {
   const task = await invoke(['task', 'create', '--help']);
   assert.equal(task.code, 0);
   assert.equal(task.stderr, '');
@@ -560,7 +661,7 @@ test('gr8r help shows command usage, supported flags, vocabulary, and examples',
   assert.match(projects.stdout, /--archived/);
 });
 
-test('gr8r help recognizes command groups and aliases and reports unknown commands', async () => {
+await test('gr8r help recognizes command groups and aliases and reports unknown commands', async () => {
   const top = await invoke([]);
   assert.match(top.stdout, /^gr8r — CLI for Gr8r Studio/);
   assert.deepEqual(await invoke(['--help']), top);
@@ -590,8 +691,9 @@ test('gr8r help recognizes command groups and aliases and reports unknown comman
   assert.match(unknownCommand.stderr, /gr8r --help/);
 });
 
-test('gr8r rejects operands that fixed-arity commands cannot consume', async () => {
+await test('gr8r rejects operands that fixed-arity commands cannot consume', async () => {
   const env = { GR8R_URL: 'http://127.0.0.1:1', GR8R_TOKEN: 'unused', GR8R_CONFIG: '/dev/null' };
+  /** @type {[string,string,string][]} */
   const cases = [
     ['tasks GR8', 'tasks', 'GR8'],
     ['task list GR8', 'tasks', 'GR8'],
@@ -619,6 +721,7 @@ test('gr8r rejects operands that fixed-arity commands cannot consume', async () 
   }
 });
 
+/** @param {import('node:test').TestContext} t */
 async function startCliWorkspace(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-batch-cli-'));
   const srv = await startServer({ dataFile: path.join(dir, 'state.sqlite'), distDir: dir, token: 'gr8r-secret', trustBootstrap: 'none' });
@@ -626,25 +729,28 @@ async function startCliWorkspace(t) {
     await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  const env = { GR8R_URL: `http://127.0.0.1:${srv.port}`, GR8R_TOKEN: 'gr8r-secret', GR8R_CONFIG: path.join(dir, 'config.json') };
+  const env = { GR8R_URL: `http://127.0.0.1:${String(srv.port)}`, GR8R_TOKEN: 'gr8r-secret', GR8R_CONFIG: path.join(dir, 'config.json') };
+  /** @param {string[]} argv @param {Invocation} [options] */
   const run = (argv, options) => invoke(argv, { env, ...options });
-  return { dir, env, run, json: async (argv, options) => JSON.parse((await run([...argv, '--json'], options)).stdout) };
+  /** @param {string[]} argv @param {Invocation} [options] */
+  const json = async (argv, options) => parse((await run([...argv, '--json'], options)).stdout);
+  return { dir, env, run, json };
 }
 
-test('CLI follows inbox pages by default and respects an explicit limit', async t => {
+await test('CLI follows inbox pages by default and respects an explicit limit', async t => {
   const { env, json } = await startCliWorkspace(t);
-  const notifs = Array.from({ length: 405 }, (_, i) => ({ id: `n${i}`, at: i, read: false }));
-  const client = new Gr8rClient({ env });
+  const notifs = Array.from({ length: 405 }, (_, i) => ({ id: `n${String(i)}`, at: i, read: false }));
+  using client = new Gr8rClient({ env });
   await client.request('POST', '/sync', { baseRev: 0, state: { data: { tasks: [], notifs } } });
   const all = await json(['inbox', '--unread']);
   assert.deepEqual(
-    all.notifications.map(n => n.id),
+    rows(all.notifications).map(n => n.id),
     notifs.reverse().map(n => n.id),
   );
-  assert.equal((await json(['inbox', '--limit', '1'])).notifications.length, 1);
+  assert.equal(rows((await json(['inbox', '--limit', '1'])).notifications).length, 1);
 });
 
-test('the CLI shows an archived project on task creation and inspection', async t => {
+await test('the CLI shows an archived project on task creation and inspection', async t => {
   const { json, run } = await startCliWorkspace(t);
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
   await json(['project', 'update', 'AA', '--archive']);
@@ -652,37 +758,37 @@ test('the CLI shows an archived project on task creation and inspection', async 
   assert.match((await run(['task', 'view', 'AA-201'])).stdout, /project archived/);
   assert.match((await run(['tasks', '-p', 'AA'])).stdout, /project archived/);
   await json(['project', 'update', 'AA', '--restore']);
-  assert.equal((await json(['task', 'view', 'AA-201'])).task.projectArchived, false);
+  assert.equal(record((await json(['task', 'view', 'AA-201'])).task).projectArchived, false);
   assert.doesNotMatch((await run(['task', 'view', 'AA-201'])).stdout, /archived/);
 });
 
-test('batch updates commit once per resolved task and preserve the guarded revision', async t => {
+await test('batch updates commit once per resolved task and preserve the guarded revision', async t => {
   const { json, run } = await startCliWorkspace(t);
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
-  const { task } = await json(['task', 'create', 'First', '-p', 'AA']);
-  const { rev } = await json(['task', 'create', 'Second', '-p', 'AA']);
-  const args = ['task', 'update', task.id, task.key, 'AA-202', '--comment', 'Once', '--if-rev', String(rev)];
+  const task = record((await json(['task', 'create', 'First', '-p', 'AA'])).task);
+  const rev = numeric((await json(['task', 'create', 'Second', '-p', 'AA'])).rev);
+  const args = ['task', 'update', string(task.id), string(task.key), 'AA-202', '--comment', 'Once', '--if-rev', String(rev)];
   const updated = await json(args);
   assert.equal(updated.rev, rev + 2);
   assert.deepEqual(
-    updated.results.map(item => [item.rev, item.task.key]),
+    rows(updated.results).map(item => [item.rev, record(item.task).key]),
     [
       [rev + 1, 'AA-201'],
       [rev + 2, 'AA-202'],
     ],
   );
   await assert.rejects(run(args), /conflict/);
-  assert.equal((await json(['task', 'view', task.id])).comments.length, 1);
+  assert.equal(rows((await json(['task', 'view', string(task.id)])).comments).length, 1);
 });
 
-test('gr8r batches task views and changes, reports newly unblocked tasks, and records receipts', async t => {
+await test('gr8r batches task views and changes, reports newly unblocked tasks, and records receipts', async t => {
   const { json, run, env } = await startCliWorkspace(t);
   const withSession = { env: { ...env, PI_SESSION_ID: '77f2d5c7-45a1-4bc6-b0af-89640bd02644', PI_SESSION_NAME: 'batch worker' } };
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
   await json(['project', 'create', 'Bravo', '--key', 'BB']);
   await json(['project', 'create', 'Other', '--key', 'CC']);
-  assert.equal((await json(['project', 'get', 'AA'])).project.key, 'AA');
-  const projects = (await json(['project', 'ls'])).projects.map(project => project.key);
+  assert.equal(record((await json(['project', 'get', 'AA'])).project).key, 'AA');
+  const projects = rows((await json(['project', 'ls'])).projects).map(project => string(project.key));
   assert.deepEqual(new Set(projects.filter(key => ['AA', 'BB', 'CC'].includes(key))), new Set(['AA', 'BB', 'CC']));
 
   await json(['task', 'create', 'Foundation', '-p', 'AA', '--tag', 'backend', '--description', 'Original']);
@@ -711,45 +817,56 @@ test('gr8r batches task views and changes, reports newly unblocked tasks, and re
     ],
     withSession,
   );
-  assert.deepEqual(follow.task.depKeys, ['AA-201', 'AA-202']);
-  assert.equal(follow.task.discoveredFromKey, 'AA-201');
-  assert.equal(follow.task.descMarkdown, 'Initial body');
-  assert.equal(follow.task.receipt.commit, 'first');
-  assert.equal(follow.task.receipt.pr, 'owner/repo#1');
-  assert.equal(follow.task.receipt.verified, 'Created the follow-up');
+  const followTask = record(follow.task);
+  const followReceipt = record(followTask.receipt);
+  assert.deepEqual(followTask.depKeys, ['AA-201', 'AA-202']);
+  assert.equal(followTask.discoveredFromKey, 'AA-201');
+  assert.equal(followTask.descMarkdown, 'Initial body');
+  assert.equal(followReceipt.commit, 'first');
+  assert.equal(followReceipt.pr, 'owner/repo#1');
+  assert.equal(followReceipt.verified, 'Created the follow-up');
   await json(['task', 'create', 'Second project', '-p', 'BB']);
   await json(['task', 'create', 'Third project', '-p', 'CC']);
   const receipt = await json(['task', 'set', 'AA-201', '--add-label', 'frontend', '--status', 'working', '--verified', 'Edits verified'], withSession);
-  assert.deepEqual(receipt.task.labels, ['backend', 'frontend']);
-  assert.equal(receipt.task.status, 'progress');
-  assert.equal(receipt.task.receipt.verified, 'Edits verified');
+  const editedTask = record(receipt.task);
+  assert.deepEqual(editedTask.labels, ['backend', 'frontend']);
+  assert.equal(editedTask.status, 'progress');
+  assert.equal(record(editedTask.receipt).verified, 'Edits verified');
   const updated = await json(['task', 'edit', 'AA-201', 'BB-201', '--label', 'backend', '--status', 'in_review']);
+  const updatedResults = rows(updated.results);
   assert.deepEqual(
-    updated.results.map(({ task }) => [task.key, task.status, task.labels]),
+    updatedResults.map(item => {
+      const task = record(item.task);
+      return [task.key, task.status, task.labels];
+    }),
     [
       ['AA-201', 'review', ['backend']],
       ['BB-201', 'review', ['backend']],
     ],
   );
-  assert.equal(updated.rev, updated.results[1].rev);
+  assert.equal(updated.rev, required(updatedResults[1]).rev);
 
   const listed = await json(['task', 'ls', '-p', 'AA,BB', '-s', 'in-review,queued', '-n', '20']);
-  assert.deepEqual(new Set(listed.tasks.map(task => task.key)), new Set(['AA-201', 'AA-202', 'AA-203', 'BB-201']));
+  assert.deepEqual(new Set(rows(listed.tasks).map(task => task.key)), new Set(['AA-201', 'AA-202', 'AA-203', 'BB-201']));
   const limited = await json(['tasks', '-p', 'AA,BB', '--sort', 'title', '-n', '1']);
   assert.deepEqual(
-    limited.tasks.map(task => task.key),
+    rows(limited.tasks).map(task => task.key),
     ['AA-203'],
   );
 
   const single = await json(['task', 'get', 'AA-201']);
-  assert.equal(single.task.key, 'AA-201');
-  assert.ok(single.subIssues && single.comments && single.activity);
+  assert.equal(record(single.task).key, 'AA-201');
+  assert.ok(Array.isArray(single.subIssues));
+  assert.ok(Array.isArray(single.comments));
+  assert.ok(Array.isArray(single.activity));
   const many = await json(['task', 'show', 'AA-201', 'AA-203']);
+  const shownTasks = rows(many.tasks);
   assert.deepEqual(
-    many.tasks.map(task => task.key),
+    shownTasks.map(task => task.key),
     ['AA-201', 'AA-203'],
   );
-  assert.ok(many.tasks[0].comments && many.tasks[1].activity);
+  assert.ok(Array.isArray(required(shownTasks[0]).comments));
+  assert.ok(Array.isArray(required(shownTasks[1]).activity));
   const done = await json(
     ['task', 'complete', 'AA-201', 'BB-201', '--comment', '-', '--commit', 'abc', '--pr', 'owner/repo#2', '--verified', 'Checks passed'],
     {
@@ -757,16 +874,20 @@ test('gr8r batches task views and changes, reports newly unblocked tasks, and re
       stdin: 'Verified live\nSecond line',
     },
   );
+  const completed = rows(done.results);
   assert.deepEqual(
-    done.results.map(({ task }) => task.status),
+    completed.map(item => record(item.task).status),
     ['done', 'done'],
   );
-  assert.equal(done.results[0].unblocked, undefined);
-  assert.equal(done.results[0].task.receipt.sessionId, withSession.env.PI_SESSION_ID);
+  const firstResult = required(completed[0]);
+  assert.equal(firstResult.unblocked, undefined);
+  assert.equal(record(record(firstResult.task).receipt).sessionId, withSession.env.PI_SESSION_ID);
   // Repeating task done from a second session without new receipt flags preserves the original completion receipt.
   await json(['task', 'done', 'AA-201'], { env: { ...env, PI_SESSION_ID: 'other-session-999', PI_SESSION_NAME: 'other worker' } });
-  assert.equal((await json(['task', 'view', 'AA-201'])).task.receipt.sessionId, withSession.env.PI_SESSION_ID);
-  assert.equal((await json(['task', 'view', 'AA-201'])).task.receipt.agent, 'pi:batch worker');
+  const repeated = await json(['task', 'view', 'AA-201']);
+  const originalReceipt = record(record(repeated.task).receipt);
+  assert.equal(originalReceipt.sessionId, withSession.env.PI_SESSION_ID);
+  assert.equal(originalReceipt.agent, 'pi:batch worker');
   const cancellation = await run(['task', 'cancel', 'AA-202']);
   assert.match(cancellation.stdout, /Unblocked: AA-203 \(Follow-up\)/);
   const view = await run(['task', 'view', 'AA-201', 'AA-203']);
@@ -777,69 +898,84 @@ test('gr8r batches task views and changes, reports newly unblocked tasks, and re
   );
   assert.match(view.stdout, /Discovered from: AA-201/);
 
+  /** @type {string[]} */
   const output = [];
   const args = ['task', 'update', 'AA-203', 'AA-999', 'AA-202', '--status', 'started', '--json'];
-  await assert.rejects(runCli(args, { env, stdout: line => output.push(line) }), {
+  await assert.rejects(runCli(args, { env, stdout: (/** @type {string} */ line) => output.push(line) }), {
     message: 'Stopped at AA-999: Task not found: AA-999',
   });
   assert.deepEqual(
-    JSON.parse(output.join('\n')).results.map(result => result.task.key),
+    rows(parse(output.join('\n')).results).map(result => record(result.task).key),
     ['AA-203'],
   );
   assert.deepEqual(
-    (await json(['task', 'view', 'AA-203', 'AA-202'])).tasks.map(task => task.status),
+    rows((await json(['task', 'view', 'AA-203', 'AA-202'])).tasks).map(task => task.status),
     ['progress', 'canceled'],
   );
-  assert.equal((await json(['activity', '-n', '1'])).activity.length, 1);
+  assert.equal(rows((await json(['activity', '-n', '1'])).activity).length, 1);
 });
 
-test('gr8r reads stdin only when explicitly passed - and handles open pipes without reading stdin', async t => {
+await test('gr8r reads stdin only when explicitly passed - and handles open pipes without reading stdin', async t => {
   const { json, run, env } = await startCliWorkspace(t);
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
-  const { task } = await json(['task', 'create', 'Write it', '-p', 'AA', '--desc', '-', '--subtask', 'First', '--subtask', 'Second', '--subtask', 'Third'], {
-    stdin: 'Piped **description**.',
-  });
+  const task = record(
+    (
+      await json(['task', 'create', 'Write it', '-p', 'AA', '--desc', '-', '--subtask', 'First', '--subtask', 'Second', '--subtask', 'Third'], {
+        stdin: 'Piped **description**.',
+      })
+    ).task,
+  );
   assert.equal(task.descMarkdown, 'Piped **description**.');
-  const { task: updated } = await json(['task', 'update', 'AA-201', '--status', 'active'], {
-    readStdin: () => assert.fail('Task update must not read inherited stdin'),
-  });
+  const updated = record(
+    (
+      await json(['task', 'update', 'AA-201', '--status', 'active'], {
+        readStdin: () => assert.fail('Task update must not read inherited stdin'),
+      })
+    ).task,
+  );
   assert.equal(updated.descMarkdown, task.descMarkdown);
   assert.equal(updated.status, 'progress');
   const append = await json(['task', 'update', 'AA-201', '--append-desc', '-'], { stdin: 'Explicit appendix' });
-  assert.match(append.task.descMarkdown, /Explicit appendix/);
+  assert.match(string(record(append.task).descMarkdown), /Explicit appendix/);
   const doc = await json(['doc', 'create', 'Runbook', '-p', 'AA', '--body', '-'], { stdin: 'Piped **runbook**.' });
-  assert.equal(doc.doc.bodyMarkdown, 'Piped **runbook**.');
-  assert.equal((await json(['doc', 'list', '-p', 'AA'])).docs[0].slug, 'runbook');
-  assert.equal((await json(['doc', 'show', 'runbook', '-p', 'AA'])).doc.bodyMarkdown, 'Piped **runbook**.');
+  assert.equal(record(doc.doc).bodyMarkdown, 'Piped **runbook**.');
+  assert.equal(required(rows((await json(['doc', 'list', '-p', 'AA'])).docs)[0]).slug, 'runbook');
+  assert.equal(record((await json(['doc', 'show', 'runbook', '-p', 'AA'])).doc).bodyMarkdown, 'Piped **runbook**.');
 
-  const { comment } = await json(['task', 'comment', 'AA-201', '--body', '-', '--needs-owner'], { stdin: 'Piped **comment**.' });
+  const comment = record((await json(['task', 'comment', 'AA-201', '--body', '-', '--needs-owner'], { stdin: 'Piped **comment**.' })).comment);
   assert.equal(comment.text, 'Piped **comment**.');
-  const changed = await json(['comment', 'update', 'AA-201', comment.id, '--body', '-'], { stdin: 'Edited from stdin.' });
-  assert.equal(changed.comment.text, 'Edited from stdin.');
-  assert.equal(changed.comment.needsOwner, true);
-  assert.equal(changed.comment.taskKey, 'AA-201');
-  const cleared = await json(['comment', 'update', 'AA-201', comment.id, '--clear-needs-owner'], {
+  const changed = await json(['comment', 'update', 'AA-201', string(comment.id), '--body', '-'], { stdin: 'Edited from stdin.' });
+  const changedComment = record(changed.comment);
+  assert.equal(changedComment.text, 'Edited from stdin.');
+  assert.equal(changedComment.needsOwner, true);
+  assert.equal(changedComment.taskKey, 'AA-201');
+  const cleared = await json(['comment', 'update', 'AA-201', string(comment.id), '--clear-needs-owner'], {
     readStdin: () => assert.fail('Flag-only comment update must not read inherited stdin'),
   });
-  assert.equal(cleared.comment.needsOwner, false);
-  assert.equal(cleared.comment.text, 'Edited from stdin.');
-  assert.equal((await json(['inbox', '-n', '1'])).notifications.length, 1);
+  const clearedComment = record(cleared.comment);
+  assert.equal(clearedComment.needsOwner, false);
+  assert.equal(clearedComment.text, 'Edited from stdin.');
+  assert.equal(rows((await json(['inbox', '-n', '1'])).notifications).length, 1);
 
   assert.match((await run(['subtask', 'ls', 'AA-201'])).stdout, /1\. \[ \].*First/);
   await assert.rejects(json(['subtask', 'done', 'AA-201', '1', 'Missing']), /Subtask "Missing" not found/);
-  assert.equal((await json(['task', 'view', 'AA-201'])).task.subtaskDoneCount, 0);
+  assert.equal(record((await json(['task', 'view', 'AA-201'])).task).subtaskDoneCount, 0);
   const checked = await json(['subtask', 'check', 'AA-201', '1', 'SECOND']);
   assert.deepEqual(
-    checked.results.map(({ subtask }) => [subtask.title, subtask.done]),
+    rows(checked.results).map(item => {
+      const subtask = record(item.subtask);
+      return [subtask.title, subtask.done];
+    }),
     [
       ['First', true],
       ['Second', true],
     ],
   );
-  assert.equal((await json(['subtask', 'done', 'AA-201', '--all'])).task.subtaskDoneCount, 3);
+  assert.equal(record((await json(['subtask', 'done', 'AA-201', '--all'])).task).subtaskDoneCount, 3);
 
   // Slow producer (>50ms) piped with `--desc -` reads to EOF instead of silently dropping text, while an open pipe without `-` never blocks.
   const cliPath = fileURLToPath(new URL('../../cli/gr8r.js', import.meta.url));
+  /** @type {{code: number | null, out: string, err: string}} */
   const slowPipeCreate = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cliPath, 'task', 'create', 'From slow pipe', '-p', 'AA', '--desc', '-', '--json'], {
       env: { ...process.env, ...env },
@@ -847,8 +983,12 @@ test('gr8r reads stdin only when explicitly passed - and handles open pipes with
     });
     let out = '';
     let err = '';
-    child.stdout.on('data', d => (out += d));
-    child.stderr.on('data', d => (err += d));
+    child.stdout.on('data', (/** @type {Buffer} */ d) => {
+      out += d.toString();
+    });
+    child.stderr.on('data', (/** @type {Buffer} */ d) => {
+      err += d.toString();
+    });
     child.on('error', reject);
     setTimeout(() => {
       child.stdin.end('Delayed **spec body**');
@@ -856,8 +996,9 @@ test('gr8r reads stdin only when explicitly passed - and handles open pipes with
     child.on('close', code => resolve({ code, out, err }));
   });
   assert.equal(slowPipeCreate.code, 0, slowPipeCreate.err);
-  assert.equal(JSON.parse(slowPipeCreate.out).task.descMarkdown, 'Delayed **spec body**');
+  assert.equal(record(parse(slowPipeCreate.out).task).descMarkdown, 'Delayed **spec body**');
 
+  /** @type {{code: number | null, out: string, err: string}} */
   const openPipeCreate = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cliPath, 'task', 'create', 'From open pipe', '-p', 'AA', '--json'], {
       env: { ...process.env, ...env },
@@ -865,8 +1006,12 @@ test('gr8r reads stdin only when explicitly passed - and handles open pipes with
     });
     let out = '';
     let err = '';
-    child.stdout.on('data', d => (out += d));
-    child.stderr.on('data', d => (err += d));
+    child.stdout.on('data', (/** @type {Buffer} */ d) => {
+      out += d.toString();
+    });
+    child.stderr.on('data', (/** @type {Buffer} */ d) => {
+      err += d.toString();
+    });
     child.on('error', reject);
     child.on('close', code => {
       child.stdin.destroy();
@@ -874,12 +1019,13 @@ test('gr8r reads stdin only when explicitly passed - and handles open pipes with
     });
   });
   assert.equal(openPipeCreate.code, 0, openPipeCreate.err);
-  assert.equal(JSON.parse(openPipeCreate.out).task.title, 'From open pipe');
+  assert.equal(record(parse(openPipeCreate.out).task).title, 'From open pipe');
 });
 
-test('gr8r preserves startup session-info records past 64 KiB, prefers later renames, and forwards claim TTL and session ID', async t => {
+await test('gr8r preserves startup session-info records past 64 KiB, prefers later renames, and forwards claim TTL and session ID', async t => {
   const { dir, env, json } = await startCliWorkspace(t);
   const sessionFile = path.join(dir, 'session.jsonl');
+  /** @param {string} name */
   const entry = name => JSON.stringify({ type: 'session_info', name }) + '\n';
   const old = entry('startup worker');
   const pretend = entry('partial record');
@@ -903,45 +1049,46 @@ test('gr8r preserves startup session-info records past 64 KiB, prefers later ren
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
   await json(['task', 'create', 'First work item', '-p', 'AA']);
   await json(['task', 'create', 'Second work item', '-p', 'AA']);
-  const first = await json(['task', 'claim', 'AA-201', '--ttl', '3h'], opts);
-  assert.equal(first.task.claimedBy, 'pi:recent worker');
-  assert.equal(first.task.claimedSessionId, 'sess-42');
-  assert.equal(first.task.claimExpiresAt - first.task.claimedAt, 3 * 60 * 60 * 1000);
-  const next = await json(['task', 'claim', '--next', '-p', 'AA', '--ttl', '15m'], opts);
-  assert.equal(next.task.key, 'AA-202');
-  assert.equal(next.task.claimedSessionId, 'sess-42');
-  assert.equal(next.task.claimExpiresAt - next.task.claimedAt, 15 * 60 * 1000);
-  const renewed = await json(['task', 'claim', 'AA-202', '--ttl', '4h'], opts);
-  assert.equal(renewed.task.claimExpiresAt - renewed.task.claimedAt, 4 * 60 * 60 * 1000);
-  assert.ok(renewed.task.claimExpiresAt > next.task.claimExpiresAt);
+  const first = record((await json(['task', 'claim', 'AA-201', '--ttl', '3h'], opts)).task);
+  assert.equal(first.claimedBy, 'pi:recent worker');
+  assert.equal(first.claimedSessionId, 'sess-42');
+  assert.equal(numeric(first.claimExpiresAt) - numeric(first.claimedAt), 3 * 60 * 60 * 1000);
+  const next = record((await json(['task', 'claim', '--next', '-p', 'AA', '--ttl', '15m'], opts)).task);
+  assert.equal(next.key, 'AA-202');
+  assert.equal(next.claimedSessionId, 'sess-42');
+  assert.equal(numeric(next.claimExpiresAt) - numeric(next.claimedAt), 15 * 60 * 1000);
+  const renewed = record((await json(['task', 'claim', 'AA-202', '--ttl', '4h'], opts)).task);
+  assert.equal(numeric(renewed.claimExpiresAt) - numeric(renewed.claimedAt), 4 * 60 * 60 * 1000);
+  assert.ok(numeric(renewed.claimExpiresAt) > numeric(next.claimExpiresAt));
 });
 
-test('gr8r sends only GitHub credentials to GitHub and refreshes task PRs without unlinking them', async t => {
+await test('gr8r sends only GitHub credentials to GitHub and refreshes task PRs without unlinking them', async t => {
   const { env, json } = await startCliWorkspace(t);
+  /** @type {unknown[]} */
   const requests = [];
   let includeTask = true;
   const mergedAt = '2026-12-01T11:53:00Z';
   const github = http.createServer((req, res) => {
-    const number = Number(req.url.split('/').at(-1));
+    const number = Number(required(req.url).split('/').at(-1));
     requests.push({ path: req.url, authorization: req.headers.authorization });
     res.writeHead(200, { 'content-type': 'application/json' }).end(
       JSON.stringify({
-        title: includeTask ? 'AA-201 initial title' : `Updated title for #${number}`,
+        title: includeTask ? 'AA-201 initial title' : `Updated title for #${String(number)}`,
         body: 'No reference here',
         state: includeTask || number === 12 ? 'open' : 'closed',
         merged_at: !includeTask && number === 11 ? mergedAt : null,
         head: { ref: 'topic' },
-        html_url: `https://github.com/owner/repo/pull/${number}`,
+        html_url: `https://github.com/owner/repo/pull/${String(number)}`,
       }),
     );
   });
-  await new Promise(resolve => github.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => github.close(resolve)));
+  const githubUrl = await listen(github);
+  t.after(() => github[Symbol.asyncDispose]());
   const nodeFetch = globalThis.fetch;
-  t.mock.method(globalThis, 'fetch', (target, init) => {
+  t.mock.method(globalThis, 'fetch', (/** @type {string | URL} */ target, /** @type {Parameters<typeof fetch>[1]} */ init) => {
     const url = new URL(target);
     assert.equal(url.origin, 'https://api.github.com');
-    return nodeFetch(`http://127.0.0.1:${github.address().port}${url.pathname}`, init);
+    return nodeFetch(githubUrl + url.pathname, init);
   });
 
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
@@ -954,7 +1101,7 @@ test('gr8r sends only GitHub credentials to GitHub and refreshes task PRs withou
     { path: '/repos/owner/repo/pulls/12', authorization: undefined },
   ]);
   assert.deepEqual(
-    (await json(['task', 'view', 'AA-201'])).task.prs.map(pr => pr.number),
+    rows(record((await json(['task', 'view', 'AA-201'])).task).prs).map(pr => pr.number),
     [11, 12],
   );
   includeTask = false;
@@ -963,30 +1110,30 @@ test('gr8r sends only GitHub credentials to GitHub and refreshes task PRs withou
     { path: '/repos/owner/repo/pulls/11', authorization: 'Bearer github-only' },
     { path: '/repos/owner/repo/pulls/12', authorization: 'Bearer github-only' },
   ]);
-  const { task } = await json(['task', 'view', 'AA-201']);
+  const task = record((await json(['task', 'view', 'AA-201'])).task);
   assert.deepEqual(
-    task.prs.map(pr => [pr.number, pr.title, pr.state]),
+    rows(task.prs).map(pr => [pr.number, pr.title, pr.state]),
     [
       [11, 'Updated title for #11', 'merged'],
       [12, 'Updated title for #12', 'open'],
     ],
   );
-  assert.equal(task.prs[0].mergedAt, Date.parse(mergedAt));
-  assert.equal(task.prs[0].mergedAtExact, true);
+  assert.equal(required(rows(task.prs)[0]).mergedAt, Date.parse(mergedAt));
+  assert.equal(required(rows(task.prs)[0]).mergedAtExact, true);
   await json(['pr-sync', 'https://github.com/owner/repo/pull/12']);
   assert.deepEqual(requests.splice(0), [{ path: '/repos/owner/repo/pulls/12', authorization: undefined }]);
   await assert.rejects(json(['pr-sync', '--url', 'https://example.org/owner/repo/pull/11']), /Expected a GitHub pull request URL/);
   assert.deepEqual(requests, []);
 });
 
-test('gr8r CLI manages config, projects, tasks, Markdown stdin, subtasks, comments, and HTTP CONNECT proxy', async t => {
+await test('gr8r CLI manages config, projects, tasks, Markdown stdin, subtasks, comments, and HTTP CONNECT proxy', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-cli-'));
   const distDir = path.join(dir, 'dist');
   fs.mkdirSync(distDir);
   fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><title>gr8r</title>');
 
   const srv = await startServer({ dataFile: path.join(dir, 'state.sqlite'), distDir, token: 'cli-secret' });
-  const baseUrl = `http://127.0.0.1:${srv.port}`;
+  const baseUrl = `http://127.0.0.1:${String(srv.port)}`;
   const proxy = await startHttpProxy();
 
   t.after(async () => {
@@ -1000,26 +1147,27 @@ test('gr8r CLI manages config, projects, tasks, Markdown stdin, subtasks, commen
     GR8R_CONFIG: path.join(dir, 'config.json'),
   };
 
-  const unconfigured = new Gr8rClient({ env });
+  using unconfigured = new Gr8rClient({ env });
   assert.equal(unconfigured.apiBase, 'https://m1-mbp.tail854973.ts.net:8443/api');
 
   // Pre-connect timeout stamps ETIMEDOUT and enters the .ts.net auto-proxy check.
-  const blackholeClient = new Gr8rClient({ url: 'http://100.64.0.1:8443', proxy: '', env });
+  using blackholeClient = new Gr8rClient({ url: 'http://100.64.0.1:8443', proxy: '', env });
   await assert.rejects(
     () => blackholeClient.sendRaw('/health', { timeoutMs: 40 }),
     err => {
-      assert.ok(['ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'ECONNREFUSED'].includes(err?.code));
+      assert.ok(err instanceof Error && 'code' in err && typeof err.code === 'string');
+      assert.ok(['ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'ECONNREFUSED'].includes(err.code));
       return true;
     },
   );
 
   const slowSrv = http.createServer(() => {});
-  await new Promise(resolve => slowSrv.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => slowSrv.close(resolve)));
-  const slowClient = new Gr8rClient({ url: `http://127.0.0.1:${slowSrv.address().port}`, proxy: '', env });
+  const slowSrvUrl = await listen(slowSrv);
+  t.after(() => slowSrv[Symbol.asyncDispose]());
+  using slowClient = new Gr8rClient({ url: slowSrvUrl, proxy: '', env });
   await assert.rejects(
     () => slowClient.sendRaw('/health', { timeoutMs: 40 }),
-    err => err?.code === 'ERR_HTTP_REQUEST_TIMEOUT',
+    err => err instanceof Error && 'code' in err && err.code === 'ERR_HTTP_REQUEST_TIMEOUT',
   );
 
   let r = await invoke(['config', 'set', '--url', baseUrl, '--proxy', proxy.url], { env });
@@ -1027,20 +1175,20 @@ test('gr8r CLI manages config, projects, tasks, Markdown stdin, subtasks, commen
 
   r = await invoke(['config', 'show', '--json'], { env });
   assert.equal(r.code, 0);
-  const cfgInfo = JSON.parse(r.stdout);
+  const cfgInfo = parse(r.stdout);
   assert.equal(cfgInfo.reachable, true);
   assert.equal(cfgInfo.proxy, proxy.url);
   assert.ok(proxy.hits >= 2);
 
   r = await invoke(['project', 'create', 'Pi Durable', '--key', 'PID', '--status', 'active', '--json'], { env });
-  const createdProj = JSON.parse(r.stdout);
-  assert.equal(createdProj.project.key, 'PID');
+  const createdProj = parse(r.stdout);
+  assert.equal(record(createdProj.project).key, 'PID');
 
   r = await invoke(['project', 'update', 'PID', '--add-milestone', 'GA@2026-11-30', '--json'], { env });
-  assert.deepEqual(JSON.parse(r.stdout).project.milestones, [{ name: 'GA', date: '2026-11-30' }]);
+  assert.deepEqual(record(parse(r.stdout).project).milestones, [{ name: 'GA', date: '2026-11-30' }]);
 
   r = await invoke(['project', 'update', 'PID', '--remove-milestone', 'GA@2026-11-30', '--json'], { env });
-  assert.deepEqual(JSON.parse(r.stdout).project.milestones, []);
+  assert.deepEqual(record(parse(r.stdout).project).milestones, []);
 
   const md = '#### Goal\n\nWire **UsageDoc** in `chat-projection.ts`.\n\n- Root turns\n- Child runs';
   r = await invoke(
@@ -1068,35 +1216,36 @@ test('gr8r CLI manages config, projects, tasks, Markdown stdin, subtasks, commen
     ],
     { env, stdin: md },
   );
-  const createdTask = JSON.parse(r.stdout);
-  assert.equal(createdTask.task.key, 'PID-201');
-  assert.deepEqual(createdTask.task.labels, ['backend', 'frontend']);
-  assert.equal(createdTask.task.subtasks.length, 2);
+  const createdTask = parse(r.stdout);
+  assert.equal(record(createdTask.task).key, 'PID-201');
+  assert.deepEqual(record(createdTask.task).labels, ['backend', 'frontend']);
+  assert.equal(rows(record(createdTask.task).subtasks).length, 2);
 
   r = await invoke(['task', 'view', 'PID-201'], { env });
   assert.match(r.stdout, /PID-201\s+Slice 1: Usage Ledger/);
   assert.match(r.stdout, /Wire \*\*UsageDoc\*\* in `chat-projection\.ts`\./);
 
-  const [sub1, sub2] = createdTask.task.subtasks;
-  r = await invoke(['subtask', 'done', 'PID-201', sub1.id, '--note', 'Shipped in PR #42', '--json'], { env });
-  assert.equal(JSON.parse(r.stdout).subtask.done, true);
+  const [sub1, sub2] = rows(record(createdTask.task).subtasks);
+  assert.ok(sub1 && sub2);
+  r = await invoke(['subtask', 'done', 'PID-201', string(sub1.id), '--note', 'Shipped in PR #42', '--json'], { env });
+  assert.equal(record(parse(r.stdout).subtask).done, true);
 
-  r = await invoke(['subtask', 'promote', 'PID-201', sub2.id, '--json'], { env });
-  assert.equal(JSON.parse(r.stdout).task.key, 'PID-202');
+  r = await invoke(['subtask', 'promote', 'PID-201', string(sub2.id), '--json'], { env });
+  assert.equal(record(parse(r.stdout).task).key, 'PID-202');
 
   r = await invoke(['task', 'done', 'PID-201', '--comment', 'Merged sha abc1234 and verified live', '--json'], { env });
-  const donePayload = JSON.parse(r.stdout);
-  assert.equal(donePayload.task.status, 'done');
-  assert.equal(donePayload.comment.text, 'Merged sha abc1234 and verified live');
+  const donePayload = parse(r.stdout);
+  assert.equal(record(donePayload.task).status, 'done');
+  assert.equal(record(donePayload.comment).text, 'Merged sha abc1234 and verified live');
 
   r = await invoke(['search', 'UsageDoc', '--json'], { env });
-  assert.equal(JSON.parse(r.stdout).tasks[0].key, 'PID-201');
+  assert.equal(required(rows(parse(r.stdout).tasks)[0]).key, 'PID-201');
 
   r = await invoke(['search', 'Mitch'], { env });
   assert.match(r.stdout, /People \(1\):/);
 
   r = await invoke(['activity', '-p', 'PID', '--limit', '5', '--json'], { env });
-  assert.ok(JSON.parse(r.stdout).activity.length >= 4);
+  assert.ok(rows(parse(r.stdout).activity).length >= 4);
 
   // Closed consumer pipe before output write triggers EPIPE and exits 0 cleanly.
   const cliPath = fileURLToPath(new URL('../../cli/gr8r.js', import.meta.url));
@@ -1109,12 +1258,13 @@ test('gr8r CLI manages config, projects, tasks, Markdown stdin, subtasks, commen
   child.stderr.on('data', d => {
     stderrText += String(d);
   });
-  const exitCode = await new Promise(resolve => child.once('exit', resolve));
+  /** @type {unknown} */
+  const exitCode = (await once(child, 'close'))[0];
   assert.equal(exitCode, 0, stderrText);
   assert.equal(stderrText, '');
 });
 
-test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is disabled, and works with explicit GR8R_TOKEN', async t => {
+await test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is disabled, and works with explicit GR8R_TOKEN', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-cli-strict-'));
   const srv = await startServer({ dataFile: path.join(dir, 'state.sqlite'), distDir: dir, token: 'strict-secret', trustBootstrap: 'none' });
   t.after(async () => {
@@ -1125,13 +1275,13 @@ test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is disabled,
   const baseEnv = {
     HOME: dir,
     GR8R_CONFIG: path.join(dir, 'config.json'),
-    GR8R_URL: `http://127.0.0.1:${srv.port}`,
+    GR8R_URL: `http://127.0.0.1:${String(srv.port)}`,
   };
   await assert.rejects(() => invoke(['status'], { env: baseEnv }), /requires an explicit token on non-Tailscale routes/);
 
   const allowed = await invoke(['status', '--json'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } });
   assert.equal(allowed.code, 0, allowed.stderr);
-  assert.equal(JSON.parse(allowed.stdout).rev, 0);
+  assert.equal(parse(allowed.stdout).rev, 0);
 
   await invoke(['project', 'create', 'Pi Durable', '--key', 'PID'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } });
   await invoke(['task', 'create', 'Autofix slice', '-p', 'PID'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } });
@@ -1142,20 +1292,21 @@ test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is disabled,
   const detailOut = await invoke(['task', 'view', 'PID-201'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } });
   assert.match(detailOut.stdout, /Pull requests:\n\s+\[open\] fitchmultz\/pi-durable#447/);
 
-  const beforeCancelNotifs = JSON.parse((await invoke(['inbox', '-t', 'PID-201', '--json'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } })).stdout)
-    .notifications.length;
+  const beforeCancelNotifs = rows(
+    parse((await invoke(['inbox', '-t', 'PID-201', '--json'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } })).stdout).notifications,
+  ).length;
   const cancelOut = await invoke(['task', 'cancel', 'PID-201', '--comment', 'Superseded by PID-202'], {
     env: { ...baseEnv, GR8R_TOKEN: 'strict-secret', PI_SESSION_NAME: 'cancel-worker' },
   });
   assert.match(cancelOut.stdout, /Updated PID-201 -> canceled/);
-  const cancelInbox = JSON.parse((await invoke(['inbox', '-t', 'PID-201', '--json'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } })).stdout);
-  assert.equal(cancelInbox.notifications.length, beforeCancelNotifs);
+  const cancelInbox = parse((await invoke(['inbox', '-t', 'PID-201', '--json'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } })).stdout);
+  assert.equal(rows(cancelInbox.notifications).length, beforeCancelNotifs);
   const canceledView = await invoke(['task', 'view', 'PID-201'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } });
   assert.match(canceledView.stdout, /Superseded by PID-202/);
   const openAfterCancel = await invoke(['tasks', '-p', 'PID', '-s', 'open', '--json'], {
     env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' },
   });
-  assert.equal(JSON.parse(openAfterCancel.stdout).tasks.length, 0);
+  assert.equal(rows(parse(openAfterCancel.stdout).tasks).length, 0);
 
   const lblCreate = await invoke(['label', 'create', 'Infra', '--color', 'indigo'], {
     env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' },
@@ -1201,12 +1352,14 @@ test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is disabled,
   fs.writeFileSync(pngPath, pngBytes);
   const attOut = await invoke(['attach', 'PID-202', pngPath], { env: autoEnv });
   assert.match(attOut.stdout, /Attached qa-proof\.png .* to PID-202/);
-  const filesJson = JSON.parse((await invoke(['files', '-t', 'PID-202', '--json'], { env: autoEnv })).stdout);
-  assert.equal(filesJson.files.length, 1);
+  const filesJson = parse((await invoke(['files', '-t', 'PID-202', '--json'], { env: autoEnv })).stdout);
+  assert.equal(rows(filesJson.files).length, 1);
+  const attachment = required(rows(filesJson.files)[0]);
+  const attachmentId = string(attachment.id);
   const viewWithAttachment = await invoke(['task', 'view', 'PID-202'], { env: autoEnv });
-  assert.match(viewWithAttachment.stdout, new RegExp(`Attachments \\(1\\): \\[${filesJson.files[0].id}\\] qa-proof\\.png \\([^,]+, persisted\\)`));
+  assert.match(viewWithAttachment.stdout, new RegExp(`Attachments \\(1\\): \\[${attachmentId}\\] qa-proof\\.png \\([^,]+, persisted\\)`));
   const dlPath = path.join(dir, 'downloaded.png');
-  await invoke(['file', 'download', filesJson.files[0].id, '-o', dlPath], { env: autoEnv });
+  await invoke(['file', 'download', attachmentId, '-o', dlPath], { env: autoEnv });
   assert.deepEqual(fs.readFileSync(dlPath), pngBytes);
 
   await invoke(['doc', 'create', 'Service Runbook', '-p', 'PID', '--pinned', '--body', '-'], {
@@ -1224,8 +1377,8 @@ test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is disabled,
   assert.match(searchFileOut.stdout, /Files \(1\):\n\s+qa-proof\.png \(PID\)/);
 
   // Deleting an attachment removes its unreferenced blob from /api/blobs.
-  const delBlobId = filesJson.files[0].blobId;
-  await invoke(['file', 'delete', filesJson.files[0].id, '--yes'], { env: autoEnv });
+  const delBlobId = string(attachment.blobId);
+  await invoke(['file', 'delete', attachmentId, '--yes'], { env: autoEnv });
   const afterDel = await fetch(`${baseEnv.GR8R_URL}/api/blobs/${delBlobId}`, {
     headers: { authorization: 'Bearer strict-secret' },
   });
@@ -1239,7 +1392,7 @@ test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is disabled,
   assert.equal(afterOrphanCount, beforeOrphanCount);
 });
 
-test('gr8r CLI resolves Pi session identity, supports task create deps, validates per-command flags, and formats inbox/blocks output', async t => {
+await test('gr8r CLI resolves Pi session identity, supports task create deps, validates per-command flags, and formats inbox/blocks output', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-cli-polish-'));
   const srv = await startServer({ dataFile: path.join(dir, 'state.sqlite'), distDir: dir, token: 'polish-secret' });
   t.after(async () => {
@@ -1250,7 +1403,7 @@ test('gr8r CLI resolves Pi session identity, supports task create deps, validate
   const env = {
     HOME: dir,
     GR8R_CONFIG: path.join(dir, 'config.json'),
-    GR8R_URL: `http://127.0.0.1:${srv.port}`,
+    GR8R_URL: `http://127.0.0.1:${String(srv.port)}`,
     GR8R_TOKEN: 'polish-secret',
   };
 
@@ -1295,10 +1448,10 @@ test('gr8r CLI resolves Pi session identity, supports task create deps, validate
   await invoke(['task', 'create', 'Second dep', '-p', 'DOG'], { env });
 
   // task create accepts --dep, --add-dep, and --deps and populates reverse blocksKeys in task view.
-  const depTaskRes = JSON.parse(
+  const depTaskRes = parse(
     (await invoke(['task', 'create', 'Dependent slice', '-p', 'DOG', '--dep', 'DOG-201', '--add-dep', 'DOG-202', '--json'], { env })).stdout,
   );
-  assert.deepEqual(depTaskRes.task.depKeys, ['DOG-201', 'DOG-202']);
+  assert.deepEqual(record(depTaskRes.task).depKeys, ['DOG-201', 'DOG-202']);
   const baseView = await invoke(['task', 'view', 'DOG-201', '--agent', 'pi:viewer'], { env });
   assert.match(baseView.stdout, /Blocks: DOG-203/);
 
@@ -1310,13 +1463,13 @@ test('gr8r CLI resolves Pi session identity, supports task create deps, validate
   const inboxTable = await invoke(['inbox', '-p', 'DOG'], { env });
   assert.match(inboxTable.stdout, /pi:latest-dogfood-session/);
   const doneLine = inboxTable.stdout.split('\n').find(l => l.includes('DOG-201'));
-  assert.ok(doneLine);
+  assert.ok(doneLine !== undefined && doneLine.length > 0);
   assert.doesNotMatch(doneLine, /\s—\s*$/);
   const commentLine = inboxTable.stdout.split('\n').find(l => l.includes('DOG-202'));
-  assert.ok(commentLine);
+  assert.ok(commentLine !== undefined && commentLine.length > 0);
   assert.match(commentLine, /…$/);
   assert.doesNotMatch(commentLine, new RegExp('x'.repeat(130)));
 
-  const inboxJson = JSON.parse((await invoke(['inbox', '-p', 'DOG', '--json'], { env })).stdout);
-  assert.equal(inboxJson.notifications.find(n => n.taskKey === 'DOG-202').snippet, longComment);
+  const inboxJson = parse((await invoke(['inbox', '-p', 'DOG', '--json'], { env })).stdout);
+  assert.equal(required(rows(inboxJson.notifications).find(n => n.taskKey === 'DOG-202')).snippet, longComment);
 });
