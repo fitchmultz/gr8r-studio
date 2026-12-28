@@ -6,7 +6,7 @@ This fork of [gr8rstudio/gr8r-studio](https://github.com/gr8rstudio/gr8r-studio)
 
 ## Choose where your work lives
 
-Use Node.js 26.15.1 or later (the repo pins Node 26). From the repository root, run `npm ci` once.
+Use Node.js 26.15.1, which CI qualifies; the declared engine range is `>=24.5.0` (Node 24 is not CI-qualified). From the repository root, run `npm ci` once.
 
 ### Just this browser
 
