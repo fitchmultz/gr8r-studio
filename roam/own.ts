@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pluginFile } from '@earendil-works/chord/plugins';
 import type { FacetSelf, Registry } from '@earendil-works/pi-roam/v1';
@@ -18,7 +18,5 @@ export function contributeSkills(self: FacetSelf): void {
 
   const id = 'gr8r-studio';
   const path = join(dirname(pluginFile('plugin.json')), '..', 'skills', id, 'SKILL.md');
-  if (realpathSync(path) === path) {
-    self.contribute(registry, [{ id, text: readFileSync(path, 'utf8') }]);
-  }
+  self.contribute(registry, [{ id, text: readFileSync(path, 'utf8') }]);
 }
