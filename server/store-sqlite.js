@@ -19,7 +19,7 @@ import { DomainError, MAX_SUMMARY_CHARS } from '../src/core/domain.js';
  * @typedef {{ isFullSync?: boolean | undefined; idempotency?: PendingReceipt | undefined }} CommitOptions
  * @typedef {((state: WorkspaceState) => CommittedSnapshot) & ((state: WorkspaceState, opts: CommitOptions) => CommittedSnapshot | Replay)} CommitState
  * @typedef {{
- *   save: (status: number, body: unknown, expectedRev?: number, refresh?: () => void) => string | Replay;
+ *   save: (status: number, body: unknown, expectedRev: number, refresh?: () => void) => string | Replay;
  *   commit: (commitState: CommitState, state: WorkspaceState, status: number, format: (snapshot: CommittedSnapshot) => unknown) => string | Replay;
  * }} IdempotentWrite
  * @typedef {{ set?: Record<string, unknown> | undefined; unset?: string[] | undefined }} MetaPatch
