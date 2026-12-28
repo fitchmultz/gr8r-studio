@@ -1,15 +1,5 @@
 import { DomainError, isPlainObject, rowsOf, hasText, nonEmpty, hasNumber, nonZero } from './base.js';
-import {
-  isArchived,
-  findMember,
-  findProject,
-  mutableTeams,
-  mutableLabels,
-  scrubLabelFiltersInList,
-  scrubViewsLabelFilters,
-  resolveTask,
-  removeMember,
-} from './lookups.js';
+import { isArchived, findMember, findProject, mutableTeams, mutableLabels, scrubViewFilters, resolveTask, removeMember } from './lookups.js';
 import { activeProjectDeps, dropDependencyCycles, activeProjectParent, releasesClaim, clearClaim } from './validation.js';
 import { touchProject } from './activity.js';
 import { makeProjectKey, deleteProject } from './projects.js';
@@ -68,6 +58,13 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   repairFiles();
   repairDocs();
   repairNotifications();
+  if (Array.isArray(d.events)) {
+    const kept = d.events.filter(e => !hasText(e.project) || projects.has(e.project));
+    if (kept.length !== d.events.length) {
+      d.events = kept;
+      rekeyed = true;
+    }
+  }
 
   // 6. Activity
   mergeActivity();
@@ -87,7 +84,10 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
     if (patch.views) {
       targetState.views = applyObjectMap(isPlainObject(targetState.views) ? targetState.views : {}, patch.views);
     }
-    if (Array.isArray(d.labels) && scrubViewsLabelFilters(targetState.views, new Set(d.labels.map(l => l.id)))) {
+    if (Array.isArray(d.labels) && scrubViewFilters(d.savedViews, targetState.views, 'labels', new Set(d.labels.map(l => l.id)))) {
+      rekeyed = true;
+    }
+    if (scrubViewFilters(d.savedViews, targetState.views, 'project', new Set(projects.keys()))) {
       rekeyed = true;
     }
     if (patch.collapsed !== undefined) {
@@ -304,15 +304,6 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
           }
         }
       }
-      for (const sv of rowsOf(d.savedViews)) {
-        if (isPlainObject(sv) && Array.isArray(sv.filters)) {
-          const res = scrubLabelFiltersInList(sv.filters, validLabelIds);
-          if (res.changed) {
-            sv.filters = res.filters;
-            rekeyed = true;
-          }
-        }
-      }
     }
   }
 
@@ -501,6 +492,16 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
         }
       }
 
+      /** @param {WorkspaceTask} raw */
+      function isDuplicateRecurrence(raw) {
+        return (
+          hasText(raw.repeatOf) &&
+          raw.status !== 'canceled' &&
+          !isArchived(raw) &&
+          d.tasks.some(other => other.repeatOf === raw.repeatOf && other.status !== 'canceled' && !isArchived(other))
+        );
+      }
+
       function insertTasks() {
         if (Array.isArray(tasksPatch.created)) {
           for (const raw of tasksPatch.created) {
@@ -509,6 +510,10 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
             }
             const p = projects.get(raw.project);
             if (!p) {
+              rekeyed = true;
+              continue;
+            }
+            if (isDuplicateRecurrence(raw)) {
               rekeyed = true;
               continue;
             }
@@ -538,7 +543,9 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
               continue;
             }
             if (tDiff.fields) {
+              const { labels, deps, attachments } = t;
               mergeTaskFields(t, tDiff.fields);
+              mergeTaskLists(t, tDiff, { labels, deps, attachments });
             }
             if (tDiff.subtasks) {
               t.subtasks = applyGenericKeyedList(rowsOf(t.subtasks), tDiff.subtasks, {
@@ -550,6 +557,47 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
             if (tDiff.fields || tDiff.subtasks) {
               touchProject(d, t.project, tDiff.fields?.set?.updated ?? now);
             }
+          }
+        }
+      }
+
+      /** @param {WorkspaceTask} t @param {TaskPatch} patchItem @param {Pick<WorkspaceTask, 'labels'|'deps'|'attachments'>} current */
+      function mergeTaskLists(t, patchItem, current) {
+        for (const key of /** @type {const} */ (['labels', 'deps'])) {
+          const base = patchItem.base?.[key];
+          if (Array.isArray(base) && Array.isArray(t[key]) && !deepEqual(base, current[key])) {
+            const original = new Set(base);
+            const incoming = new Set(t[key]);
+            const existing = new Set(current[key]);
+            t[key] = [...existing.difference(original.difference(incoming)).union(incoming.difference(original))];
+          }
+        }
+        if (patchItem.attachments) {
+          t.attachments = applyGenericKeyedList(rowsOf(current.attachments), patchItem.attachments, {
+            onAdjust: () => {
+              rekeyed = true;
+            },
+          });
+        } else if (Array.isArray(patchItem.fields?.set?.attachments) && patch.files) {
+          keepConcurrentUploads(t, rowsOf(current.attachments), patch.files);
+        }
+      }
+
+      // Older clients upload a file and replace the whole attachment array.
+      /** @param {WorkspaceTask} t @param {WorkspaceTask['attachments']} before @param {NonNullable<WorkspacePatch['files']>} files */
+      function keepConcurrentUploads(t, before, files) {
+        if (!rowsOf(files.created).some(f => f.task === t.id)) {
+          return;
+        }
+        const known = new Set([...rowsOf(files.deleted), ...rowsOf(files.order), ...t.attachments.map(a => a.id)]);
+        const uploads = new Set(
+          rowsOf(d.files)
+            .filter(f => f.task === t.id)
+            .map(f => f.id),
+        );
+        for (const a of before) {
+          if (hasText(a.id) && !known.has(a.id) && uploads.has(a.id)) {
+            t.attachments.push(a);
           }
         }
       }
@@ -749,7 +797,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
     const willHaveProject = pid =>
       typeof pid === 'string' && Boolean(pid) && !deletedProjIds.has(pid) && (Boolean(findProject(d, pid)) || createdProjIds.has(pid));
 
-    // Pre-rescue tasks, files, and savedViews moved out of a project before deleteProject cascades.
+    // Pre-rescue tasks and project records moved out of a project before deleteProject cascades.
     if (deletedProjIds.size > 0) {
       const beforeTasks = indexById(d.tasks);
       rescueTasks();
@@ -776,7 +824,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
         }
       }
       function rescueProjectRecords() {
-        for (const key of /** @type {const} */ (['files', 'savedViews', 'docs'])) {
+        for (const key of /** @type {const} */ (['files', 'savedViews', 'docs', 'events'])) {
           const upd = patch[key]?.updated;
           if (!upd || !isPlainObject(upd) || !Array.isArray(d[key])) {
             continue;

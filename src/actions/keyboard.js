@@ -2,20 +2,24 @@
 import { $, $$ } from '../core/utils.js';
 import { STATUSES } from '../core/constants.js';
 import { S } from '../core/store.js';
-import { go, render } from '../shell/render.js';
+import { go, render, tryFocus } from '../shell/render.js';
 import { closeModal } from '../overlays/modals.js';
 import { closePop } from '../overlays/popovers.js';
+import { drawerIsModal } from '../overlays/drawer.js';
 import { A, KEY } from './actions.js';
 
 export let gPending = 0;
 document.addEventListener('keydown', e => {
+  if (e.defaultPrevented) return;
   const mod = e.metaKey || e.ctrlKey;
   const t = e.target;
   const typing = t.matches?.('input, textarea, select, [contenteditable="true"]');
   const pl = S.ui.palette;
+  if (e.isComposing || (pl && pl.composing)) return;
   if (mod && e.key.toLowerCase() === 'k') {
     e.preventDefault();
-    pl ? A.closePalette() : A.openPalette();
+    if (pl) A.closePalette();
+    else if (!S.ui.modals.length) A.openPalette();
     return;
   }
   if (mod && e.shiftKey && e.key.toLowerCase() === 'l') {
@@ -24,14 +28,13 @@ document.addEventListener('keydown', e => {
     return;
   }
   // Keep Tab inside whichever surface is modal right now.
-  if (e.key === 'Tab') {
-    const box = pl ? $('.palette') : S.ui.modals.length ? $$('.modal').pop() : S.ui.drawer && S.ui.drawerFull ? $('.drawer') : null;
-    if (box && !pl) {
-      const f = [
-        ...box.querySelectorAll(
-          'a[href],button:not([disabled]),input:not([type=hidden]):not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"]),[contenteditable="true"]',
-        ),
-      ].filter(x => x.offsetParent !== null);
+  if (e.key === 'Tab' && !pl) {
+    const modal = S.ui.modals.length ? $$('.modal').pop() : drawerIsModal() ? $('.drawer') : null;
+    if (modal) {
+      const box = t.closest('.pop.floating') || modal;
+      const f = $$('a[href],button,input,select,textarea,[tabindex],[contenteditable="true"]', box).filter(
+        x => !x.disabled && x.getAttribute('tabindex') !== '-1' && x.offsetParent !== null,
+      );
       if (f.length) {
         const i = f.indexOf(document.activeElement);
         if (e.shiftKey && i <= 0) {
@@ -49,18 +52,42 @@ document.addEventListener('keydown', e => {
   }
   // Arrow keys move through open menus and pickers.
   if (S.ui.pop && !pl && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End')) {
-    const items = $$('.pop.floating .mi:not(:disabled), .pop.floating .valbtn, .pop.floating [data-a="popPick"]').filter(x => x.offsetParent !== null);
-    if (items.length) {
-      e.preventDefault();
-      const i = items.indexOf(document.activeElement);
-      const n =
-        e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : e.key === 'ArrowDown' ? (i + 1) % items.length : (i - 1 + items.length) % items.length;
-      items[n].focus();
-      return;
+    if (t.closest?.('.pop.floating')) {
+      if ((e.key === 'Home' || e.key === 'End') && t.matches?.('input, textarea, [contenteditable="true"]')) return;
+      const raw = $$('.pop.floating .mi:not(:disabled), .pop.floating .valbtn, .pop.floating [data-a="popPick"]').filter(x => x.offsetParent !== null);
+      const items = [
+        ...new Set(
+          raw.map(x => (x.matches('input, button, select, textarea, [tabindex]') ? x : x.querySelector('input:not([type=hidden]), button, [tabindex]') || x)),
+        ),
+      ];
+      if (items.length) {
+        e.preventDefault();
+        const i = items.indexOf(document.activeElement);
+        const n =
+          e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : e.key === 'ArrowDown' ? (i + 1) % items.length : (i - 1 + items.length) % items.length;
+        items[n].focus();
+        return;
+      }
     }
   }
   if (pl) {
     const n = pl._flat?.length || 0;
+    const inScope = !!t.closest?.('.pal-scope');
+    if (inScope && pl.mode === 'search' && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+      const tabs = $$('.pal-scope [role="tab"]');
+      const cur = tabs.indexOf(t.closest('[role="tab"]'));
+      const idx =
+        e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : e.key === 'ArrowRight' ? (cur + 1) % tabs.length : (cur - 1 + tabs.length) % tabs.length;
+      if (tabs[idx]) {
+        e.preventDefault();
+        pl.scope = tabs[idx].dataset.v || 'all';
+        pl.hl = 0;
+        render();
+        $$('.pal-scope [role="tab"]')[idx]?.focus();
+      }
+      return;
+    }
+    if (inScope && (e.key === 'Enter' || e.key === ' ')) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       pl.hl = (pl.hl + 1) % Math.max(n, 1);
@@ -86,13 +113,23 @@ document.addEventListener('keydown', e => {
       return;
     }
     if (e.key === 'Tab') {
-      e.preventDefault();
-      pl.mode = pl.mode === 'cmd' ? 'search' : 'cmd';
-      pl.hl = 0;
-      render();
+      if (pl.mode !== 'search') {
+        e.preventDefault();
+        pl.mode = pl.mode === 'cmd' ? 'search' : 'cmd';
+        pl.hl = 0;
+        render();
+        return;
+      }
+      const targets = [$('#pal-in'), $('.pal-scope [role="tab"][tabindex="0"]')].filter(Boolean);
+      if (targets.length) {
+        e.preventDefault();
+        const i = targets.indexOf(document.activeElement);
+        const next = e.shiftKey ? (i <= 0 ? targets.length - 1 : i - 1) : (i + 1) % targets.length;
+        targets[next]?.focus();
+      }
       return;
     }
-    if (e.key === 'Backspace' && !pl.q && pl.mode !== 'cmd') {
+    if (e.key === 'Backspace' && !pl.q && pl.mode !== 'cmd' && !inScope) {
       e.preventDefault();
       pl.mode = 'cmd';
       render();
@@ -101,6 +138,7 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (e.key === 'Escape') {
+    if (t.dataset?.keyEnter === 'blur') t.value = t.defaultValue;
     if (S.ui.pop) {
       closePop();
       return;
@@ -111,8 +149,10 @@ document.addEventListener('keydown', e => {
       return;
     }
     if (S.ui.editCell) {
+      const { opener } = S.ui.editCell;
       S.ui.editCell = null;
       render();
+      tryFocus(opener);
       return;
     }
     if (S.ui.composer) {

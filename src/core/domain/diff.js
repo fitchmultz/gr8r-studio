@@ -1,6 +1,6 @@
 import { LABELS, TEAMS_SEED } from '../constants.js';
-import { DomainError, UNSAFE_OBJECT_IDS, isPlainObject, hasText } from './base.js';
-/** @import { WorkspaceTask, WorkspaceComment, WorkspaceActivity, WorkspaceData, WorkspaceState, FieldPatch, ListPatch, WorkspacePatch } from '../../../types/fork-domain.js' */
+import { DomainError, UNSAFE_OBJECT_IDS, isPlainObject, hasText, rowsOf } from './base.js';
+/** @import { WorkspaceTask, WorkspaceComment, WorkspaceActivity, WorkspaceData, WorkspaceState, FieldPatch, ListPatch, TaskPatch, WorkspacePatch } from '../../../types/fork-domain.js' */
 
 /* ---------- atomic field-level workspace diff & merge ---------- */
 export const UNSAFE_KEYS = UNSAFE_OBJECT_IDS;
@@ -17,6 +17,9 @@ export const KNOWN_DATA_KEYS = new Set([
   'comments',
   'activity',
   'prWatermarks',
+  'activityTotal',
+  'notifTotal',
+  'unreadInboxCount',
   ...KEYED_DATA_LISTS,
 ]);
 
@@ -281,7 +284,26 @@ function diffTaskItem(baseTask, nextTask) {
   if (!fields && !subtasks) {
     return null;
   }
-  return { ...(fields ? { fields } : {}), ...(subtasks ? { subtasks } : {}) };
+  // Keep the full field replacements for older peers. Newer peers can merge concurrent edits.
+  /** @type {TaskPatch} */
+  const patch = { ...(fields ? { fields } : {}), ...(subtasks ? { subtasks } : {}) };
+  for (const key of /** @type {const} */ (['labels', 'deps'])) {
+    if (Array.isArray(fields?.set[key])) {
+      patch.base ??= {};
+      patch.base[key] = [...rowsOf(baseTask[key])];
+    }
+  }
+  if (Array.isArray(fields?.set.attachments)) {
+    const before = rowsOf(baseTask.attachments);
+    const after = nextTask.attachments;
+    if ([...before, ...after].every(a => hasText(a.id) && !UNSAFE_KEYS.has(a.id))) {
+      const changes = diffKeyedList(before, after, diffPlainFields);
+      if (changes) {
+        patch.attachments = changes;
+      }
+    }
+  }
+  return patch;
 }
 
 /** @param {WorkspaceComment} baseComment @param {WorkspaceComment} nextComment */

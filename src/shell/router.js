@@ -3,7 +3,7 @@ import { canSeeProject, findTask, resolveProject, resolveTask } from '../core/do
 /**
  * @typedef {import('../../types/fork-domain.js').WorkspaceData} WorkspaceData
  * @typedef {import('../../types/fork-domain.js').WorkspacePrefs} WorkspacePrefs
- * @typedef {{ id?: string; tab?: string; doc?: string; sec?: string; [key: string]: unknown }} RouteParams
+ * @typedef {{ id?: string; tab?: string; doc?: string; file?: string; sec?: string; [key: string]: unknown }} RouteParams
  * @typedef {{ gr8rDrawerDepth: number; underlyingRoute: string; underlyingParams: RouteParams }} RouteHistoryState
  * @typedef {{
  *   empty?: boolean;
@@ -34,7 +34,7 @@ import { canSeeProject, findTask, resolveProject, resolveTask } from '../core/do
  *   replaceState: (data: unknown, unused: string, url?: string) => void;
  *   go: (delta?: number) => void;
  * }} HistoryLike
- * @typedef {{ initial?: boolean; fromHash?: boolean; historyState?: unknown }} ApplyHashOptions
+ * @typedef {{ initial?: boolean; fromHash?: boolean; historyState?: unknown; deferUnresolved?: boolean }} ApplyHashOptions
  */
 
 /** @type {Record<string, string>} */
@@ -173,20 +173,24 @@ function buildProjectDocsHash(projRef, pid, params, data, docSel) {
  * @param {RouteParams | null | undefined} params
  * @param {WorkspaceData | null | undefined} data
  * @param {Record<string, string> | null | undefined} docSel
+ * @param {string} [defaultTab]
  * @returns {string}
  */
-function buildProjectHash(params, data, docSel) {
-  const paramId = typeof params?.id === 'string' ? params.id : '';
-  const p = paramId.length > 0 && data ? resolveProject(data, paramId) : null;
-  const projRef = p ? p.key.toLowerCase() : paramId;
-  if (projRef.length === 0) {
+function buildProjectHash(params, data, docSel, defaultTab = 'board') {
+  if (typeof params?.id !== 'string' || params.id.length === 0) {
     return '#/projects';
   }
-  const tab = typeof params?.tab === 'string' && params.tab.length > 0 ? params.tab : 'board';
+  const paramId = params.id;
+  const p = data ? resolveProject(data, paramId) : null;
+  const projRef = p ? p.key.toLowerCase() : paramId;
+  const tab = typeof params.tab === 'string' && params.tab.length > 0 ? params.tab : 'board';
   if (tab === 'docs') {
     return buildProjectDocsHash(projRef, p ? p.id : paramId, params, data, docSel);
   }
-  return tab === 'board' ? `#/project/${safeSeg(projRef)}` : `#/project/${safeSeg(projRef)}/${safeSeg(tab)}`;
+  if (tab === 'files' && typeof params.file === 'string' && params.file.length > 0) {
+    return `#/project/${safeSeg(projRef)}/files/${safeSeg(params.file)}`;
+  }
+  return tab === defaultTab ? `#/project/${safeSeg(projRef)}` : `#/project/${safeSeg(projRef)}/${safeSeg(tab)}`;
 }
 
 /**
@@ -211,14 +215,15 @@ function resolveDrawerSegment(drawerRef, data) {
  * @param {string | { id?: string; key?: string } | null} [drawerRef]
  * @param {WorkspaceData | null} [data]
  * @param {Record<string, string> | null} [docSel]
+ * @param {string} [defaultTab]
  * @returns {string}
  */
-export function buildRouteHash(route, params = {}, drawerRef = null, data = null, docSel = null) {
+export function buildRouteHash(route, params = {}, drawerRef = null, data = null, docSel = null, defaultTab = 'board') {
   if (drawerRef !== null && (typeof drawerRef !== 'string' || drawerRef.length > 0)) {
     return `#/task/${safeSeg(resolveDrawerSegment(drawerRef, data))}`;
   }
   if (route === 'project') {
-    return buildProjectHash(params, data, docSel);
+    return buildProjectHash(params, data, docSel, defaultTab);
   }
   if (route === 'settings' && typeof params?.sec === 'string' && params.sec.length > 0) {
     return `#/settings/${safeSeg(params.sec)}`;
@@ -234,9 +239,10 @@ export function buildRouteHash(route, params = {}, drawerRef = null, data = null
  * @param {string | undefined} arg2
  * @param {string | undefined} arg3
  * @param {WorkspaceData | null | undefined} data
+ * @param {string} defaultTab
  * @returns {ParsedRoute}
  */
-function parseProjectRoute(arg1, arg2, arg3, data) {
+function parseProjectRoute(arg1, arg2, arg3, data, defaultTab) {
   if (arg1 === undefined || arg1.length === 0) {
     return { route: 'projects', params: {}, drawer: null };
   }
@@ -244,12 +250,19 @@ function parseProjectRoute(arg1, arg2, arg3, data) {
   if (!p) {
     return { route: '404', params: {}, drawer: null, unresolved: true };
   }
-  const tab = arg2 !== undefined && arg2.length > 0 ? arg2 : 'board';
+  const tab = arg2 !== undefined && arg2.length > 0 ? arg2 : defaultTab;
   /** @type {RouteParams} */
   const params = { id: p.id, tab };
-  if (tab === 'docs' && arg3 !== undefined && arg3.length > 0) {
-    const doc = (data?.docs ?? []).find(d => d.project === p.id && (d.id === arg3 || d.slug === arg3));
-    params.doc = doc ? doc.id : arg3;
+  if (arg3 !== undefined) {
+    if (tab === 'docs') {
+      const doc = data?.docs.find(d => d.project === p.id && (d.id === arg3 || d.slug === arg3));
+      params.doc = doc?.id ?? arg3;
+    } else if (tab === 'files') {
+      if (data?.files.some(f => f.project === p.id && f.id === arg3) !== true) {
+        return { route: '404', params: {}, drawer: null, unresolved: true };
+      }
+      params.file = arg3;
+    }
   }
   return { route: 'project', params, drawer: null };
 }
@@ -257,9 +270,10 @@ function parseProjectRoute(arg1, arg2, arg3, data) {
 /**
  * @param {string | undefined} arg1
  * @param {WorkspaceData | null | undefined} data
+ * @param {string} defaultTab
  * @returns {ParsedRoute}
  */
-function parseTaskRoute(arg1, data) {
+function parseTaskRoute(arg1, data, defaultTab) {
   if (arg1 === undefined || arg1.length === 0) {
     return { route: 'tasks', params: {}, drawer: null };
   }
@@ -269,15 +283,16 @@ function parseTaskRoute(arg1, data) {
   }
   const p = data ? resolveProject(data, t.project) : null;
   const allowed = !p || (data !== null && data !== undefined && canSeeProject(data, p, data.me));
-  return { route: 'project', params: { id: t.project, tab: 'board' }, drawer: allowed ? t.id : null, preserveRoute: true };
+  return { route: 'project', params: { id: t.project, tab: defaultTab }, drawer: allowed ? t.id : null, preserveRoute: true };
 }
 
 /**
  * @param {string | null | undefined} hash
  * @param {WorkspaceData | null} [data]
+ * @param {string} [defaultTab]
  * @returns {ParsedRoute}
  */
-export function parseRouteHash(hash, data = null) {
+export function parseRouteHash(hash, data = null, defaultTab = 'board') {
   const raw = (hash ?? '').replace(/^#/, '');
   if (raw.length === 0 || raw === '/') {
     return { empty: true, route: 'home', params: {}, drawer: null };
@@ -295,10 +310,10 @@ export function parseRouteHash(hash, data = null) {
   const head = headRaw.toLowerCase();
 
   if (head === 'project') {
-    return parseProjectRoute(arg1, arg2, arg3, data);
+    return parseProjectRoute(arg1, arg2, arg3, data, defaultTab);
   }
   if (head === 'task') {
-    return parseTaskRoute(arg1, data);
+    return parseTaskRoute(arg1, data, defaultTab);
   }
   if (head === 'settings') {
     return { route: 'settings', params: arg1 !== undefined && arg1.length > 0 ? { sec: arg1 } : {}, drawer: null };
@@ -359,16 +374,17 @@ function hasUnderlyingPageChanged(hist, route, params, data) {
  * @param {boolean} pageChanged
  * @param {number} depth
  * @param {boolean} replace
+ * @param {string} defaultTab
  * @returns {boolean}
  */
-function maybeSeedPageEntry(hist, ui, data, pageChanged, depth, replace) {
+function maybeSeedPageEntry(hist, ui, data, pageChanged, depth, replace, defaultTab) {
   const coldTaskUrl = depth === 0 && (replace || parseRouteHash(readLocationHashFrom(globalThis), data).preserveRoute === true);
   if (!pageChanged && !coldTaskUrl) {
     return false;
   }
   // Keep a real page entry below the drawer. A cold task URL already occupies
   // the current entry; an in-app desktop navigation instead adds a new page.
-  const pageHash = buildRouteHash(ui.route, ui.params, null, data, ui.docSel);
+  const pageHash = buildRouteHash(ui.route, ui.params, null, data, ui.docSel, defaultTab);
   const pageState = buildHistoryState(ui.route, ui.params);
   if (pageChanged) {
     hist.pushState(pageState, '', pageHash);
@@ -401,21 +417,21 @@ function commitHistoryEntry(hist, route, params, depth, nextHash, replace, hasDr
 /**
  * @param {RouterUiState} ui
  * @param {WorkspaceData} data
- * @param {{ replace?: boolean; pageChanged?: boolean }} [options]
+ * @param {{ replace?: boolean; pageChanged?: boolean; defaultTab?: string }} [options]
  */
-export function syncRouteHistory(ui, data, { replace = false, pageChanged = false } = {}) {
+export function syncRouteHistory(ui, data, { replace = false, pageChanged = false, defaultTab = 'board' } = {}) {
   const hist = readHistoryFrom(globalThis);
   if (!hist) {
     return;
   }
   const { route, params, drawer, docSel } = ui;
   const hasDrawer = typeof drawer === 'string' && drawer.length > 0;
-  const nextHash = buildRouteHash(route, params, hasDrawer ? drawer : null, data, docSel);
+  const nextHash = buildRouteHash(route, params, hasDrawer ? drawer : null, data, docSel, defaultTab);
   let depth = hasDrawer ? (ui.drawerHistoryDepth ?? 0) : 0;
   const nextPageChanged = pageChanged || (depth > 0 && hasUnderlyingPageChanged(hist, route, params, data));
   let nextReplace = replace;
 
-  if (hasDrawer && maybeSeedPageEntry(hist, ui, data, nextPageChanged, depth, nextReplace)) {
+  if (hasDrawer && maybeSeedPageEntry(hist, ui, data, nextPageChanged, depth, nextReplace, defaultTab)) {
     depth = 0;
     nextReplace = false;
   }
@@ -517,6 +533,14 @@ function applyDrawerAndOverlayState(ui, prefs, parsed, nextDepth, fromHash) {
 }
 
 /**
+ * @param {WorkspacePrefs} prefs
+ * @returns {string}
+ */
+function defaultProjectTab(prefs) {
+  return typeof prefs.defaultTab === 'string' && prefs.defaultTab.length > 0 ? prefs.defaultTab : 'board';
+}
+
+/**
  * @param {RouterUiState} ui
  * @param {WorkspacePrefs} prefs
  * @param {WorkspaceData} data
@@ -525,7 +549,10 @@ function applyDrawerAndOverlayState(ui, prefs, parsed, nextDepth, fromHash) {
  * @returns {ParsedRoute}
  */
 export function applyParsedHashToUi(ui, prefs, data, hash, opt = {}) {
-  const parsed = parseRouteHash(hash, data);
+  const parsed = parseRouteHash(hash, data, defaultProjectTab(prefs));
+  if (opt.deferUnresolved === true && parsed.unresolved === true) {
+    return parsed;
+  }
   const fromHash = opt.fromHash === true;
   if (parsed.empty === true) {
     const home = typeof prefs.home === 'string' && prefs.home.length > 0 ? prefs.home : 'home';

@@ -174,6 +174,9 @@ export function displayValue(value) {
   return '';
 }
 
+/** @param {unknown} value */
+export const singleLine = value => displayValue(value).replace(/[\r\n\t]+/g, ' ');
+
 /**
  * @param {unknown} err
  * @returns {string}
@@ -200,9 +203,6 @@ export function errorMessage(err) {
  */
 export function errorCode(err) {
   if (isRecord(err) && typeof err.code === 'string') {
-    return err.code;
-  }
-  if (err instanceof Error && 'code' in err && typeof err.code === 'string') {
     return err.code;
   }
   return;

@@ -1,18 +1,42 @@
 /* ---------- drag & drop ---------- */
-import { $, $$, addD, diffD, fmtDate, iso, parse } from '../core/utils.js';
+import { $, $$, addD, dOff, diffD, fmtDate, iso, parse } from '../core/utils.js';
 import { PR, ST } from '../core/constants.js';
 import { D, S, proj, save, task } from '../core/store.js';
 import { mutate, toast } from '../ui/toast.js';
 import { fxSet, render } from '../shell/render.js';
 import { viewOf } from '../shell/view-engine.js';
+import { manualColumn } from '../views/board.js';
 import { applyPatch, handleFiles, updateTask } from './actions.js';
 
-export let DRAG = null;
-export function clearDropMarks() {
-  $$('.drop-line').forEach(x => x.remove());
-  $$('.over').forEach(x => x.classList.remove('over'));
-  $$('.drop-before,.drop-after').forEach(x => x.classList.remove('drop-before', 'drop-after'));
-  $$('.dragging').forEach(x => x.classList.remove('dragging'));
+let DRAG = null;
+function clearTarget() {
+  DRAG?.target?.classList.remove('over', 'drop-before', 'drop-after');
+  if (DRAG) DRAG.target = null;
+  $('.drop-line')?.remove();
+}
+function clearDropMarks() {
+  clearTarget();
+  DRAG?.source.classList.remove('dragging');
+  DRAG = null;
+  $$('.dropzone.over,.drawer.over').forEach(x => x.classList.remove('over'));
+}
+function between(prev, next, dir) {
+  if (prev && next) return (prev.order + next.order) / 2;
+  return prev ? prev.order + dir : next.order - dir;
+}
+function moveCard(d, target) {
+  const t = task(d.id);
+  const { key, dropCol: status } = target.dataset;
+  const moved = t.status !== status;
+  const patch = moved ? { status } : {};
+  if (manualColumn(key, status)) {
+    const cards = $$('[data-drag-card]', target).filter(c => c !== d.source);
+    const i = d.before ? cards.indexOf(d.before) : cards.length;
+    if (cards.length) patch.order = between(task(cards[i - 1]?.dataset.dragCard), task(cards[i]?.dataset.dragCard), S.views[key].sort.dir);
+  }
+  fxSet({ moved: t.id });
+  mutate(() => applyPatch(t, patch));
+  if (moved) toast(`Moved “${t.title}” to ${ST[status].name}`, { ms: 2200 });
 }
 document.addEventListener('dragstart', e => {
   const card = e.target.closest?.('[data-drag-card]'),
@@ -20,27 +44,27 @@ document.addEventListener('dragstart', e => {
     cal = e.target.closest?.('[data-drag-cal]');
   const el = card || row || cal;
   if (!el) return;
-  DRAG = card ? { type: 'card', id: card.dataset.dragCard } : row ? { type: 'row', id: row.dataset.dragRow } : { type: 'cal', id: cal.dataset.dragCal };
+  const source = row ? row.closest('.trow') : el;
+  DRAG = { source, type: card ? 'card' : row ? 'row' : 'cal', id: source.dataset.id };
   e.dataTransfer.effectAllowed = 'move';
   try {
     e.dataTransfer.setData('text/plain', DRAG.id);
   } catch {
     /* not supported here; safe to skip */
   }
-  const vis = row ? row.closest('.trow') : el;
+
   if (row)
     try {
-      e.dataTransfer.setDragImage(vis, 20, 18);
+      e.dataTransfer.setDragImage(source, 20, 18);
     } catch {
       /* not supported here; safe to skip */
     }
   S.ui.pop = null;
-  setTimeout(() => vis.classList.add('dragging'), 0);
+  setTimeout(() => {
+    if (DRAG?.source === source) source.classList.add('dragging');
+  }, 0);
 });
-document.addEventListener('dragend', () => {
-  DRAG = null;
-  clearDropMarks();
-});
+document.addEventListener('dragend', clearDropMarks);
 document.addEventListener('dragover', e => {
   const hasFiles = e.dataTransfer && [...(e.dataTransfer.types || [])].includes('Files');
   if (hasFiles) {
@@ -55,49 +79,49 @@ document.addEventListener('dragover', e => {
   if (!DRAG) return;
   if (DRAG.type === 'card') {
     const col = e.target.closest('[data-drop-col]');
-    if (!col) return;
+    const body = col?.querySelector('[data-col-body]');
+    if (!body || !DRAG.source.closest('.board')?.contains(col)) return clearTarget();
+    const manual = manualColumn(col.dataset.key, col.dataset.dropCol);
+    if (!manual && col.contains(DRAG.source)) return clearTarget();
     e.preventDefault();
-    $$('.bcol.over').forEach(x => x !== col && x.classList.remove('over'));
+    if (DRAG.target !== col) clearTarget();
+    DRAG.target = col;
     col.classList.add('over');
-    const body = col.querySelector('[data-col-body]');
-    if (!body) return;
-    const cards = [...body.querySelectorAll('.kcard:not(.dragging)')];
-    const after = cards.find(c => {
+    if (!manual) return;
+    const before = $$('[data-drag-card]', body).find(c => {
       const r = c.getBoundingClientRect();
-      return e.clientY < r.top + r.height / 2;
+      return c !== DRAG.source && e.clientY < r.top + r.height / 2;
     });
-    let line = $('.drop-line');
-    if (!line) {
-      line = document.createElement('div');
-      line.className = 'drop-line';
-    }
-    const ref = after || body.querySelector('.addcard, .composer');
-    if (line.nextSibling !== ref || line.parentNode !== body) body.insertBefore(line, ref);
-    DRAG.col = col.dataset.dropCol;
-    DRAG.before = after ? after.dataset.dragCard : null;
+    const line = $('.drop-line') || document.createElement('div');
+    line.className = 'drop-line';
+    const ref = before || $('.addcard, .composer', body);
+    if (line.parentNode !== body || line.nextSibling !== ref) body.insertBefore(line, ref);
+    DRAG.before = before;
   } else if (DRAG.type === 'row') {
     const row = e.target.closest('.trow[data-task-row]');
-    if (!row || row.dataset.taskRow === DRAG.id) return;
+    if (!row || row === DRAG.source || !DRAG.source.closest('.tlist')?.contains(row)) return clearTarget();
+    const v = viewOf(row.dataset.lkey);
+    if (v.group === 'due' && row.dataset.group !== DRAG.source.dataset.group && !['today', 'nodate'].includes(row.dataset.group)) return clearTarget();
     e.preventDefault();
     const r = row.getBoundingClientRect();
     const before = e.clientY < r.top + r.height / 2;
-    $$('.drop-before,.drop-after').forEach(x => x.classList.remove('drop-before', 'drop-after'));
+    clearTarget();
     row.classList.add(before ? 'drop-before' : 'drop-after');
-    DRAG.target = row.dataset.taskRow;
-    DRAG.pos = before ? 'before' : 'after';
-    DRAG.group = row.dataset.group;
-    DRAG.lkey = row.dataset.lkey;
+    DRAG.target = row;
+    DRAG.before = before;
   } else if (DRAG.type === 'cal') {
     const day = e.target.closest('[data-drop-day]');
-    if (!day) return;
+    if (!day) return clearTarget();
     e.preventDefault();
-    $$('.over').forEach(x => x !== day && x.classList.remove('over'));
+    if (DRAG.target !== day) clearTarget();
     day.classList.add('over');
-    DRAG.day = day.dataset.dropDay;
+    DRAG.target = day;
   }
 });
 document.addEventListener('dragleave', e => {
-  const dz = e.target.closest?.('.dropzone');
+  const target = DRAG?.target;
+  if (target?.contains(e.target) && !target.contains(e.relatedTarget)) clearTarget();
+  const dz = e.target.closest?.('.dropzone,.drawer');
   if (dz && !dz.contains(e.relatedTarget)) dz.classList.remove('over');
 });
 document.addEventListener('drop', e => {
@@ -117,63 +141,48 @@ document.addEventListener('drop', e => {
   if (!DRAG) return;
   e.preventDefault();
   const d = DRAG;
-  DRAG = null;
+  const target = d.target?.contains(e.target) ? d.target : null;
   clearDropMarks();
-  if (d.type === 'card' && d.col) {
+  if (!target) return;
+  if (d.type === 'card') {
+    moveCard(d, target);
+  } else if (d.type === 'row') {
     const t = task(d.id);
-    const colTs = D()
-      .tasks.filter(x => x.status === d.col && x.id !== t.id && !x.archived)
-      .sort((a, b) => a.order - b.order);
-    let order;
-    if (d.before) {
-      const i = colTs.findIndex(x => x.id === d.before);
-      const prev = colTs[i - 1];
-      const nx = colTs[i];
-      order = prev ? (prev.order + nx.order) / 2 : nx.order - 1;
-    } else order = colTs.length ? colTs[colTs.length - 1].order + 1 : t.order;
-    const moved = t.status !== d.col;
-    fxSet({ moved: t.id });
-    mutate(() => {
-      t.order = order;
-      if (moved) applyPatch(t, { status: d.col });
-    });
-    if (moved) toast(`Moved “${t.title}” to ${ST[d.col].name}`, { ms: 2200 });
-  } else if (d.type === 'row' && d.target) {
-    const t = task(d.id),
-      tg = task(d.target);
-    const key = d.lkey;
-    const v = key ? viewOf(key) : null;
-    const all = D()
-      .tasks.filter(x => !x.archived && x.id !== t.id)
-      .sort((a, b) => a.order - b.order);
-    const i = all.findIndex(x => x.id === tg.id);
-    const nb = d.pos === 'before' ? all[i - 1] : all[i + 1];
-    const order = nb ? (tg.order + nb.order) / 2 : tg.order + (d.pos === 'before' ? -1 : 1);
-    const patch = {};
-    if (v && d.group) {
-      const g = v.group;
-      if (g === 'status' && ST[d.group]) patch.status = d.group;
-      if (g === 'priority' && PR[d.group]) patch.priority = d.group;
-      if (g === 'assignee') patch.assignee = d.group === 'none' ? null : d.group;
-      if (g === 'project' && proj(d.group)) patch.project = d.group;
+    const { lkey, group, taskRow } = target.dataset;
+    const v = viewOf(lkey);
+    const dir = v.sort.f === 'manual' ? v.sort.dir : 1;
+    const ids = new Set(
+      $$('[data-task-row]', target.closest('.tlist'))
+        .filter(row => row.dataset.group === group && row !== d.source)
+        .map(row => row.dataset.taskRow),
+    );
+    const rows = D()
+      .tasks.filter(x => ids.has(x.id))
+      .sort((a, b) => (a.order - b.order) * dir);
+    const i = rows.findIndex(x => x.id === taskRow) + (d.before ? 0 : 1);
+    const patch = { order: between(rows[i - 1], rows[i], dir) };
+    if (v.group === 'status' && ST[group]) patch.status = group;
+    if (v.group === 'priority' && PR[group]) patch.priority = group;
+    if (v.group === 'assignee') patch.assignee = group === 'none' ? null : group;
+    if (v.group === 'project' && proj(group)) patch.project = group;
+    if (v.group === 'due' && group !== d.source.dataset.group) {
+      if (group === 'today') patch.due = dOff(0);
+      else if (group === 'nodate') patch.due = null;
     }
-    let switched = false;
+    const switched = v.sort.f !== 'manual';
     mutate(() => {
-      t.order = order;
       applyPatch(t, patch);
-      if (v && v.sort.f !== 'manual') {
-        v.sort = { f: 'manual', dir: 1 };
-        switched = true;
-      }
+      if (switched) v.sort = { f: 'manual', dir: 1 };
     });
     if (switched) toast('Sorted manually to keep your order', { kind: 'info', ms: 2200 });
-  } else if (d.type === 'cal' && d.day) {
+  } else if (d.type === 'cal') {
+    const day = target.dataset.dropDay;
     const t = task(d.id);
-    if (t.due === d.day) return;
+    if (t.due === day) return;
     const len = t.start && t.due ? diffD(parse(t.due), parse(t.start)) : null;
     fxSet({ moved: t.id });
-    updateTask(t.id, { due: d.day, ...(len != null ? { start: iso(addD(parse(d.day), -len)) } : {}) });
-    toast(`Rescheduled “${t.title}” to ${fmtDate(d.day)}`, { ms: 2200 });
+    updateTask(t.id, { due: day, ...(len != null ? { start: iso(addD(parse(day), -len)) } : {}) });
+    toast(`Rescheduled “${t.title}” to ${fmtDate(day)}`, { ms: 2200 });
   }
 });
 
@@ -241,7 +250,10 @@ document.addEventListener('pointerdown', e => {
       render();
       return;
     }
-    updateTask(t.id, { due: iso(addD(parse(t.due), days)), start: t.start ? iso(addD(parse(t.start), days)) : null });
+    updateTask(t.id, {
+      ...(t.due ? { due: iso(addD(parse(t.due), days)) } : {}),
+      ...(t.start ? { start: iso(addD(parse(t.start), days)) } : {}),
+    });
     toast(`Moved “${t.title}” ${Math.abs(days)} day${Math.abs(days) > 1 ? 's' : ''} ${days > 0 ? 'later' : 'earlier'}`, { ms: 2200 });
   };
   addEventListener('pointermove', mv);

@@ -2,13 +2,12 @@
    ACTIONS · INPUT HANDLERS · DRAG & DROP · KEYBOARD · INIT
    ===================================================================== */
 import { $, $$, addD, dOff, esc, fmtDate, iso, parse, uid } from '../core/utils.js';
-import { PR, PSTAT, isClosedStatus } from '../core/constants.js';
+import { PR, PSTAT, VIEW_SORT_LABELS, isClosedStatus } from '../core/constants.js';
 import { seed } from '../data/seed.js';
 import {
   D,
   S,
   adjustUnreadCount,
-  allTasks,
   calendarDate,
   canSee,
   captureUndo,
@@ -41,6 +40,7 @@ import {
   deleteLabel as domainDeleteLabel,
   deleteProject as domainDeleteProject,
   deleteTasks as domainDeleteTasks,
+  deleteWorkspaceFile,
   duplicateProject as domainDuplicateProject,
   duplicateTask as domainDuplicateTask,
   releaseTask as domainReleaseTask,
@@ -49,19 +49,22 @@ import {
   updateDoc as domainUpdateDoc,
   updateLabel as domainUpdateLabel,
   updateProject as domainUpdateProject,
+  visibleProjectsOf,
   updateSubtask as domainUpdateSubtask,
 } from '../core/domain.js';
 import { isSyncEnabled, loadMoreFeed, markAllInboxReadRemote, syncNow, uploadBlobToServer } from '../core/sync.js';
 import { dismissOlder } from '../features/needs-inbox.js';
 import { hiddenMissionProjectIds, toggleHiddenMissionProject } from '../features/mission-control.js';
 import { specSource } from '../components/spec-reader.js';
-import { fileType, formatAgentLabel, fsize } from '../ui/helpers.js';
+import { manualColumn } from '../views/board.js';
+import { fileType, formatAgentLabel, fsize, revokeAttachmentUrl } from '../ui/helpers.js';
 import { effectiveDark } from '../core/theme.js';
 import { mutate, toast } from '../ui/toast.js';
-import { autosize, buildRouteHash, dismissDrawerInHistory, focusKey, fxSet, go, render, syncHashToState } from '../shell/render.js';
+import { autosize, buildRouteHash, dismissDrawerInHistory, focusKey, fxSet, go, render, syncHashToState, tryFocus } from '../shell/render.js';
 import { viewOf } from '../shell/view-engine.js';
 import { TEMPLATES, closeModal, openModal } from '../overlays/modals.js';
 import { closePop, openPop, tgt } from '../overlays/popovers.js';
+import { focusPopover } from '../overlays/popover-interaction.js';
 
 export const A = {},
   IN = {},
@@ -70,6 +73,28 @@ export const A = {},
   BLUR = {};
 
 export { RECUR_DAYS };
+
+// History navigation can clear the active editor without closing it explicitly.
+const specDrafts = new Map();
+function clearSpecEdit() {
+  if (S.ui.specEdit) specDrafts.delete(S.ui.specEdit.id);
+  S.ui.specEdit = null;
+}
+function discardSpec(next) {
+  const draft = S.ui.specEdit;
+  const run = () => {
+    clearSpecEdit();
+    next();
+  };
+  if (!draft || draft.value === draft.base) return run();
+  confirmDlg({
+    title: 'Discard specification changes?',
+    body: 'Your unsaved changes to this specification will be lost.',
+    ok: 'Discard changes',
+    danger: true,
+    run,
+  });
+}
 
 /* ---------- task mutations ---------- */
 export function createTask(f) {
@@ -83,7 +108,7 @@ export function applyPatch(t, patch) {
   if (res.spawned) fxSet({ added: res.spawned.id });
   return res.messages;
 }
-export function updateTask(id, patch) {
+export function updateTask(id, patch, opt = {}) {
   if (id === '__form') {
     Object.assign(S.ui.form, patch);
     render();
@@ -92,12 +117,16 @@ export function updateTask(id, patch) {
   const t = task(id);
   if (!t) return;
   let msgs = [];
-  if (
+  try {
     mutate(() => {
       msgs = applyPatch(t, patch);
-    })
-  )
+    }, opt);
     msgs.forEach(m => toast(m, { kind: 'info' }));
+    return true;
+  } catch (err) {
+    toast(err?.message || 'Could not update task', { kind: 'err' });
+    return false;
+  }
 }
 export function confirmDlg(o) {
   S.ui.confirmText = '';
@@ -146,6 +175,7 @@ A.go = el => {
   else if (r === 'project') p.tab = S.prefs.defaultTab || 'board';
   if (el.dataset.sec) p.sec = el.dataset.sec;
   S.ui.palette = null;
+  while (S.ui.modals.length) closeModal();
   const tabOnly = r === 'project' && S.ui.route === 'project' && S.ui.params.id === p.id;
   go(r, p, { tab: tabOnly });
 };
@@ -235,7 +265,7 @@ A.pop = (el, e) => {
   }
   openPop(el, e);
 };
-A.ctxBtn = el => {
+A.ctxBtn = (el, e) => {
   const r = el.getBoundingClientRect();
   const d = el.dataset;
   const p = S.ui.pop;
@@ -243,11 +273,14 @@ A.ctxBtn = el => {
     closePop();
     return;
   }
+  S.ui.popOpener = focusKey(el);
   S.ui.pop = { type: 'ctx', ctx: d.ctx, id: d.id, key: d.key, vid: d.vid, x: r.left, y: r.bottom + 4, top: r.top, w: r.width };
   render();
+  focusPopover(document.querySelector('.pop.floating'), e);
 };
 A.popPick = el => {
   const p = S.ui.pop;
+  if (!p) return;
   let v = el.dataset.v;
   if (p.type === 'subassignee' || (p.type === 'date' && p.field === 'subdue')) {
     const t = task(p.id);
@@ -263,6 +296,11 @@ A.popPick = el => {
   }
   if (p.type === 'pstatus') {
     const pr = proj(p.id);
+    if (!pr) {
+      S.ui.pop = null;
+      render();
+      return;
+    }
     mutate(() => {
       domainUpdateProject(D(), pr, { status: v }, { by: D().me });
     });
@@ -273,6 +311,11 @@ A.popPick = el => {
   }
   if (p.type === 'role') {
     const m = mem(p.id);
+    if (!m) {
+      S.ui.pop = null;
+      render();
+      return;
+    }
     mutate(() => {
       m.role = v;
     });
@@ -302,13 +345,15 @@ A.popPick = el => {
   }
   if (field === 'due' && v && p.id !== '__form') {
     const t = task(p.id);
-    if (t.start && t.start > v) patch.start = v;
+    if (t?.start && t.start > v) patch.start = v;
   }
   updateTask(p.id, patch);
 };
 A.popToggleLabel = el => {
   const p = S.ui.pop;
+  if (!p) return;
   const t = tgt(p);
+  if (!t?.labels) return;
   const v = el.dataset.v;
   const labels = t.labels.includes(v) ? t.labels.filter(x => x !== v) : [...t.labels, v];
   updateTask(p.id, { labels });
@@ -341,13 +386,16 @@ A.quickCreateLabel = el => {
   render();
   toast(`Created label “${created.name}”`);
 };
+IN.newLabelName = el => {
+  S.ui.newLabelName = el.value;
+};
 A.setNewLabelColor = el => {
   S.ui.newLabelColor = el.dataset.v;
   render();
 };
 A.createLabelSetting = () => {
   const input = $('#set-lbl-name');
-  const name = (input?.value || '').trim();
+  const name = (input?.value ?? S.ui.newLabelName ?? '').trim();
   if (!name) return;
   let created = null;
   try {
@@ -356,6 +404,7 @@ A.createLabelSetting = () => {
         const chosenColor = S.ui.newLabelColor;
         created = domainCreateLabel(D(), { name, color: chosenColor });
         S.ui.newLabelColor = null;
+        S.ui.newLabelName = '';
         if (input) input.value = '';
       })
     ) {
@@ -385,12 +434,11 @@ A.renameLabelSetting = el => {
     ok: 'Save',
     run: val => {
       const next = val.trim();
-      if (!next || next === cur.name) return;
-      try {
-        if (mutate(() => domainUpdateLabel(D(), cur.id, { name: next }))) toast(`Renamed label to “${next}”`);
-      } catch (err) {
-        toast(err.message, { kind: 'err' });
-      }
+      if (!next) return 'Enter a label name';
+      if (next === cur.name) return true;
+      mutate(() => domainUpdateLabel(D(), cur.id, { name: next }));
+      toast(`Renamed label to “${next}”`);
+      return true;
     },
   });
 };
@@ -425,7 +473,9 @@ A.deleteLabelSetting = el => {
 };
 A.popToggleDep = el => {
   const p = S.ui.pop;
+  if (!p) return;
   const t = task(p.id);
+  if (!t) return;
   const v = el.dataset.v;
   updateTask(p.id, t.deps.includes(v) ? { removeDeps: [v] } : { addDeps: [v] });
 };
@@ -445,6 +495,7 @@ export const ctxTo = type => () => {
   S.ui.pop = { ...S.ui.pop, type, q: '' };
   if (type === 'date') S.ui.pop.m = dOff(0);
   render();
+  focusPopover(document.querySelector('.pop.floating'));
 };
 A.ctxStatus = ctxTo('status');
 A.ctxAssign = ctxTo('assignee');
@@ -455,19 +506,21 @@ A.ctxRole = ctxTo('role');
 /* ---------- tasks ---------- */
 A.openTask = el => {
   const id = el.dataset.id;
-  if (!task(id)) return;
-  if (!canSee(proj(task(id).project))) {
+  const t = task(id);
+  if (!t) return;
+  if (!canSee(proj(t.project))) {
     toast("You don't have access to that task", { kind: 'err' });
     return;
   }
-  if (!S.ui.drawer || !document.activeElement?.closest?.('.drawer')) S.ui.drawerOpener = el.isConnected ? focusKey(el) : S.ui.drawerOpener;
+  while (S.ui.modals.length) closeModal();
+  if (S.ui.specEdit && S.ui.specEdit.id !== id) return discardSpec(() => A.openTask(el));
+  if (el.isConnected && !el.closest('.drawer')) S.ui.drawerOpener = focusKey(el);
   const prevDrawer = S.ui.drawer;
-  S.ui.specEdit = null;
+  S.ui.specEdit ??= specDrafts.get(id) ?? null;
   S.ui.drawer = id;
   S.ui.drawerFull = S.prefs.openTasks === 'full' || (S.ui.drawerFull && prevDrawer === id);
   S.ui.pop = null;
   S.ui.palette = null;
-  S.ui.modals = [];
   S.ui.mention = null;
   S.ui.subOpen = null;
   S.ui.drawerTab = S.ui.drawerTab || 'comments';
@@ -476,9 +529,10 @@ A.openTask = el => {
   const dr = $('.drawer');
   if (dr && !dr.contains(document.activeElement)) dr.focus({ preventScroll: true });
 };
-A.closeDrawer = () => {
-  if (!dismissDrawerInHistory()) render();
-};
+A.closeDrawer = () =>
+  discardSpec(() => {
+    if (!dismissDrawerInHistory()) render();
+  });
 A.skipToContent = () => {
   const c = $('#main-content');
   c?.focus();
@@ -557,7 +611,7 @@ A.copyLink = el => {
       : d.pid && proj(d.pid)
         ? buildRouteHash('project', { id: d.pid })
         : f && proj(f.project)
-          ? buildRouteHash('project', { id: f.project, tab: 'files' })
+          ? buildRouteHash('project', { id: f.project, tab: 'files', file: f.id })
           : d.id && proj(d.id)
             ? buildRouteHash('project', { id: d.id })
             : buildRouteHash(S.ui.route, S.ui.params);
@@ -591,15 +645,17 @@ A.archiveTask = el => {
 };
 export function deleteTasks(ids) {
   const set = new Set(ids);
+  const fileIds = (D().files || []).filter(f => f.task && set.has(f.task)).map(f => f.id);
   domainDeleteTasks(D(), ids);
+  fileIds.forEach(revokeAttachmentUrl);
   if (set.has(S.ui.drawer)) dismissDrawerInHistory();
   ids.forEach(i => S.ui.sel.delete(i));
 }
 A.delTask = el => {
   const t = task(el.dataset.id);
-  S.ui.pop = null;
   if (!t) return;
   const run = () => {
+    S.ui.pop = null;
     const finish = captureTaskRemoval([t.id]);
     if (mutate(() => deleteTasks([t.id]))) toast(`Deleted “${t.title}”`, { action: 'Undo', onAction: renderUndo(finish()) });
   };
@@ -629,6 +685,7 @@ A.editTask = el => {
     start: t.start,
     labels: [...t.labels],
     subtasks: t.subtasks.map(s => ({ ...s, assignee: mem(s.assignee)?.id || null })),
+    subtaskDraft: '',
     files: [],
     recur: t.recur,
     more: false,
@@ -657,6 +714,7 @@ A.newTask = el => {
     start: null,
     labels: [],
     subtasks: [],
+    subtaskDraft: '',
     files: [],
     recur: null,
     more: S.ui.form?.more || false,
@@ -682,6 +740,7 @@ KEY.formAddSub = el => {
   const v = el.value.trim();
   if (!v) return;
   S.ui.form.subtasks.push({ id: uid('s'), title: v, done: false });
+  S.ui.form.subtaskDraft = '';
   render();
   setTimeout(() => $('#f-sub')?.focus(), 0);
 };
@@ -699,11 +758,17 @@ A.submitTask = () => {
   const title = ($('#f-title')?.value ?? f.title).trim();
   f.title = title;
   f.desc = $('#f-desc')?.value ?? f.desc;
+  f.subtaskDraft = $('#f-sub')?.value ?? f.subtaskDraft;
   if (!title) {
     S.ui.errors.title = 'Give the task a name';
     render();
     $('#f-title')?.focus();
     return;
+  }
+  const draftSubtask = (f.subtaskDraft || '').trim();
+  if (draftSubtask) {
+    f.subtasks.push({ id: uid('s'), title: draftSubtask, done: false });
+    f.subtaskDraft = '';
   }
   S.ui.errors = {};
   const rawFiles = f.files.map(x => x.raw).filter(Boolean);
@@ -764,7 +829,7 @@ A.submitTask = () => {
     return;
   if (rawFiles.length) handleFiles(rawFiles, { project: t.project, task: t.id });
   if (f.more) {
-    Object.assign(f, { title: '', desc: '', subtasks: [], files: [] });
+    Object.assign(f, { title: '', desc: '', subtasks: [], subtaskDraft: '', files: [] });
     render();
     setTimeout(() => $('#f-title')?.focus(), 0);
     toast(`Created ${t.key}`, { ms: 2000 });
@@ -798,62 +863,57 @@ A.commitComposer = () => {
     return;
   }
   const f = { title: v, ...c.gb };
-  f.project = f.project || projectFromKey(c.ctx) || curProjectId() || 'p1';
+  f.project = f.project || projectFromKey(c.ctx) || curProjectId();
   if (c.ctx === 'mytasks') f.assignee = D().me;
-  mutate(() => createTask(f));
-  setTimeout(() => $('#composer-in')?.focus(), 0);
-};
-KEY.commitTitle = el => DBL._commitTitle(el);
-DBL.editTitle = el => {
-  const row = el.closest('[data-task-row]');
-  if (!row) return;
-  if (S.ui.drawer) dismissDrawerInHistory();
-  S.ui.editCell = { id: row.dataset.taskRow, f: 'title' };
-  render();
-  const i = $('#edit-title');
-  if (i) {
-    i.focus();
-    i.select();
-  }
-};
-DBL._commitTitle = el => {
-  const c = S.ui.editCell;
-  if (!c) return;
-  S.ui.editCell = null;
-  const v = el.value.trim();
-  if (v && v !== task(c.id).title) updateTask(c.id, { title: v });
-  else render();
-};
-DBL.editCell = el => {
-  if (S.ui.drawer) dismissDrawerInHistory();
-  S.ui.editCell = { id: el.dataset.id || el.closest('[data-id]').dataset.id, f: el.dataset.f };
-  render();
-  const i = $('#edit-cell');
-  if (i) {
-    i.focus();
-    i.select();
-  }
-};
-A.editCell = el => DBL.editCell(el);
-KEY.commitCell = el => {
-  const c = S.ui.editCell;
-  if (!c) return;
-  S.ui.editCell = null;
-  const v = el.value.trim();
-  if (c.f === 'title' && !v) {
-    render();
+  let created;
+  try {
+    mutate(() => {
+      created = createTask(f);
+    });
+  } catch (err) {
+    toast(err.message, { kind: 'err' });
     return;
   }
-  updateTask(c.id, { [c.f]: v || null });
+  if (created) toast(`Created ${created.key} in ${proj(created.project).name}${created.due ? `, due ${fmtDate(created.due)}` : ''}`, { ms: 2000 });
+  setTimeout(() => $('#composer-in')?.focus(), 0);
 };
-BLUR.commitCell = el => KEY.commitCell(el);
-BLUR.commitTitle = el => DBL._commitTitle(el);
-BLUR.commitDrawerTitle = el => {
+A.editCell = DBL.editCell = el => {
+  if (S.ui.drawer) dismissDrawerInHistory();
+  S.ui.editCell = { id: el.dataset.id, f: el.dataset.f, opener: focusKey(el) };
+  render();
+  const input = $('#edit-cell');
+  input?.focus();
+  input?.select();
+};
+function commitField(el, field) {
   const t = task(el.dataset.id);
-  const v = el.value.trim();
-  if (t && v && v !== t.title) updateTask(t.id, { title: v });
+  const value = el.value.trim() || null;
+  if (!t || (field === 'title' && !value) || value === (t[field] || null)) return;
+  return updateTask(t.id, { [field]: value }, { render: false });
+}
+BLUR.commitCell = BLUR.commitTitle = el => {
+  const cell = S.ui.editCell;
+  if (!cell) return;
+  S.ui.editCell = null;
+  commitField(el, cell.f);
+  return true;
 };
-KEY.blur = el => el.blur();
+KEY.commitCell = KEY.commitTitle = el => {
+  if (!S.ui.editCell) return;
+  const { opener } = S.ui.editCell;
+  BLUR.commitCell(el);
+  render();
+  tryFocus(opener);
+};
+BLUR.commitDrawerTitle = el => {
+  if (!el.value.trim()) el.value = el.defaultValue;
+  return commitField(el, 'title');
+};
+KEY.blur = el => {
+  el.blur();
+  if (el.id === 'doc-title') tryFocus('#doc-body') || tryFocus('[data-a="toggleEditDoc"]');
+  else tryFocus('.drawer-b .reader-meta button, .subview .kv button');
+};
 
 /* subtasks */
 A.toggleSub = el => {
@@ -866,9 +926,11 @@ A.toggleSub = el => {
 };
 A.rmSub = el => {
   const t = task(el.dataset.id);
-  mutate(() => {
-    domainRemoveSubtask(D(), t, el.dataset.sid);
-  });
+  if (!t) return;
+  const sid = el.dataset.sid;
+  const finish = captureUndo({ tasks: row => row.id === t.id && ['subtasks'] });
+  if (S.ui.subOpen?.sid === sid) S.ui.subOpen = null;
+  if (mutate(() => domainRemoveSubtask(D(), t, sid))) toast('Subtask deleted', { action: 'Undo', onAction: renderUndo(finish()) });
 };
 KEY.addSub = el => {
   const t = task(el.dataset.id);
@@ -904,94 +966,90 @@ A.expandRow = el => {
 /* attachments */
 A.rmAttach = el => {
   const t = task(el.dataset.id);
-  const f = t.attachments.find(a => a.id === el.dataset.aid);
-  const localUrl = S.ui.localPreviews?.[el.dataset.aid];
-  if (localUrl) {
-    URL.revokeObjectURL(localUrl);
-    delete S.ui.localPreviews[el.dataset.aid];
+  if (!t) return;
+  const aid = el.dataset.aid;
+  const f = t.attachments.find(a => a.id === aid);
+  if (!f) return;
+  const finish = captureUndo({ tasks: row => row.id === t.id && ['attachments'], files: row => row.id === aid });
+  let revoked = false;
+  if (
+    mutate(() => {
+      t.attachments = t.attachments.filter(a => a.id !== aid);
+      const stillUsed = D().tasks.some(ot => ot.id !== t.id && (ot.attachments || []).some(a => a.id === aid));
+      if (!stillUsed) {
+        D().files = (D().files || []).filter(x => x.id !== aid);
+        revoked = true;
+      }
+      logAct('removed a file from', t);
+    })
+  ) {
+    if (revoked) revokeAttachmentUrl(aid);
+    toast(`Removed ${f.name}`, { action: 'Undo', onAction: renderUndo(finish()) });
   }
-  mutate(() => {
-    t.attachments = t.attachments.filter(a => a.id !== el.dataset.aid);
-    const stillUsed = D().tasks.some(ot => ot.id !== t.id && (ot.attachments || []).some(a => a.id === el.dataset.aid));
-    if (!stillUsed) {
-      D().files = (D().files || []).filter(x => x.id !== el.dataset.aid);
-    }
-    logAct('removed a file from', t);
-  });
-  toast(`Removed ${f.name}`);
 };
 A.filePreview = el => {
   const t = task(el.dataset.tid);
-  const f = t.attachments.find(a => a.id === el.dataset.aid);
+  const f = t?.attachments.find(a => a.id === el.dataset.aid);
+  if (!t || !f) return;
   openModal({ type: 'filePreview', file: f, tid: t.id });
 };
 A.previewFile = el => {
   const f = D().files.find(x => x.id === el.dataset.id);
-  S.ui.pop = null;
   if (f) openModal({ type: 'filePreview', file: f, tid: f.task });
 };
-export function handleFiles(files, ctx) {
+export function handleFiles(files, ctx = {}) {
   if (!files || !files.length) return;
-  S.ui.uploads = S.ui.uploads || [];
-  [...files].forEach(file => {
-    const up = { id: uid('u'), name: file.name, size: fsize(file.size), project: ctx.project, task: ctx.task, pct: 0 };
-    S.ui.uploads.push(up);
-    if (isSyncEnabled()) {
-      up.pct = 35;
-      uploadBlobToServer(file)
-        .then(blob => {
-          S.ui.uploads = S.ui.uploads.filter(x => x !== up);
-          mutate(() => {
-            attachFileRecord(D(), {
-              name: up.name,
-              type: fileType(up.name),
-              size: up.size,
-              sizeBytes: blob.sizeBytes,
-              mime: blob.mime,
-              blobId: blob.blobId,
-              url: blob.url,
-              project: up.project,
-              task: up.task || null,
-            });
-          });
-          toast(`Uploaded ${up.name}`);
-        })
-        .catch(err => {
-          S.ui.uploads = S.ui.uploads.filter(x => x !== up);
-          render();
-          toast(err.message || `Upload failed for ${up.name}`, { kind: 'err' });
-        });
-      return;
-    }
-    const iv = setInterval(() => {
-      up.pct = Math.min(100, up.pct + 9 + Math.round(Math.random() * 22));
-      const bar = document.getElementById('upbar-' + up.id),
-        pc = document.getElementById('upct-' + up.id);
-      if (bar) bar.style.setProperty('--p', up.pct / 100);
-      if (pc) pc.textContent = up.pct + '%';
-      if (up.pct >= 100) {
-        clearInterval(iv);
-        S.ui.uploads = S.ui.uploads.filter(x => x !== up);
-        let rec = null;
+  const list = [...files];
+  if (!isSyncEnabled()) {
+    for (const file of list) {
+      try {
         mutate(() => {
-          rec = attachFileRecord(D(), {
+          const rec = attachFileRecord(D(), {
+            name: file.name,
+            type: fileType(file.name),
+            size: fsize(file.size),
+            sizeBytes: file.size,
+            mime: file.type || undefined,
+            project: ctx.project,
+            task: ctx.task || null,
+          });
+          rec.file = file;
+        });
+        toast(`Uploaded ${file.name}`);
+      } catch (err) {
+        toast(err?.message || `Upload failed for ${file.name}`, { kind: 'err' });
+      }
+    }
+    return;
+  }
+  S.ui.uploads = S.ui.uploads || [];
+  for (const file of list) {
+    const up = { id: uid('u'), name: file.name, size: fsize(file.size), project: ctx.project, task: ctx.task };
+    S.ui.uploads.push(up);
+    uploadBlobToServer(file)
+      .then(blob => {
+        S.ui.uploads = S.ui.uploads.filter(x => x !== up);
+        mutate(() => {
+          attachFileRecord(D(), {
             name: up.name,
             type: fileType(up.name),
             size: up.size,
-            sizeBytes: file.size,
-            mime: file.type || undefined,
+            sizeBytes: blob.sizeBytes,
+            mime: blob.mime,
+            blobId: blob.blobId,
+            url: blob.url,
             project: up.project,
             task: up.task || null,
           });
         });
-        if (rec && file.type?.startsWith('image/')) {
-          S.ui.localPreviews = S.ui.localPreviews || {};
-          S.ui.localPreviews[rec.id] = URL.createObjectURL(file);
-        }
         toast(`Uploaded ${up.name}`);
-      }
-    }, 220);
-  });
+      })
+      .catch(err => {
+        S.ui.uploads = S.ui.uploads.filter(x => x !== up);
+        render();
+        toast(err.message || `Upload failed for ${up.name}`, { kind: 'err' });
+      });
+  }
   render();
 }
 IN.uploadFiles = el => {
@@ -1001,45 +1059,38 @@ IN.uploadFiles = el => {
 
 /* comments */
 IN.draft = el => {
-  const id = el.dataset.id;
-  S.ui.drafts[id] = el.value;
-  const before = el.value.slice(0, el.selectionStart);
-  const m = before.match(/(?:^|\s)@([A-Za-z]*)$/);
-  const prev = JSON.stringify(S.ui.mention);
-  S.ui.mention = m ? { tid: id, q: m[1] } : null;
-  if (prev !== JSON.stringify(S.ui.mention)) render();
-  if (el.dataset.autosize != null) autosize(el);
+  const tid = el.dataset.id;
+  S.ui.drafts[tid] = el.value;
+  const end = el.selectionStart;
+  const match = el.value.slice(0, end).match(/(?:^|\s)@([A-Za-z]*)$/);
+  const prev = S.ui.mention;
+  S.ui.mention = match ? { tid, inputId: el.id, q: match[1], end } : null;
+  if (prev || match) render();
+  else if (el.dataset.autosize != null) autosize(el);
 };
+function insertMention(input, text, start, end) {
+  input.setRangeText(text, start, end, 'end');
+  input.focus();
+  IN.draft(input);
+}
 A.pickMention = el => {
-  const id = el.dataset.id;
-  const d = S.ui.drafts[id] || '';
-  S.ui.drafts[id] = d.replace(/@([A-Za-z]*)$/, '@' + el.dataset.name + ' ');
-  S.ui.mention = null;
-  render();
-  const ta = $('#d-cmt');
-  if (ta) {
-    ta.focus();
-    ta.setSelectionRange(ta.value.length, ta.value.length);
-  }
+  if (!S.ui.mention) return;
+  const { inputId, q, end } = S.ui.mention;
+  const input = document.getElementById(inputId);
+  if (!input) return;
+  insertMention(input, `@${el.dataset.name} `, end - q.length - 1, end);
 };
 A.insertAt = el => {
-  const id = el.dataset.id;
-  const d = S.ui.drafts[id] || '';
-  S.ui.drafts[id] = d + (d && !d.endsWith(' ') ? ' @' : '@');
-  S.ui.mention = { tid: id, q: '' };
-  render();
-  const ta = $('#d-cmt');
-  if (ta) {
-    ta.focus();
-    ta.setSelectionRange(ta.value.length, ta.value.length);
-  }
+  const input = el.closest('.cbox').querySelector('textarea');
+  const pos = input.selectionStart;
+  insertMention(input, pos && /\S/.test(input.value[pos - 1]) ? ' @' : '@', pos, pos);
 };
 KEY.postComment = el => A.postComment(el);
 A.postComment = el => {
   const id = el.dataset.id;
   const txt = (S.ui.drafts[id] || '').trim();
   if (!txt) {
-    $('#d-cmt, #inbox-reply')?.focus();
+    el.closest('.cbox').querySelector('textarea').focus();
     return;
   }
   const t = task(id);
@@ -1073,33 +1124,37 @@ A.editSpec = el => {
   const t = task(el.dataset.id);
   if (!t) return;
   const value = specSource(t);
-  S.ui.specEdit = { id: t.id, value, base: value };
+  S.ui.specEdit = specDrafts.get(t.id) ?? { id: t.id, value, base: value };
   render();
   $('#spec-editor')?.focus();
 };
 IN.specDraft = el => {
-  S.ui.specEdit.value = el.value;
+  const draft = S.ui.specEdit;
+  draft.value = el.value;
+  if (draft.value === draft.base) specDrafts.delete(draft.id);
+  else specDrafts.set(draft.id, draft);
   autosize(el);
 };
-A.cancelSpec = () => {
-  S.ui.specEdit = null;
-  render();
-};
+A.cancelSpec = () => discardSpec(render);
 A.saveSpec = KEY.saveSpec = () => {
   const draft = S.ui.specEdit;
   if (!draft) return;
   const t = task(draft.id);
   if (!t) {
-    A.cancelSpec();
+    clearSpecEdit();
+    render();
     return;
   }
   const commitSpec = () => {
     const cur = task(draft.id);
-    if (!cur || !mutate(() => applyTaskPatch(D(), cur, { descMarkdown: draft.value }, { by: D().me }))) return;
-    A.cancelSpec();
+    if (!cur) return;
+    mutate(() => applyTaskPatch(D(), cur, { descMarkdown: draft.value }, { by: D().me }), { render: false });
+    clearSpecEdit();
+    render();
     toast('Specification saved');
   };
-  if (draft.base !== undefined && specSource(t) !== draft.base && specSource(t) !== draft.value) {
+  const current = specSource(t);
+  if (current !== draft.base && current !== draft.value) {
     confirmDlg({
       title: 'Overwrite newer specification?',
       body: 'This task’s specification was updated while you were editing. Saving will replace the newer text.',
@@ -1112,22 +1167,36 @@ A.saveSpec = KEY.saveSpec = () => {
   commitSpec();
 };
 A.dismissNeeds = async el => {
-  const n = D().notifs.find(n => n.id === el.dataset.id);
+  const id = el.dataset.id;
+  const n = D().notifs.find(x => x.id === id);
   if (n) {
-    if (!n.read) A.toggleRead(el);
+    if (n.read) return;
+    A.toggleRead(el);
+    toast('Notification dismissed', {
+      action: 'Undo',
+      onAction: () => {
+        const cur = D().notifs.find(x => x.id === id);
+        if (cur && cur.read) A.toggleRead({ dataset: { id } });
+      },
+    });
     return;
   }
   try {
-    await dismissOlder(el.dataset.id);
+    await dismissOlder(id);
+    toast('Notification dismissed');
   } catch (e) {
     toast(e.message, { kind: 'err' });
   }
 };
-A.copyClaim = el => copy('gr8r task claim ' + task(el.dataset.id).key, 'Copied claim command');
+A.copyClaim = el => {
+  const t = task(el.dataset.id);
+  if (!t) return;
+  copy(`gr8r task claim ${t.key}`, 'Copied claim command. Pass --agent <name> outside Pi.');
+};
 A.toggleHideProj = el => {
   const p = proj(el.dataset.id);
   if (!p) return;
-  const { hidden, hidePersonal, hiddenProjects } = toggleHiddenMissionProject(visibleProjects(), S.prefs, p.id);
+  const { hidden, hidePersonal, hiddenProjects } = toggleHiddenMissionProject(visibleProjectsOf(D()), S.prefs, p.id);
   S.prefs.hidePersonal = hidePersonal;
   S.prefs.hiddenProjects = hiddenProjects;
   S.ui.pop = null;
@@ -1136,14 +1205,27 @@ A.toggleHideProj = el => {
   toast(hidden ? `Hidden ${p.name} on Mission Control` : `Showing ${p.name} on Mission Control`);
 };
 A.togglePersonal = () => {
-  const ids = hiddenMissionProjectIds(visibleProjects(), S.prefs);
+  const ids = hiddenMissionProjectIds(visibleProjectsOf(D()), S.prefs);
   if (!ids.size) {
-    toast('Open any project menu (⋯ → Hide on Mission Control) to choose projects to hide.', { kind: 'info' });
+    toast('Hide a project from Mission Control: open its ⋯ menu → Hide on Mission Control.', { kind: 'info', ms: 6000 });
     return;
   }
   S.prefs.hidePersonal = !S.prefs.hidePersonal;
   save();
   render();
+  if (S.prefs.hidePersonal) {
+    const names = [...ids].map(id => proj(id)?.name).filter(Boolean);
+    toast(names.length === 1 ? `Hidden ${names[0]} on Mission Control` : `Hidden ${ids.size} projects on Mission Control`);
+  } else {
+    toast('Showing all projects on Mission Control');
+  }
+};
+A.clearActFilters = () => {
+  S.ui.actFilter = 'all';
+  S.ui.actAgent = '';
+  S.ui.actProject = '';
+  render();
+  tryFocus('#main-content');
 };
 A.toggleIdle = () => {
   (S.views.sidebar ??= {}).idleOpen = !S.views.sidebar?.idleOpen;
@@ -1156,13 +1238,19 @@ IN.missionFilter = el => {
 };
 
 /* selection & bulk */
+function visibleListIds(key) {
+  return $$(`[data-task-row][data-lkey="${CSS.escape(key)}"]`).map(row => row.dataset.taskRow);
+}
+function selectedListIds(key) {
+  return visibleListIds(key).filter(id => S.ui.sel.has(id));
+}
 A.selRow = el => {
   const id = el.dataset.id;
   S.ui.sel.has(id) ? S.ui.sel.delete(id) : S.ui.sel.add(id);
   render();
 };
 A.selAll = el => {
-  const ids = $$('[data-task-row]', el.closest('.tlist')).map(r => r.dataset.taskRow);
+  const ids = visibleListIds(el.dataset.key);
   const all = ids.every(i => S.ui.sel.has(i));
   ids.forEach(i => (all ? S.ui.sel.delete(i) : S.ui.sel.add(i)));
   render();
@@ -1173,13 +1261,21 @@ A.clearSel = () => {
 };
 A.bulkSet = el => {
   const f = el.dataset.f;
-  let v = el.dataset.v || null;
-  const ids = [...S.ui.sel];
+  const v = el.dataset.v || null;
+  const ids = selectedListIds(S.ui.pop.key);
   S.ui.pop = null;
+  if (!ids.length) {
+    render();
+    return;
+  }
   if (mutate(() => ids.forEach(id => applyPatch(task(id), { [f]: v })))) toast(`Updated ${ids.length} task${ids.length > 1 ? 's' : ''}`);
 };
-A.bulkDelete = () => {
-  const ids = [...S.ui.sel];
+A.bulkDelete = el => {
+  const ids = selectedListIds(el.dataset.key);
+  if (!ids.length) {
+    render();
+    return;
+  }
   confirmDlg({
     title: `Delete ${ids.length} task${ids.length > 1 ? 's' : ''}?`,
     body: 'The selected tasks, their subtasks, and comments will be permanently deleted.',
@@ -1196,7 +1292,7 @@ A.bulkDelete = () => {
 A.sortBy = el => {
   const v = viewOf(el.dataset.key);
   const f = el.dataset.f;
-  if (S.ui.justResized) return;
+  if (S.ui.justResized || !Object.hasOwn(VIEW_SORT_LABELS, f)) return;
   v.sort = v.sort.f === f ? { f, dir: -v.sort.dir } : { f, dir: 1 };
   saveViewState();
   render();
@@ -1299,44 +1395,57 @@ IN.fOp = el => {
   render();
 };
 A.saveView = el => {
-  const k = 'p:' + el.dataset.id;
-  openModal({ type: 'saveView', pid: el.dataset.id, nf: viewOf(k).filters.length });
+  const key = el.dataset.key || 'p:' + el.dataset.id;
+  openModal({ type: 'saveView', pid: el.dataset.id, key, layout: el.dataset.layout || 'list', nf: viewOf(key).filters.length });
 };
 A.saveViewSubmit = () => {
   const m = S.ui.modals[S.ui.modals.length - 1];
   const name = $('#sv-name').value.trim() || 'Untitled view';
   const type = $('#sv-type').value;
-  const sv = { id: uid('v'), project: m.pid, name, type, filters: JSON.parse(JSON.stringify(viewOf('p:' + m.pid).filters)) };
+  const sourceKey = m.key || 'p:' + m.pid;
+  const sv = { id: uid('v'), project: m.pid, name, type, filters: JSON.parse(JSON.stringify(viewOf(sourceKey).filters)) };
   D().savedViews.push(sv);
   save();
   S.ui.modals.pop();
   go('project', { id: m.pid, tab: 'v:' + sv.id }, { tab: true });
   toast(`Saved view “${name}”`);
 };
+IN.saveViewLayout = el => {
+  const m = S.ui.modals[S.ui.modals.length - 1];
+  if (m?.type === 'saveView') m.layout = el.value;
+};
 A.renameView = el => {
-  const v = D().savedViews.find(x => x.id === el.dataset.id);
-  S.ui.pop = null;
+  const vid = el.dataset.id;
+  const v = D().savedViews.find(x => x.id === vid);
+  if (!v) return;
   openModal({
     type: 'prompt',
     title: 'Rename view',
     label: 'View name',
     value: v.name,
     run: val => {
-      if (val) {
-        v.name = val;
+      const name = val.trim();
+      if (!name) return 'Enter a view name';
+      const cur = D().savedViews.find(x => x.id === vid);
+      if (!cur) return 'This view no longer exists.';
+      if (name !== cur.name) {
+        cur.name = name;
         save();
       }
+      return true;
     },
   });
 };
 A.delView = el => {
   const v = D().savedViews.find(x => x.id === el.dataset.id);
+  if (!v) return;
   S.ui.pop = null;
+  const finish = captureUndo({ savedViews: isId(v.id) });
   D().savedViews = D().savedViews.filter(x => x !== v);
   save();
-  if (S.ui.params.tab === 'v:' + v.id) go('project', { id: v.project, tab: 'list' }, { tab: true });
+  if (S.ui.route === 'project' && S.ui.params.id === v.project && S.ui.params.tab === 'v:' + v.id) go('project', { id: v.project, tab: 'list' }, { tab: true });
   else render();
-  toast(`Deleted view “${v.name}”`);
+  toast(`Deleted view “${v.name}”`, { action: 'Undo', onAction: renderUndo(finish()) });
 };
 
 /* board column menu */
@@ -1358,8 +1467,9 @@ A.colAdd = el => {
   A.startComposer({ dataset: { ctx: key, group: el.dataset.id, gb: JSON.stringify({ status: el.dataset.id, ...(pid ? { project: pid } : {}) }) } });
 };
 export function colTasks(key, st) {
-  const pid = projectFromKey(key);
-  return (pid ? tasksOf(pid) : allTasks()).filter(t => t.status === st);
+  return $$(`[data-key="${CSS.escape(key)}"][data-drop-col="${st}"] [data-drag-card]`)
+    .map(card => task(card.dataset.dragCard))
+    .filter(Boolean);
 }
 A.colDoneAll = el => {
   const ts = colTasks(S.ui.pop.key, el.dataset.id);
@@ -1376,22 +1486,28 @@ A.colArchive = el => {
   const colId = el?.dataset?.id || 'done';
   const ts = colTasks(S.ui.pop.key, colId);
   S.ui.pop = null;
-  const finish = captureUndo({ tasks: t => ts.includes(t) && ['archived', 'archivedAt'] });
-  if (
-    mutate(() =>
-      ts.forEach(t => {
-        t.archived = true;
-        t.archivedAt = Date.now();
-      }),
-    )
-  )
+  if (!ts.length) {
+    render();
+    return;
+  }
+  const ids = new Set(ts.map(t => t.id));
+  const finish = captureUndo({
+    tasks: t => (ids.has(t.id) ? true : (ids.has(t.parent) || t.deps?.some(d => ids.has(d))) && ['parent', 'deps']),
+  });
+  if (mutate(() => ts.forEach(t => applyTaskPatch(D(), t, { archived: true }, { by: D().me }))))
     toast(`Archived ${ts.length} ${colId === 'canceled' ? 'canceled' : 'completed'} tasks`, { action: 'Undo', onAction: renderUndo(finish()) });
 };
 A.colSortPrio = el => {
-  const ts = colTasks(S.ui.pop.key, el.dataset.id).sort((a, b) => PR[b.priority].w - PR[a.priority].w);
-  const base = Math.min(...ts.map(t => t.order));
+  const key = S.ui.pop.key;
+  const ts = manualColumn(key, el.dataset.id) ? colTasks(key, el.dataset.id) : [];
   S.ui.pop = null;
-  mutate(() => ts.forEach((t, i) => (t.order = base + i * 0.001)));
+  if (!ts.length) {
+    render();
+    return;
+  }
+  const orders = ts.map(t => t.order);
+  ts.sort((a, b) => PR[b.priority].w - PR[a.priority].w);
+  mutate(() => ts.forEach((t, i) => (t.order = orders[i])));
 };
 
 /* calendar & timeline */
@@ -1432,12 +1548,11 @@ A.clearProjFilters = () => {
 A.newProject = () => {
   S.ui.pform = { name: '', desc: '', icon: 'folder', color: 'indigo', team: me().team, lead: D().me, due: dOff(30), tmpl: 'blank' };
   S.ui.errors = {};
-  S.ui.pop = null;
   openModal({ type: 'project' });
 };
 A.editProject = el => {
   const p = proj(el.dataset.id);
-  S.ui.pop = null;
+  if (!p) return;
   S.ui.pform = {
     name: p.name,
     desc: p.desc,
@@ -1472,6 +1587,7 @@ export function createProject(f, tmplId) {
 }
 A.submitProject = () => {
   const m = S.ui.modals[S.ui.modals.length - 1];
+  if (!m || m.type !== 'project') return;
   const f = S.ui.pform;
   f.name = ($('#p-name')?.value || '').trim();
   f.desc = $('#p-desc')?.value || '';
@@ -1483,6 +1599,12 @@ A.submitProject = () => {
   }
   if (m.edit) {
     const p = proj(m.edit);
+    if (!p) {
+      S.ui.modals.pop();
+      render();
+      toast('This project is no longer available.', { kind: 'info' });
+      return;
+    }
     if (
       mutate(() =>
         domainUpdateProject(
@@ -1520,6 +1642,7 @@ A.submitProject = () => {
 };
 A.dupProject = el => {
   const p = proj(el.dataset.id);
+  if (!p) return;
   S.ui.pop = null;
   let n;
   mutate(() => {
@@ -1529,14 +1652,25 @@ A.dupProject = el => {
 };
 A.archiveProject = el => {
   const p = proj(el.dataset.id);
-  S.ui.pop = null;
+  if (!p) return;
   confirmDlg({
     title: `Archive ${p.name}?`,
     body: 'The project will be hidden from the sidebar and project lists. Tasks, files, and comments are kept, and you can restore it from Settings → Projects.',
     ok: 'Archive project',
     icon: 'archive',
     run: () => {
-      const finish = captureUndo({ projects: isId(p.id), tasks: t => t.project === p.id && (t.claimedAt || t.claimedBy) && ['claimedAt', 'claimedBy'] });
+      const finish = captureUndo({
+        projects: isId(p.id),
+        tasks: t =>
+          t.project === p.id &&
+          (t.claimedBy || t.claimedAt || t.claimedSessionId || t.claimExpiresAt || t.lastAgent) && [
+            'claimedBy',
+            'claimedAt',
+            'claimedSessionId',
+            'claimExpiresAt',
+            'lastAgent',
+          ],
+      });
       if (
         mutate(() => {
           domainUpdateProject(D(), p, { archived: true }, { by: D().me });
@@ -1550,6 +1684,7 @@ A.archiveProject = el => {
 };
 A.restoreProject = el => {
   const p = proj(el.dataset.id);
+  if (!p) return;
   mutate(() => {
     domainUpdateProject(D(), p, { archived: false }, { by: D().me });
   });
@@ -1557,7 +1692,7 @@ A.restoreProject = el => {
 };
 A.delProject = el => {
   const p = proj(el.dataset.id);
-  S.ui.pop = null;
+  if (!p) return;
   const n = tasksOf(p.id).length;
   confirmDlg({
     title: `Delete ${p.name}?`,
@@ -1569,15 +1704,33 @@ A.delProject = el => {
       const ids = D()
         .tasks.filter(t => t.project === p.id)
         .map(t => t.id);
+      const usesProject = v => v.filters?.some(f => f.f === 'project' && f.v?.includes(p.id));
       const finish = captureTaskRemoval(ids, p.id);
+      const filters = Object.entries(S.views)
+        .filter(([, v]) => usesProject(v))
+        .map(([key, v]) => [key, structuredClone(v.filters)]);
+      const fileIds = new Set(
+        D()
+          .files.filter(f => f.project === p.id)
+          .map(f => f.id),
+      );
       if (
         mutate(() => {
           deleteTasks(ids);
-          domainDeleteProject(D(), p);
+          domainDeleteProject(D(), p, { views: S.views });
         })
       ) {
+        fileIds.forEach(revokeAttachmentUrl);
         if (S.ui.route === 'project' && S.ui.params.id === p.id) go('projects');
-        toast(`Deleted ${p.name}`, { action: 'Undo', onAction: renderUndo(finish()) });
+        const undo = renderUndo(finish());
+        const changed = filters.map(([key, prior]) => [key, prior, JSON.stringify(S.views[key]?.filters)]);
+        toast(`Deleted ${p.name}`, {
+          action: 'Undo',
+          onAction: () => {
+            for (const [key, prior, after] of changed) if (S.views[key] && JSON.stringify(S.views[key].filters) === after) S.views[key].filters = prior;
+            undo();
+          },
+        });
       }
     },
   });
@@ -1609,19 +1762,33 @@ IN.fileSort = el => {
   render();
 };
 A.renameFile = el => {
-  const f = D().files.find(x => x.id === el.dataset.id);
-  S.ui.pop = null;
+  const fid = el.dataset.id;
+  const f = D().files.find(x => x.id === fid);
+  if (!f) return;
   openModal({
     type: 'prompt',
     title: 'Rename file',
     label: 'File name',
     value: f.name,
     run: v => {
-      if (v)
-        mutate(() => {
-          f.name = v;
-          f.type = fileType(v);
-        });
+      const name = v.trim();
+      if (!name) return 'Enter a file name';
+      const cur = D().files.find(x => x.id === fid);
+      if (!cur) return 'This file no longer exists.';
+      mutate(() => {
+        const nextType = fileType(name);
+        cur.name = name;
+        cur.type = nextType;
+        for (const t of D().tasks) {
+          for (const a of t.attachments || []) {
+            if (a.id === fid) {
+              a.name = name;
+              a.type = nextType;
+            }
+          }
+        }
+      });
+      return true;
     },
   });
 };
@@ -1635,22 +1802,26 @@ A.dupFile = el => {
   toast('File duplicated');
 };
 A.delFile = el => {
-  const f = D().files.find(x => x.id === el.dataset.id);
-  S.ui.pop = null;
+  const fid = el.dataset.id;
+  const f = D().files.find(x => x.id === fid);
+  if (!f) return;
   confirmDlg({
     title: 'Delete file?',
     body: `<b>${esc(f.name)}</b> will be removed from the project${f.task ? ' and its task' : ''}.`,
     ok: 'Delete file',
     danger: true,
     run: () => {
-      const finish = captureUndo({ files: isId(f.id), tasks: t => t.id === f.task && ['attachments'] });
+      const cur = D().files.find(x => x.id === fid);
+      if (!cur) return;
+      const finish = captureUndo({ files: isId(fid), tasks: t => t.id === cur.task && ['attachments'] });
       if (
         mutate(() => {
-          D().files = D().files.filter(x => x !== f);
-          if (f.task && task(f.task)) task(f.task).attachments = task(f.task).attachments.filter(a => a.id !== f.id && (a.id || a.name !== f.name));
+          deleteWorkspaceFile(D(), fid, { by: D().me });
         })
-      )
-        toast(`Deleted ${f.name}`, { action: 'Undo', onAction: renderUndo(finish()) });
+      ) {
+        revokeAttachmentUrl(fid);
+        toast(`Deleted ${cur.name}`, { action: 'Undo', onAction: renderUndo(finish()) });
+      }
     },
   });
 };
@@ -1682,7 +1853,7 @@ A.newDoc = el => {
     ok: 'Create doc',
     run: val => {
       const title = val.trim();
-      if (!title) return;
+      if (!title) return 'Enter a document title';
       let created = null;
       if (mutate(() => (created = domainCreateDoc(D(), { project: pid, title })))) {
         S.ui.docSel = S.ui.docSel || {};
@@ -1693,9 +1864,10 @@ A.newDoc = el => {
           S.ui.params = { ...S.ui.params, doc: created.id };
           syncHashToState(true);
         }
-        render();
         setTimeout(() => $('#doc-body')?.focus(), 0);
+        return true;
       }
+      return false;
     },
   });
 };
@@ -1724,7 +1896,7 @@ BLUR.commitDocTitle = el => {
     el.value = doc.title;
     return;
   }
-  if (next !== doc.title) mutate(() => domainUpdateDoc(D(), doc.id, { title: next }));
+  if (next !== doc.title) return mutate(() => domainUpdateDoc(D(), doc.id, { title: next }), { render: false });
 };
 A.togglePinDoc = el => {
   const doc = (D().docs || []).find(d => d.id === el.dataset.id);
@@ -1775,19 +1947,20 @@ A.toggleRead = el => {
   save();
   render();
 };
-A.markAllRead = () => {
-  const n = unreadNotifCount();
-  const windowUnread = D().notifs.filter(x => !x.read).length;
-  D().notifs.forEach(x => (x.read = true));
-  if ('unreadInboxCount' in D()) D().unreadInboxCount = 0;
-  if (isSyncEnabled() && n > windowUnread) {
-    if (windowUnread) save();
-    markAllInboxReadRemote();
+A.markAllRead = async () => {
+  if (!unreadNotifCount()) return;
+  if (isSyncEnabled()) {
+    if (!(await markAllInboxReadRemote())) {
+      toast('Could not mark all notifications as read. Try again.', { kind: 'err' });
+      return;
+    }
   } else {
+    D().notifs.forEach(x => (x.read = true));
+    if ('unreadInboxCount' in D()) D().unreadInboxCount = 0;
     save();
+    render();
   }
-  render();
-  if (n) toast("You're all caught up.");
+  toast('Marked all notifications as read.');
 };
 A.loadMoreNotifs = () => {
   loadMoreFeed('notifs');
@@ -1805,18 +1978,22 @@ A.openNotif = el => {
   if (!n.read) adjustUnreadCount(-1);
   n.read = true;
   save();
-  if (n.task) A.openTask({ dataset: { id: n.task } });
-  else if (n.project) go('project', { id: n.project, tab: 'overview' });
+  if (n.task) {
+    S.ui.drawerOpener = focusKey(el);
+    A.openTask({ dataset: { id: n.task } });
+  } else if (n.project) go('project', { id: n.project, tab: 'overview' });
 };
 
 /* search & palette */
 A.openPalette = () => {
+  if (S.ui.modals.length) return;
   S.ui.palOpener = focusKey(document.activeElement);
   S.ui.palette = { q: '', mode: 'cmd', scope: 'all', hl: 0 };
   S.ui.pop = null;
   render();
 };
 A.openSearch = () => {
+  if (S.ui.modals.length) return;
   S.ui.palOpener = focusKey(document.activeElement);
   S.ui.palette = { q: '', mode: 'search', scope: 'all', hl: 0 };
   S.ui.pop = null;
@@ -1834,15 +2011,21 @@ A.palScope = el => {
   $('#pal-in')?.focus();
 };
 IN.palQ = el => {
-  S.ui.palette.q = el.value;
-  S.ui.palette.hl = 0;
+  const pl = S.ui.palette;
+  if (!pl) return;
+  pl.q = el.value;
+  pl.hl = 0;
+  if (pl.composing) return;
   render();
 };
 A.palRun = el => {
-  const it = S.ui.palette?._flat?.[+el.dataset.i];
+  const pl = S.ui.palette;
+  const it = pl?._flat?.[+el.dataset.i];
   if (!it) return;
-  S.ui.palette = null;
-  render();
+  if (!it.keepPalette) {
+    S.ui.palette = null;
+    render();
+  }
   it.run();
 };
 IN.searchQ = el => {
@@ -1853,6 +2036,19 @@ A.setSearch = el => {
   S.ui.searchQ = el.dataset.q;
   render();
   $('#search-page-q')?.focus();
+};
+A.openSearchComment = el => {
+  const t = task(el.dataset.id);
+  if (!t) return;
+  const cid = el.dataset.cid;
+  S.ui.drawerTab = 'comments';
+  A.openTask(el);
+  if (!cid) return;
+  const order = S.ui.threadOrder === 'oldest' ? 1 : -1;
+  const cs = commentsOf(t.id).sort((a, b) => (a.at - b.at) * order);
+  const idx = cs.findIndex(c => c.id === cid);
+  const node = idx >= 0 ? $$('.drawer .cmt')[idx] : null;
+  node?.scrollIntoView({ block: 'center' });
 };
 
 /* workspace, account, prototype controls */
@@ -1865,7 +2061,6 @@ A.switchWs = el => {
   toast(`Switched to ${w.name}`);
 };
 A.shortcuts = () => {
-  S.ui.pop = null;
   S.ui.palette = null;
   openModal({ type: 'shortcuts' });
 };
@@ -1917,10 +2112,12 @@ A.reloadPage = () => {
 /* modals */
 A.closeModal = () => closeModal();
 A.closeModalBg = (el, e) => {
-  if (e.target === el) closeModal();
+  if (!e || e.detail > 1 || e.target !== el || S.ui.modalBgDown !== el) return;
+  closeModal();
 };
 A.confirmOk = () => {
   const m = S.ui.modals[S.ui.modals.length - 1];
+  if (!m) return;
   if (m.typeName && S.ui.confirmText !== m.typeName) return;
   S.ui.modals.pop();
   S.ui.confirmText = '';
@@ -1933,16 +2130,60 @@ IN.confirmText = el => {
   const b = $('.modal:last-of-type [data-a="confirmOk"]') || $$('[data-a="confirmOk"]').pop();
   if (b) b.disabled = el.value !== m.typeName;
 };
-A.promptSubmit = () => {
+A.promptSubmit = async () => {
   const m = S.ui.modals[S.ui.modals.length - 1];
-  const v = $('#prompt-in').value.trim();
-  S.ui.modals.pop();
+  if (!m || m.type !== 'prompt' || m.busy) return;
+  const raw = $('#prompt-in')?.value ?? m.value ?? '';
+  m.value = raw;
+  const v = raw.trim();
+  const fail = msg => {
+    if (!S.ui.modals.includes(m)) return;
+    m.busy = false;
+    m.error = typeof msg === 'string' && msg ? msg : 'Something went wrong. Try again.';
+    render();
+    $('#prompt-in')?.focus();
+  };
+  m.busy = true;
+  m.error = '';
   render();
-  m.run(v);
+  let res;
+  try {
+    res = await m.run(v);
+  } catch (err) {
+    fail(err?.message || String(err));
+    return;
+  }
+  if (res === false) {
+    fail();
+    return;
+  }
+  if (typeof res === 'string') {
+    fail(res);
+    return;
+  }
+  if (S.ui.modals[S.ui.modals.length - 1] !== m) return;
+  S.ui.modals.pop();
+  m.busy = false;
+  m.error = '';
+  render();
 };
-IN.noop = () => {};
+IN.promptInput = el => {
+  const m = S.ui.modals[S.ui.modals.length - 1];
+  if (!m || m.type !== 'prompt') return;
+  m.value = el.value;
+  if (m.error) {
+    m.error = '';
+    el.classList.remove('is-error');
+    el.removeAttribute('aria-invalid');
+    el.removeAttribute('aria-describedby');
+    $('#prompt-err')?.remove();
+  }
+};
 
 /* settings */
+A.pickImport = () => {
+  $('#import-workspace-file')?.click();
+};
 IN.prefToggle = el => {
   S.prefs[el.dataset.k] = el.checked;
   save();
@@ -1962,7 +2203,7 @@ IN.prefSel = el => {
 A.wsColor = el => {
   D().ws.c = el.dataset.v;
   save();
-  render();
+  render(true);
 };
 A.saveWorkspace = () => {
   const n = $('#ws-name').value.trim();
@@ -2002,13 +2243,14 @@ A.delWorkspace = () =>
 A.avColor = el => {
   me().c = el.dataset.v;
   save();
-  render();
+  render(true);
 };
 A.saveProfile = () => {
   const n = $('#pf-name').value.trim();
   if (!n) {
-    S.ui.errors.pname2 = 'Enter your name';
-    render();
+    S.ui.errors.pname2 = null;
+    toast('Enter your name', { kind: 'err' });
+    $('#pf-name')?.focus();
     return;
   }
   S.ui.errors.pname2 = null;

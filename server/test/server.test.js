@@ -349,7 +349,9 @@ await test('lite state, ETags, gzip, paged activity and contiguous changes prese
     const full = createDefaultState();
     full.data.activity = Array.from({ length: 250 }, (_, i) => ({ id: 'a' + String(i), agent: i % 2 !== 0 ? 'worker' : 'other', project: 'p1', at: 500 - i }));
     full.data.notifs = Array.from({ length: 550 }, (_, i) => ({ id: 'n' + String(i), at: 550 - i, read: i >= 350 }));
-    assert.equal((await write('/sync', 'POST', { baseRev: 0, state: full })).status, 200);
+    required(full.data.tasks[0]).descMd = 'Full description';
+    const data = { ...full.data, activityTotal: 0, notifTotal: 0, unreadInboxCount: 0 };
+    assert.equal((await write('/sync', 'POST', { baseRev: 0, state: { ...full, data } })).status, 200);
     const response = await get('/state?lite=1', { 'accept-encoding': 'gzip' });
     assert.equal(response.headers.get('content-encoding'), 'gzip');
     assert.equal(response.headers.get('etag'), '"rev-1-lite"');
@@ -391,10 +393,11 @@ await test('lite state, ETags, gzip, paged activity and contiguous changes prese
     assert.equal(inboxPage.unreadCount, 350);
     assert.equal(rows(inboxPage.notifications).length, 150);
     const summary = required(rows((await json('/tasks?view=summary')).tasks)[0]);
-    assert.ok(!('desc' in summary) && !('descMarkdown' in summary));
+    assert.ok(!('desc' in summary) && !('descMarkdown' in summary) && !('descMd' in summary));
     assert.ok('descMarkdown' in required(rows((await json('/tasks')).tasks)[0]));
     assert.equal((await write('/tasks/t1', 'PATCH', { title: 'One new title' })).status, 200);
     assert.equal((await write('/inbox/n0', 'PATCH', { read: true })).status, 200);
+    assert.equal((await jsonBody(await write('/inbox/n0', 'PATCH', { read: true }))).rev, 3);
     const changes = await json('/changes?since=1');
     const deltas = rows(changes.deltas);
     assert.equal(deltas.length, 2);
@@ -994,12 +997,17 @@ await test('serves the built app with a hash-routing fallback', async t => {
   const { base } = await withServer(t, { distDir: tmp });
   const index = await fetch(base + '/');
   assert.equal(index.status, 200);
+  assert.equal(index.headers.get('cache-control'), 'no-store');
   assert.match(await index.text(), /gr8r/);
   const asset = await fetch(base + '/assets/app.js');
   assert.equal(asset.status, 200);
   assert.equal(asset.headers.get('content-type'), 'text/javascript; charset=utf-8');
   const fallback = await fetch(base + '/anything/else');
   assert.match(await fallback.text(), /gr8r/);
+  assert.equal((await fetch(base + '/', { method: 'HEAD' })).status, 200);
+  assert.equal((await fetch(base + '/assets/app.js', { method: 'HEAD' })).status, 200);
+  assert.equal((await fetch(base + '/assets/missing.js')).status, 404);
+  assert.equal((await fetch(base + '/missing.js')).status, 404);
   assert.equal((await fetch(base + '/%2e%2e%2fdist-evil/x.txt')).status, 403);
 });
 
@@ -1799,6 +1807,31 @@ for (const saveOnly of [true, false]) {
   }
 }
 
+await test('reads see peer commits without a local write or replay', async t => {
+  const { base } = await withPeer(t);
+  const changes = await jsonBody(await fetch(base + '/api/changes?since=1', { headers: auth }));
+  assert.equal(changes.rev, 2);
+  assert.equal(rows(changes.deltas).length, 1);
+  await verifyPeerRefresh(base);
+});
+
+await test('unkeyed claim-next sees a peer-added task instead of returning an empty result', async t => {
+  const { base } = await withPeer(t);
+  const body = JSON.stringify({ project: 'AA', agent: 'pi:claimer' });
+  const claim = await jsonBody(await fetch(base + '/api/tasks/claim-next', { method: 'POST', headers: auth, body }));
+  assert.equal(record(claim.task).key, 'AA-201');
+  assert.equal(claim.rev, 3);
+});
+
+await test('an empty unkeyed workspace patch returns the peer revision without committing', async t => {
+  const { base } = await withPeer(t);
+  const body = JSON.stringify({ baseRev: 1, patch: {} });
+  const result = await jsonBody(await fetch(base + '/api/workspace', { method: 'PATCH', headers: auth, body }));
+  assert.equal(result.rev, 2);
+  assert.equal(result.merged, true);
+  assert.ok(rows(workspaceData(result.state).tasks).some(task => task.key === 'AA-201'));
+});
+
 await test('stale SQLite commits cannot overwrite a peer revision, rows, or receipt', t => {
   const store = new SqliteWorkspaceStore(':memory:');
   t.after(() => store.close());
@@ -2326,17 +2359,6 @@ await test('POST /api/github/pull-requests and HMAC POST /api/webhooks/github li
   const secret = 'whsec_test_secret';
   const { base } = await withServer(t, { webhookSecret: secret });
 
-  await fetch(base + '/api/projects', {
-    method: 'POST',
-    headers: { ...auth, 'content-type': 'application/json' },
-    body: JSON.stringify({ name: 'Pi Durable', key: 'PID' }),
-  });
-  await fetch(base + '/api/tasks', {
-    method: 'POST',
-    headers: { ...auth, 'content-type': 'application/json' },
-    body: JSON.stringify({ project: 'PID', title: 'PR Autofix Loop', status: 'progress' }),
-  });
-
   // Invalid HMAC signature is rejected with 401.
   const badSig = await fetch(base + '/api/webhooks/github', {
     method: 'POST',
@@ -2369,12 +2391,19 @@ await test('POST /api/github/pull-requests and HMAC POST /api/webhooks/github li
       headers: { 'content-type': 'application/json', 'x-github-event': 'pull_request', 'x-github-delivery': 'delivery-1', 'x-hub-signature-256': signature },
       body: whBody,
     });
+  const early = await deliver(sig);
+  assert.equal(early.status, 503);
+  assert.deepEqual(await jsonBody(early), { accepted: false, reason: 'uninitialized', rev: 0 });
+  assert.equal((await keyedWrite(base, 'projects', { name: 'Pi Durable', key: 'PID' }, 'project')).json.rev, 1);
+  assert.equal((await jsonBody(await deliver(sig))).changed, false);
+  assert.equal((await keyedWrite(base, 'tasks', { project: 'PID', title: 'PR Autofix Loop', status: 'progress' }, 'task')).json.rev, 2);
   const okWh = await deliver(sig);
   assert.equal(okWh.status, 200);
   const whJson = await jsonBody(okWh);
   assert.equal(whJson.changed, true);
   assert.equal(required(rows(whJson.updated)[0]).status, 'review');
   const revAfterOpen = whJson.rev;
+  assert.equal(revAfterOpen, 3);
   assert.equal((await deliver('invalid')).status, 401);
   const duplicate = await jsonBody(await deliver(sig));
   assert.equal(duplicate.duplicate, true);
@@ -2469,10 +2498,7 @@ for (const file of ['blob', 'metadata']) {
     });
     const response = await fetch(`${base}/api/blobs`, { method: 'POST', headers: auth, body: 'hello' });
     assert.equal(response.status, 500);
-    assert.deepEqual(
-      fs.readdirSync(dir).filter(name => name.endsWith('.tmp')),
-      [],
-    );
+    assert.deepEqual(fs.readdirSync(dir), []);
   });
 }
 
@@ -2834,6 +2860,7 @@ await test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, an
   assert.equal((await fetch(base4 + `/api/blobs/${string(preRestartUp.blobId)}`, { headers: auth })).status, 200);
 
   // Deleting a file/task hides GET /api/blobs/:sha immediately (404), restores cleanly on Undo within blobDeleteGraceMs, and unlinks from disk after grace expiry.
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   const undoSrv = await withServer(t, { trustBootstrap: 'none', blobLeaseMs: 120, blobDeleteGraceMs: 80 });
   const undoProj = await jsonBody(
     await fetch(undoSrv.base + '/api/projects', {
@@ -2842,11 +2869,12 @@ await test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, an
       body: JSON.stringify({ name: 'Undo Project', key: 'UND' }),
     }),
   );
+  const undoBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x77, 0x88]);
   const undoUp = await jsonBody(
     await fetch(undoSrv.base + '/api/blobs', {
       method: 'POST',
       headers: { ...auth, 'content-type': 'image/png', 'x-file-name': 'undo.png' },
-      body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x77, 0x88]),
+      body: undoBytes,
     }),
   );
   const undoFile = await jsonBody(
@@ -2865,21 +2893,27 @@ await test('/api/blobs enforces auth, cookie-backed <img> reads, CSP sandbox, an
   assert.equal(delPatch.status, 200);
   assert.equal((await fetch(undoSrv.base + `/api/blobs/${string(undoUp.blobId)}`, { headers: auth })).status, 404);
 
+  // A full sync must respect the same Undo window as an incremental patch.
+  const deleted = await jsonBody(await fetch(undoSrv.base + '/api/state', { headers: auth }));
+  const sync = await fetch(undoSrv.base + '/api/sync', { method: 'POST', headers: auth, body: JSON.stringify({ baseRev: deleted.rev, state: deleted.state }) });
+  assert.equal(sync.status, 200);
   const restorePatch = await fetch(undoSrv.base + '/api/workspace', {
     method: 'PATCH',
     headers: { ...auth, 'content-type': 'application/json' },
     body: JSON.stringify({
-      baseRev: numeric(beforeDelSnap.rev) + 1,
+      baseRev: (await jsonBody(sync)).rev,
       patch: { files: { created: [required(rows(workspaceData(beforeDelSnap.state).files)[0])] } },
     }),
   });
   assert.equal(restorePatch.status, 200);
   const restoreJson = await jsonBody(restorePatch);
   assert.equal(restoreJson.droppedFiles, undefined);
-  assert.equal((await fetch(undoSrv.base + `/api/blobs/${string(undoUp.blobId)}`, { headers: auth })).status, 200);
+  const restored = await fetch(undoSrv.base + `/api/blobs/${string(undoUp.blobId)}`, { headers: auth });
+  assert.equal(restored.status, 200);
+  assert.deepEqual(Buffer.from(await restored.arrayBuffer()), undoBytes);
 
   await fetch(undoSrv.base + `/api/files/${string(record(undoFile.file).id)}`, { method: 'DELETE', headers: auth });
-  await delay(130);
+  t.mock.timers.tick(130);
   assert.equal(fs.existsSync(path.join(path.dirname(undoSrv.dataFile), 'blobs', string(undoUp.blobId))), false);
   assert.ok(string(record(undoProj.project).id).length > 0);
 });

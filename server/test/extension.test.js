@@ -381,7 +381,7 @@ await test('Pi registers one deferred gr8r tool and leaves an explicitly removed
   };
   await emit('session_tree', {}, removed);
   assert.deepEqual(active(), ['read']);
-  assert.match(expectString(warnings[0]), /Enable tool_search or codemode/);
+  assert.match(expectString(warnings[0]), /Enable tool_search with "--tools \+tool_search"/);
   await emit('session_start', { type: 'session_start', reason: 'startup' }, ctx);
   assert.deepEqual(active(), ['read', 'tool_search']);
 });
@@ -395,7 +395,7 @@ for (const reason of ['startup', 'reload']) {
       await emit('session_start', { type: 'session_start', reason }, { sessionManager, ui: { notify } });
     }
     assert.deepEqual(disabled.active(), ['read']);
-    assert.match(expectString(disabled.warnings[0]), /Enable tool_search or codemode/);
+    assert.match(expectString(disabled.warnings[0]), /Enable tool_search with "--tools \+tool_search"/);
     assert.deepEqual(untouched.active(), ['read', 'tool_search']);
     assert.deepEqual(untouched.warnings, []);
   });
@@ -409,6 +409,9 @@ await test('Pi schema compiles the closed tool declaration and coerces a single 
   assert.equal(validator.check({ action: 'task_view', keyz: ['AA-201'] }), false);
   assert.equal(validator.check({ action: 'invented' }), false);
   assert.equal(validator.check({ action: 'tasks', offset: -1 }), false);
+  assert.ok(validator.check({ action: 'tasks', priority: 'high,urgent' }));
+  assert.ok(validator.check({ action: 'inbox', type: 'mention,comment' }));
+  assert.ok(validator.check({ action: 'inbox', type: 'all' }));
 });
 
 /**
@@ -811,18 +814,24 @@ await test('task viewer scrolls by line, page and wheel, clamping at the edges a
   const shown = showTask(ctx, text, false);
   const view = capturedView;
   assert.ok(view && typeof view.handleInput === 'function' && typeof view.handleMouse === 'function');
+  const rendered = () =>
+    renderComponentLines(view.render(70))
+      .split('\n')
+      .map(line => stripTerminalSequences(line).trim());
   const top = () => {
-    const first = renderComponentLines(view.render(70)).split('\n')[0];
+    const lines = rendered();
+    assert.equal(lines[0], 'Line 1');
+    const first = lines[1];
     assert.ok(first !== undefined);
-    return stripTerminalSequences(first).trim();
+    return first;
   };
-  assert.equal(top(), 'Line 1');
+  assert.equal(top(), 'Line 2');
   /** @type {Array<[string, number]>} */
   const steps = [
-    ['\x1b[B', 2],
+    ['\x1b[B', 3],
     ['\x1b[6~', 7],
     ['\x1b[A', 6],
-    ['\x1b[5~', 1],
+    ['\x1b[5~', 2],
   ];
   for (const [input, line] of steps) {
     view.handleInput(input);
@@ -844,10 +853,14 @@ await test('task viewer scrolls by line, page and wheel, clamping at the edges a
     wheelDelta: 30,
   };
   view.handleMouse(bigWheel);
-  assert.equal(top(), 'Line 12');
+  assert.equal(top(), 'Line 13');
   assert.deepEqual(view.handleMouse({ ...bigWheel, wheelDelta: 1 }), { handled: true, render: false });
   tui.terminal = { ...tui.terminal, rows: 12 };
-  assert.equal(top(), 'Line 8');
+  assert.equal(top(), 'Line 9');
+  view.handleInput('\x1b[H');
+  assert.equal(top(), 'Line 2');
+  view.handleInput('\x1b[F');
+  assert.equal(top(), 'Line 9');
   view.handleInput('\x1b');
   await shown;
   assert.equal(done.mock.callCount(), 1);
@@ -1124,6 +1137,20 @@ await test('search locates the literal passage before folding whitespace for dis
   const early = await call({ action: 'search', query: 'error\ncode' });
   assert.match(early.text, /Comment \S+ on AA-201: Not the error code\./);
   assert.doesNotMatch(early.text, /Actual error code/);
+});
+
+await test('search shows a relevant excerpt when a multi-word query matches across fields', async t => {
+  const { api, call } = await startWorkspace(t);
+  await api('POST', '/projects', { name: 'Alpha', key: 'AA' });
+  await call({
+    action: 'doc_upsert',
+    project: 'AA',
+    slug: 'deploy-guide',
+    title: `Guide ${'x'.repeat(200)} deploy checklist`,
+    body: 'Remember rollback steps.',
+  });
+  const result = await call({ action: 'search', query: 'deploy rollback' });
+  assert.match(result.text, /Doc AA\/deploy-guide: .* — body: Remember rollback steps\.$/m);
 });
 
 await test('search uses original text offsets when lowercasing expands a character', async t => {
@@ -2128,7 +2155,7 @@ await test('recovery coalesces background checks, retains last verification on n
   assert.ok(read4);
   ctx.sessionManager.getSessionId = () => 'new-session';
   branch.splice(1);
-  await lifecycle('session_switch');
+  await lifecycle('session_start');
   assert.equal(read4.signal?.aborted, true);
   read4.resolve({ task: { key: 'AA-201', title: 'Stale', status: 'todo' }, rev: 12 });
   await flushImmediate();

@@ -5,6 +5,7 @@ import { StringEnum } from '@earendil-works/pi-ai';
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead, truncateToVisualLines } from '@earendil-works/pi-coding-agent';
 import { replaceControlCharacters, stripTerminalSequences, Text, TruncatedText } from '@earendil-works/pi-tui';
 import { Gr8rTransports } from '../cli/transports.js';
+import { errorMessage, isRecord, optNum, optStr } from '../cli/json.js';
 import { branchEntries, registerRecovery } from './gr8r-recovery.js';
 import {
   actionFields,
@@ -84,20 +85,21 @@ const mutationLabels = {
   body: 'Document body',
   description: 'Description',
   appendDescription: 'Appended description',
+  due: 'Due',
+  labels: 'Labels',
+  deps: 'Dependencies',
+  parent: 'Parent',
+  discoveredFrom: 'Discovered from',
+  needsOwner: 'Needs owner',
+  commit: 'Commit',
+  pr: 'Pull request',
+  verified: 'Verified',
 };
 
 /** @type {unknown} */
 const actionEnum = StringEnum([...GR8R_ACTIONS]);
 const parameters = createGr8rParameters(actionEnum);
 const outputSchema = createGr8rOutputSchema(actionEnum);
-
-/**
- * @param {unknown} value
- * @returns {value is JsonRecord}
- */
-function isRecord(value) {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 /**
  * @param {unknown} value
@@ -113,26 +115,6 @@ function isCallable(value) {
  */
 function isNonEmptyString(value) {
   return value !== undefined && value !== '';
-}
-
-/**
- * @param {JsonRecord} record
- * @param {string} key
- * @returns {string | undefined}
- */
-function optStr(record, key) {
-  const value = record[key];
-  return typeof value === 'string' ? value : undefined;
-}
-
-/**
- * @param {JsonRecord} record
- * @param {string} key
- * @returns {number | undefined}
- */
-function optNum(record, key) {
-  const value = record[key];
-  return typeof value === 'number' ? value : undefined;
 }
 
 /**
@@ -258,11 +240,13 @@ function renderResult(rawResult, { expanded, isPartial }, theme, context) {
   const output = extractResultText(result);
   const color = isError ? 'error' : 'toolOutput';
   const contextArgs = isRecord(context.args) ? context.args : undefined;
-  const payload = Object.entries(mutationLabels).filter(([field]) => contextArgs !== undefined && typeof contextArgs[field] === 'string');
+  const payload = Object.entries(mutationLabels).filter(([field]) => contextArgs?.[field] !== undefined);
   if (expanded) {
     const sections = payload.map(([field, label]) => {
-      const cleaned = cleanText(contextArgs ? (optStr(contextArgs, field) ?? '') : '');
-      return `${theme.fg('muted', `${label}:`)}\n${cleaned !== '' ? cleaned : '(empty)'}`;
+      const value = contextArgs?.[field];
+      const text = typeof value === 'boolean' ? String(value) : cleanText(formatList(value));
+      const empty = value === null || Array.isArray(value) || field === 'due' || field === 'parent' ? '(cleared)' : '(empty)';
+      return `${theme.fg('muted', `${label}:`)}\n${text === '' ? empty : text}`;
     });
     return new Text([theme.fg(color, output), ...sections].join('\n\n'), 0, 0);
   }
@@ -378,20 +362,6 @@ function notifyOrLog(rawCtx, text, type = 'info') {
 }
 
 /**
- * @param {unknown} err
- * @returns {string}
- */
-function errToText(err) {
-  if (err instanceof Error) {
-    return err.message;
-  }
-  if (isRecord(err) && typeof err.message === 'string') {
-    return err.message;
-  }
-  return short(err);
-}
-
-/**
  * @param {TaskViewContext} viewCtx
  * @param {string} title
  * @param {ActiveTaskSummary[]} tasks
@@ -434,7 +404,7 @@ async function quickView(args, rawCtx, transports) {
   const hasUI = ctx.hasUI === true;
   /** @param {unknown} err */
   const reportError = err => {
-    notifyOrLog(rawCtx, cleanLine(short(errToText(err))), 'error');
+    notifyOrLog(rawCtx, cleanLine(short(errorMessage(err))), 'error');
   };
   const ref = args.trim();
   if (/\s/.test(ref)) {
@@ -461,7 +431,11 @@ async function quickView(args, rawCtx, transports) {
     const tasks = await activeTasks(ref !== '' ? ref : undefined, manager, transports);
     const scope = ref !== '' ? `${cleanLine(key)} · ` : '';
     if (tasks.length === 0) {
-      notifyOrLog(rawCtx, `${scope}No claimed or in-progress tasks`);
+      const nextStep =
+        ref !== ''
+          ? `Use /gr8r ${cleanLine(key)}-<number> to open a task or /gr8r <project> to check another project.`
+          : 'Use /gr8r <project> to check a project or /gr8r <key> to open a task.';
+      notifyOrLog(rawCtx, `${scope}No claimed or in-progress tasks. ${nextStep}`);
       return;
     }
     const title = `${scope}Claimed or in progress (${tasks.length})`;
@@ -540,7 +514,9 @@ function discovery(pi) {
       setActiveTools([...active, 'tool_search']);
     } else if (!warned) {
       warned = true;
-      ctx.ui?.notify('The gr8r tool is deferred. Enable tool_search or codemode to use it, or run the gr8r CLI.', 'warning');
+      const route = search ?? gateway('codemode');
+      const suggestion = route ? `Enable ${route.name} with "--tools +${route.name}" or run the gr8r CLI.` : 'Run the gr8r CLI.';
+      ctx.ui?.notify(`The gr8r tool is deferred. ${suggestion}`, 'warning');
     }
   };
   pi.on('session_start', ensureDiscovery);

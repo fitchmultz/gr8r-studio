@@ -118,8 +118,9 @@
 }
 .drawer.full {
   width: min(1080px, 86vw);
-  right: 50%;
-  transform: translateX(50%);
+  left: 0;
+  right: 0;
+  margin-inline: auto;
   top: 24px;
   bottom: 24px;
   border-radius: 12px;
@@ -153,11 +154,36 @@
 .drawer-h {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   height: 46px;
-  padding: 0 10px 0 16px;
+  padding: 0 8px 0 12px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+}
+.drawer-h > .pillbtn:first-child {
+  display: block;
+  line-height: var(--h-sm);
+  min-width: 36px;
+  max-width: 100%;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.drawer-h > .pillbtn:first-child .pdot {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 6px;
+}
+.drawer-h > .pillbtn:not(:first-child),
+.drawer-h > .mono,
+.drawer-h > .faint,
+.drawer-h > .ibtn,
+.drawer-h > .btn {
+  flex-shrink: 0;
+}
+.drawer-h > .mono {
+  white-space: nowrap;
 }
 .drawer-b {
   flex: 1;
@@ -302,7 +328,8 @@
   opacity: 0;
   margin-left: auto;
 }
-.subt:hover .x {
+.subt:hover .x,
+.subt:focus-within .x {
   opacity: 1;
 }
 .subt .s {
@@ -355,8 +382,15 @@
   background: var(--surface);
   box-shadow: 0 0 0 1px var(--border);
 }
-.attc:hover .x {
+.attc:hover .x,
+.attc:focus-within .x {
   opacity: 1;
+}
+@media (hover: none) {
+  .subt .x,
+  .attc .x {
+    opacity: 1;
+  }
 }
 .cmt {
   display: flex;
@@ -523,11 +557,17 @@
   font-size: var(--fs);
   white-space: nowrap;
 }
-.mi:hover,
-.mi.hl,
-.mi:focus-visible {
+.mi:hover {
   background: var(--surface-2);
-  outline: none;
+}
+.mi.hl {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.mi:focus-visible {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .mi .i {
   color: var(--text-2);
@@ -734,7 +774,8 @@
   cursor: pointer;
 }
 .pi.hl {
-  background: var(--surface-2);
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 .pi .i {
   color: var(--text-2);
@@ -786,6 +827,10 @@
   align-items: flex-end;
   pointer-events: none;
 }
+body:has(.bulkbar):not(:has(.drawer, .modal)) #toasts {
+  top: calc(var(--topbar-h) + 12px);
+  bottom: auto;
+}
 .toast {
   pointer-events: auto;
   animation-timing-function: var(--spring) !important;
@@ -806,10 +851,20 @@
   animation: toastOut 0.16s ease both;
 }
 .toast .i.ok {
-  color: var(--green);
+  color: color-mix(in srgb, var(--green) 55%, var(--text-inv));
 }
 .toast .i.bad {
-  color: var(--red);
+  color: color-mix(in srgb, var(--red) 55%, var(--text-inv));
+}
+.toast .ibtn {
+  color: var(--text-inv);
+}
+.toast .ibtn:hover {
+  background: color-mix(in srgb, var(--text-inv) 16%, transparent);
+  color: var(--text-inv);
+}
+.toast :focus-visible {
+  outline-color: var(--text-inv);
 }
 .toast .ta {
   color: var(--text-inv);

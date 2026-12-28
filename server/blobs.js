@@ -23,6 +23,8 @@ export const EXT_BLOB_MIMES = {
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
   '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.heic': 'image/heic',
   '.svg': 'image/svg+xml',
   '.pdf': 'application/pdf',
   '.txt': 'text/plain; charset=utf-8',
@@ -356,11 +358,10 @@ export function sanitizeStateBlobs(data, prevCounts, hasBlob) {
  * }} opts
  * @returns {{
  *   readBlobMeta: (blobId: string) => BlobMeta | null;
- *   writeBlobMeta: (blobId: string, meta: BlobMeta) => void;
+ *   saveUpload: (blobId: string, buf: Buffer, name: string, mime: string) => void;
  *   hasBlob: (blobId: string) => boolean;
  *   hasAttachableBlob: (blobId: string) => boolean;
  *   isReadableBlob: (blobId: string, blobPath: string, meta: BlobMeta | null) => boolean;
- *   scheduleSweep: (delayMs: number) => void;
  *   reconcileCommit: (prevCounts: ReadonlyMap<string, number>, nextData: unknown, now: number, isFullSync: boolean) => void;
  *   dispose: () => void;
  * }}
@@ -422,13 +423,47 @@ export function createBlobStore(blobsDir, { getData, blobLeaseMs, blobDeleteGrac
     const tm = setTimeout(
       () => {
         sweepTimers.delete(tm);
-        sweepPendingBlobs();
+        try {
+          sweepPendingBlobs();
+        } catch (err) {
+          console.error(err);
+        }
       },
       Math.max(1, delayMs) + 25,
     );
     tm.unref();
     sweepTimers.add(tm);
   };
+
+  /** @param {string} blobId @param {Buffer} buf @param {string} name @param {string} mime */
+  function saveUpload(blobId, buf, name, mime) {
+    fs.mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
+    const dest = path.join(blobsDir, blobId);
+    const created = !fs.existsSync(dest);
+    if (created) {
+      writeFileAtomic(dest, buf, { mode: 0o600 });
+    }
+    const now = Date.now();
+    const prev = readBlobMeta(blobId);
+    const leases = prev?.leases?.filter(exp => exp > now) ?? [];
+    leases.push(now + blobLeaseMs);
+    try {
+      writeBlobMeta(blobId, {
+        name: prev?.name !== undefined && prev.name !== '' ? prev.name : name,
+        mime: prev !== null && prev.mime !== '' ? prev.mime : mime,
+        sizeBytes: buf.length,
+        pending: prev?.pending !== false && !blobRefCounts(getData()).has(blobId),
+        deletedUntil: 0,
+        leases,
+      });
+    } catch (err) {
+      if (created) {
+        fs.rmSync(dest, { force: true });
+      }
+      throw err;
+    }
+    scheduleSweep(blobLeaseMs);
+  }
 
   /** @param {string} entry @param {number} now @param {boolean} sweepAll @param {boolean} arm @returns {void} */
   function sweepOneBlob(entry, now, sweepAll, arm) {
@@ -452,7 +487,7 @@ export function createBlobStore(blobsDir, { getData, blobLeaseMs, blobDeleteGrac
       }
     }
     const maxHold = Math.max(0, ...liveLeases, deletedUntil);
-    if (maxHold > now && !(sweepAll && liveLeases.length === 0)) {
+    if (maxHold > now) {
       if (arm) {
         scheduleSweep(maxHold - now);
       }
@@ -536,5 +571,5 @@ export function createBlobStore(blobsDir, { getData, blobLeaseMs, blobDeleteGrac
   };
 
   sweepPendingBlobs(Date.now(), { armTimers: true });
-  return { readBlobMeta, writeBlobMeta, hasBlob, hasAttachableBlob, isReadableBlob, scheduleSweep, reconcileCommit, dispose };
+  return { readBlobMeta, saveUpload, hasBlob, hasAttachableBlob, isReadableBlob, reconcileCommit, dispose };
 }

@@ -19,6 +19,7 @@ export declare function tryFocus(key: string): boolean;
 export declare function pageTitle(): string;
 export declare function makeFocusable(root?: ParentNode): void;
 export declare function render(): void;
+export declare function renderSync(): void;
 export declare function afterRender(): void;
 export declare function countUp(): void;
 export declare function autosize(el: HTMLTextAreaElement): void;

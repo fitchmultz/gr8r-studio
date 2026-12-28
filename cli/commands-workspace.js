@@ -2,9 +2,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { writeFileAtomic } from '../server/atomic-file.js';
 import { readAllInboxPages } from '../src/core/inbox-pages.js';
-import { configFilePath, Gr8rClient, nullableOpt, readUserConfig, writeUserConfig } from './client.js';
-import { clipText, defaultDownloadMode, downloadName, formatTable, formatTaskStatus, projectArchiveNote, resolveTextArg, taskArchiveNote } from './format.js';
-import { asRecord, bool, displayValue, errorCode, errorMessage, firstNonEmptyField, nonEmptyStr, num, optNum, optStr, rec, recs, str } from './json.js';
+import { parseApiBase } from './client-helpers.js';
+import { configFilePath, Gr8rClient, normalizeApiBase, normalizeProxyUrl, nullableOpt, readUserConfig, writeUserConfig } from './client.js';
+import { clipText, defaultDownloadMode, downloadName, formatTable, formatTaskTable, projectArchiveNote, resolveTextArg, taskArchiveNote } from './format.js';
+import {
+  asRecord,
+  bool,
+  displayValue,
+  errorCode,
+  errorMessage,
+  errorStatus,
+  firstNonEmptyField,
+  nonEmptyStr,
+  num,
+  optNum,
+  optStr,
+  rec,
+  recs,
+  str,
+} from './json.js';
 
 /**
  * @typedef {import('./client.js').EnvMap} EnvMap
@@ -16,7 +32,7 @@ import { asRecord, bool, displayValue, errorCode, errorMessage, firstNonEmptyFie
  *   stdout: (line: string) => void;
  *   stderr: (line: string) => void;
  *   outJson: (data: unknown) => number;
- *   readStdin: () => Promise<string>;
+ *   readStdin: (implicit?: boolean) => Promise<string>;
  *   env: EnvMap;
  *   prUrls: string[];
  * }} CliContext
@@ -115,18 +131,22 @@ async function handleConfigShow({ opts, stdout, outJson, env }) {
  */
 function handleConfigSet({ opts, stdout, outJson, env }) {
   const cur = readUserConfig(env);
-  if (opts.url !== undefined && opts.url !== '') {
+  if (opts.url !== undefined) {
+    const next = normalizeApiBase(opts.url);
+    if (cur.url === undefined || parseApiBase(cur.url) !== next) {
+      delete cur.token;
+    }
     cur.url = opts.url.trim().replace(/\/+$/, '');
   }
   setNonEmptyField(cur, 'token', opts.token);
   if (opts['clear-token'] === true) {
     delete cur.token;
   }
-  if (opts.proxy !== undefined && opts.proxy !== '') {
-    cur.proxy = opts.proxy.trim();
-  }
   if (opts['clear-proxy'] === true) {
     delete cur.proxy;
+  } else if (opts.proxy !== undefined && opts.proxy !== '') {
+    const proxy = normalizeProxyUrl(opts.proxy);
+    cur.proxy = proxy === '' ? 'direct' : proxy;
   }
   const savedPath = writeUserConfig(cur, env);
   if (opts.json === true) {
@@ -237,6 +257,10 @@ async function handleProjectView(client, { pos, opts, stdout, outJson }) {
   stdout(
     `${str(p, 'key')}  ${str(p, 'name')} (${str(p, 'status')})${projectArchiveNote(p)} — ${num(p, 'progress')}% (${num(p, 'doneCount')}/${activeTotal} done${cancelSuffix}) | rev ${displayValue(res.rev)}`,
   );
+  const lead = firstNonEmptyField(p, ['leadName', 'lead'], 'Unassigned');
+  stdout(
+    `Lead: ${lead} | Team: ${firstNonEmptyField(p, ['team'], '-')} | Start: ${firstNonEmptyField(p, ['start'], '-')} | Due: ${firstNonEmptyField(p, ['due'], '-')} | Private: ${bool(p, 'private') ? 'yes' : 'no'} | Favorite: ${bool(p, 'fav') ? 'yes' : 'no'}`,
+  );
   const desc = nonEmptyStr(p, 'desc');
   if (desc !== '') {
     stdout(desc);
@@ -249,16 +273,7 @@ async function handleProjectView(client, { pos, opts, stdout, outJson }) {
     }
   }
   stdout('\nTasks:');
-  stdout(
-    formatTable(recs(res, 'tasks'), [
-      ['KEY', t => str(t, 'key')],
-      ['STATUS', formatTaskStatus],
-      ['PRIO', t => str(t, 'priority')],
-      ['SUBS', t => (num(t, 'subtaskCount') > 0 ? `${num(t, 'subtaskDoneCount')}/${num(t, 'subtaskCount')}` : '-')],
-      ['DUE', t => firstNonEmptyField(t, ['due'], '-')],
-      ['TITLE', t => str(t, 'title')],
-    ]),
-  );
+  stdout(formatTaskTable(recs(res, 'tasks')));
   return 0;
 }
 
@@ -625,7 +640,7 @@ async function handleInboxList(client, { opts, stdout, outJson }) {
   /** @param {number} offset */
   const readPage = async offset => {
     params.set('offset', String(offset));
-    const raw = asRecord(await client.request('GET', `/inbox${params.size > 0 ? `?${params.toString()}` : ''}`));
+    const raw = asRecord(await client.request('GET', `/inbox?${params.toString()}`));
     const inboxRev = optNum(raw, 'inboxRev');
     return {
       ...raw,
@@ -686,38 +701,37 @@ async function handleInbox(client, ctx) {
 
 /**
  * @param {Gr8rClient} client
- * @param {string} projectRef
  * @param {string} targetRef
+ * @param {JsonRecord} [project]
  * @returns {Promise<void>}
  */
-async function verifyProjectAndTarget(client, projectRef, targetRef) {
-  const pRes = asRecord(await client.request('GET', `/projects/${encodeURIComponent(projectRef)}`));
-  const project = rec(pRes, 'project');
-  if (/^[A-Z][A-Z0-9]*-\d+$/i.test(targetRef)) {
-    const tRes = asRecord(await client.request('GET', `/tasks/${encodeURIComponent(targetRef)}`));
-    const task = rec(tRes, 'task');
-    if (task.project !== project.id) {
+async function verifyAttachTarget(client, targetRef, project) {
+  const ref = encodeURIComponent(targetRef);
+  const taskKey = /^[A-Z][A-Z0-9]*-\d+$/i.test(targetRef);
+  if (!taskKey) {
+    try {
+      const target = asRecord(await client.request('GET', `/projects/${ref}`));
+      if (project && rec(target, 'project').id !== project.id) {
+        throw new Error(`Project target "${targetRef}" conflicts with -p ${str(project, 'key')}`);
+      }
+      return;
+    } catch (err) {
+      if (errorStatus(err) !== 404) {
+        throw err;
+      }
+    }
+  }
+  try {
+    const target = asRecord(await client.request('GET', `/tasks/${ref}`));
+    const task = rec(target, 'task');
+    if (project && task.project !== project.id) {
       throw new Error(`Task ${str(task, 'key')} belongs to a different project than ${str(project, 'key')}`);
     }
-    return;
-  }
-  /** @type {JsonRecord | null} */
-  let tpRes = null;
-  try {
-    tpRes = asRecord(await client.request('GET', `/projects/${encodeURIComponent(targetRef)}`));
-  } catch {
-    /* fall back to task lookup */
-  }
-  if (tpRes) {
-    if (rec(tpRes, 'project').id !== project.id) {
-      throw new Error(`Project target "${targetRef}" conflicts with -p ${str(project, 'key')}`);
+  } catch (err) {
+    if (!taskKey && !project && errorStatus(err) === 404) {
+      throw new Error(`Task or project not found: ${targetRef}`, { cause: err });
     }
-    return;
-  }
-  const tRes = asRecord(await client.request('GET', `/tasks/${encodeURIComponent(targetRef)}`));
-  const task = rec(tRes, 'task');
-  if (task.project !== project.id) {
-    throw new Error(`Task ${str(task, 'key')} belongs to a different project than ${str(project, 'key')}`);
+    throw err;
   }
 }
 
@@ -741,30 +755,18 @@ async function resolveAttachBody(client, opts, targetRef) {
     }
     return { task: opts.task };
   }
-  if (opts.project !== undefined && opts.project !== '' && targetRef !== null) {
-    await verifyProjectAndTarget(client, opts.project, targetRef);
-    return { project: opts.project, target: targetRef };
-  }
   if (opts.project !== undefined && opts.project !== '') {
-    await client.request('GET', `/projects/${encodeURIComponent(opts.project)}`);
+    const result = asRecord(await client.request('GET', `/projects/${encodeURIComponent(opts.project)}`));
+    if (targetRef !== null) {
+      await verifyAttachTarget(client, targetRef, rec(result, 'project'));
+      return { project: opts.project, target: targetRef };
+    }
     return { project: opts.project };
   }
   if (targetRef === null) {
     throw new Error('Usage: gr8r attach <task-or-project-ref> <file-path> [--name NAME]  (or gr8r attach <file-path> -t TASK|-p PROJECT)');
   }
-  if (/^[A-Z][A-Z0-9]*-\d+$/i.test(targetRef)) {
-    await client.request('GET', `/tasks/${encodeURIComponent(targetRef)}`);
-    return { target: targetRef };
-  }
-  try {
-    await client.request('GET', `/projects/${encodeURIComponent(targetRef)}`);
-  } catch {
-    try {
-      await client.request('GET', `/tasks/${encodeURIComponent(targetRef)}`);
-    } catch (err) {
-      throw new Error(`Task or project not found: ${targetRef}`, { cause: err });
-    }
-  }
+  await verifyAttachTarget(client, targetRef);
   return { target: targetRef };
 }
 
@@ -971,7 +973,7 @@ async function handleDocView(client, projectQs, { pos, opts, stdout, outJson }) 
 async function handleDocCreate(client, { pos, opts, stdout, outJson, readStdin }) {
   const title = opts.title ?? pos[2];
   if (title === undefined || title === '') {
-    throw new Error('Usage: gr8r doc create <title> -p <project> [--body -]');
+    throw new Error('Usage: gr8r doc create <title> [-p <project>] [--body -]');
   }
   /** @type {JsonRecord} */
   const body = { title };

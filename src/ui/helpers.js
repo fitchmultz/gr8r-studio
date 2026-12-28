@@ -79,10 +79,35 @@ export function empty(icon, title, text, btn = '', cls = '', level = 2) {
   return `<div class="empty-state ${cls}"><div class="glyph">${ic(icon, 20)}</div><h${level} class="es-h">${esc(title)}</h${level}><p>${esc(text)}</p>${btn}</div>`;
 }
 export function hl(text, q) {
-  if (!q) return esc(text);
-  const i = text.toLowerCase().indexOf(q.toLowerCase());
-  if (i < 0) return esc(text);
-  return esc(text.slice(0, i)) + '<mark>' + esc(text.slice(i, i + q.length)) + '</mark>' + esc(text.slice(i + q.length));
+  const tokens = String(q || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (!tokens.length || !text) return esc(text || '');
+  const re = new RegExp(
+    [...new Set(tokens)]
+      .sort((a, b) => b.length - a.length)
+      .map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      .join('|'),
+    'gi',
+  );
+  let out = '';
+  let pos = 0;
+  for (const m of text.matchAll(re)) {
+    out += esc(text.slice(pos, m.index)) + '<mark>' + esc(m[0]) + '</mark>';
+    pos = m.index + m[0].length;
+  }
+  return out + esc(text.slice(pos));
+}
+export function mentionList() {
+  const mention = S.ui.mention;
+  if (!mention?.inputId) return '';
+  const q = mention.q.toLowerCase();
+  const members = D()
+    .members.filter(m => m.name.toLowerCase().startsWith(q) || m.name.split(' ')[1]?.toLowerCase().startsWith(q))
+    .slice(0, 5);
+  if (!members.length) return '';
+  return `<div class="pop" data-mention-pop="${esc(mention.inputId)}" style="position:fixed;z-index:95">${members.map(m => `<button class="mi" data-a="pickMention" data-name="${esc(m.name)}">${av(m.id, 'sm', false)}${esc(m.name)}<span class="r">${esc(m.title)}</span></button>`).join('')}</div>`;
 }
 function escWithMentions(seg) {
   let h = esc(seg);
@@ -124,11 +149,32 @@ export const FT = {
 };
 export const fileType = fileTypeFromName;
 export const fsize = formatByteSize;
+const localFileUrls = new Map();
+function localAttachmentUrl(f) {
+  const id = f?.id;
+  if (!id) return '';
+  const file = D().files?.find(x => x.id === id)?.file;
+  if (!(file instanceof Blob) || typeof URL.createObjectURL !== 'function') return '';
+  const cached = localFileUrls.get(id);
+  if (cached && cached.file === file) return cached.url;
+  if (cached) URL.revokeObjectURL(cached.url);
+  const url = URL.createObjectURL(file);
+  localFileUrls.set(id, { file, url });
+  return url;
+}
+export function revokeAttachmentUrl(id) {
+  const cached = localFileUrls.get(id);
+  if (!cached) return;
+  URL.revokeObjectURL(cached.url);
+  localFileUrls.delete(id);
+}
 export function resolveAttachmentPreviewUrl(f) {
   if (!f) return '';
   if (f.blobId) return buildAttachmentBlobUrl(f);
-  const sessionPreview = S.ui?.localPreviews?.[f.id];
-  if (sessionPreview) return sessionPreview;
+  const fileRecord = D().files?.find(x => x.id === f.id);
+  if (fileRecord?.blobId) return buildAttachmentBlobUrl(fileRecord);
+  const localUrl = localAttachmentUrl(f);
+  if (localUrl) return localUrl;
   if (typeof f.url === 'string' && f.url.startsWith('/api/blobs/')) return f.url;
   return '';
 }
@@ -138,7 +184,7 @@ export function filePrev(f) {
   let art;
   const imgFallbackSvg = `<svg viewBox="0 0 100 60" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%"><path d="M0 60 L30 28 L52 46 L70 32 L100 58 L100 60Z" fill="color-mix(in srgb,${t.c} 45%,var(--surface))"/><circle cx="76" cy="16" r="7" fill="color-mix(in srgb,${t.c} 30%,var(--surface))"/></svg>`;
   if (f.type === 'img' && blobUrl)
-    art = `<div class="art" style="padding:0;overflow:hidden;background:linear-gradient(135deg,color-mix(in srgb,${t.c} 35%,var(--surface)),color-mix(in srgb,${t.c} 10%,var(--surface)))">${imgFallbackSvg}<img src="${esc(blobUrl)}" alt="${esc(f.name)}" loading="lazy" data-fprev-img style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;display:block;background:var(--surface-2)"></div>`;
+    art = `<div class="art" style="padding:0;overflow:hidden;background:linear-gradient(135deg,color-mix(in srgb,${t.c} 35%,var(--surface)),color-mix(in srgb,${t.c} 10%,var(--surface)))">${imgFallbackSvg}<img src="${esc(blobUrl)}" alt="${esc(f.name)}" loading="lazy" data-fprev-img style="position:relative;width:100%;height:100%;object-fit:cover;display:block;background:var(--surface-2)"></div>`;
   else if (f.type === 'img')
     art = `<div class="art" style="padding:0;overflow:hidden;background:linear-gradient(135deg,color-mix(in srgb,${t.c} 35%,var(--surface)),color-mix(in srgb,${t.c} 10%,var(--surface)))">${imgFallbackSvg}</div>`;
   else if (f.type === 'sheet') art = `<div class="art" style="display:grid;grid-template-columns:repeat(4,1fr);gap:3px">${'<i></i>'.repeat(20)}</div>`;

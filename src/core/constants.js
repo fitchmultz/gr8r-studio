@@ -79,7 +79,6 @@ export const VIEW_SORT_OPTIONS = [
   ['project', 'Project', false],
 ];
 export const VIEW_SORT_LABELS = Object.fromEntries(VIEW_SORT_OPTIONS.map(([id, label]) => [id, label]));
-export const sortableColumnField = col => (Object.hasOwn(VIEW_SORT_LABELS, col) ? col : 'manual');
 export const VIEW_GROUP_OPTIONS = [
   ['status', 'Status', 'circle-dot'],
   ['priority', 'Priority', 'signal-high'],

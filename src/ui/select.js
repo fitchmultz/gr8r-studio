@@ -6,9 +6,11 @@
    ===================================================================== */
 import { esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
+import { S } from '../core/store.js';
 
 export function enhanceSelects(root = document) {
   for (const sel of root.querySelectorAll('select.select:not([data-enhanced])')) {
+    if (sel.options.length > 50) continue;
     sel.dataset.enhanced = '1';
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -16,11 +18,17 @@ export function enhanceSelects(root = document) {
     btn.setAttribute('style', sel.getAttribute('style') || '');
     btn.setAttribute('aria-haspopup', 'listbox');
     btn.setAttribute('aria-expanded', 'false');
-    btn.setAttribute(
-      'aria-label',
-      sel.getAttribute('aria-label') || (sel.id && document.querySelector(`label[for="${CSS.escape(sel.id)}"]`)?.textContent) || 'Choose',
-    );
+    const labelledby = sel.getAttribute('aria-labelledby');
+    if (labelledby) btn.setAttribute('aria-labelledby', labelledby);
+    else
+      btn.setAttribute(
+        'aria-label',
+        sel.getAttribute('aria-label') || (sel.id && document.querySelector(`label[for="${CSS.escape(sel.id)}"]`)?.textContent) || 'Choose',
+      );
     if (sel.id) btn.dataset.for = sel.id;
+    btn.dataset.k = sel.id || sel.dataset.k || sel.dataset.in || '';
+    if (sel.dataset.key) btn.dataset.key = sel.dataset.key;
+    if (sel.dataset.i != null) btn.dataset.i = sel.dataset.i;
     const sync = () => {
       btn.innerHTML = `<span class="trunc">${esc(sel.options[sel.selectedIndex]?.text || '')}</span>`;
     };
@@ -37,6 +45,7 @@ export function enhanceSelects(root = document) {
     btn.addEventListener('keydown', e => {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
+        e.stopPropagation();
         selectMenu.open(sel, btn);
       }
     });
@@ -52,6 +61,10 @@ export const selectMenu = {
   },
   open(sel, btn) {
     this.close();
+    if (S.ui.pop && !btn.closest('[data-pop-root]')) {
+      S.ui.pop = null;
+      document.querySelectorAll('#layer .pop.floating').forEach(el => el.remove());
+    }
     const menu = document.createElement('div');
     menu.className = 'pop select-menu enter';
     menu.setAttribute('role', 'listbox');
@@ -81,28 +94,37 @@ export const selectMenu = {
       const i = items.indexOf(document.activeElement);
       if (e.key === 'ArrowDown') {
         e.preventDefault();
+        e.stopPropagation();
         items[Math.min(items.length - 1, i + 1)]?.focus();
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
+        e.stopPropagation();
         items[Math.max(0, i - 1)]?.focus();
       } else if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         this.close(true);
-      } else if (e.key === 'Tab') this.close();
+      } else if (e.key === 'Tab') {
+        this.close(true);
+      }
     });
     Object.assign(this, { el: menu, sel, btn });
     btn.setAttribute('aria-expanded', 'true');
-    (menu.querySelector('[aria-selected="true"]') || menu.querySelector('.mi'))?.focus({ preventScroll: true });
+    const active = menu.querySelector('[aria-selected="true"]') || menu.querySelector('.mi');
+    active?.scrollIntoView({ block: 'nearest' });
+    active?.focus({ preventScroll: true });
   },
   pick(i) {
     const { sel, btn } = this;
+    const attrs = btn ? ['k', 'i', 'key'].filter(k => btn.dataset[k] != null).map(k => `[data-${k}="${CSS.escape(btn.dataset[k])}"]`) : [];
+    const selector = attrs.length ? `.select-btn${attrs.join('')}` : '';
     this.close(true);
     if (!sel || sel.selectedIndex === i) return;
     sel.selectedIndex = i;
     sel.dispatchEvent(new Event('input', { bubbles: true }));
     sel.dispatchEvent(new Event('change', { bubbles: true }));
-    if (btn.isConnected) btn.focus({ preventScroll: true });
+    const next = btn.isConnected ? btn : selector ? document.querySelector(selector) : null;
+    next?.focus({ preventScroll: true });
   },
   close(refocus) {
     if (!this.el) return;

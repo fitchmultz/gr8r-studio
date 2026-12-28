@@ -122,15 +122,29 @@
   position: absolute;
   top: 6px;
   right: 6px;
-  display: none;
+  display: flex;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur);
   gap: 1px;
   background: var(--surface);
   border-radius: var(--r-sm);
   box-shadow: 0 0 0 1px var(--border);
   padding: 1px;
 }
-.kcard:hover .hacts {
-  display: flex;
+.kcard:hover .hacts,
+.kcard:focus-within .hacts {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (hover: none) {
+  .kcard .top {
+    padding-right: 68px;
+  }
+  .kcard .hacts {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 .kcard .labels {
   display: flex;

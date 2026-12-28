@@ -13,11 +13,12 @@ import { A } from '../actions/actions.js';
 
 export function commands() {
   return [
-    { id: 'c-task', name: 'Create task', icon: 'plus', kbd: 'N', run: () => A.newTask(document.body) },
-    { id: 'c-proj', name: 'Create project', icon: 'folder-plus', kbd: 'P', run: () => A.newProject() },
+    { id: 'c-task', name: 'Create task', kw: 'new task add task todo', icon: 'plus', kbd: 'N', run: () => A.newTask(document.body) },
+    { id: 'c-proj', name: 'Create project', kw: 'new project add folder', icon: 'folder-plus', kbd: 'P', run: () => A.newProject() },
     {
       id: 'c-search',
       name: 'Search workspace',
+      kw: 'find query everything',
       icon: 'search',
       kbd: '/',
       run: () => {
@@ -25,31 +26,39 @@ export function commands() {
         render();
       },
     },
-    { id: 'c-home', name: 'Go to Home', icon: 'house', kbd: 'G H', run: () => go('home') },
-    { id: 'c-inbox', name: 'Go to Inbox', icon: 'inbox', kbd: 'G I', run: () => go('inbox') },
-    { id: 'c-my', name: 'Go to My Tasks', icon: 'circle-check', kbd: 'G T', run: () => go('mytasks') },
-    { id: 'c-projs', name: 'Go to Projects', icon: 'folder-kanban', kbd: 'G P', run: () => go('projects') },
-    { id: 'c-shipped', name: 'Go to Shipped', icon: 'circle-check', kbd: 'G D', run: () => go('shipped') },
-    { id: 'c-set', name: 'Open settings', icon: 'settings', kbd: 'G S', run: () => go('settings') },
-    { id: 'c-app', name: 'Appearance settings', icon: 'palette', run: () => go('settings', { sec: 'appearance' }) },
+    { id: 'c-home', name: 'Go to Home', kw: 'dashboard start', icon: 'house', kbd: 'G H', run: () => go('home') },
+    { id: 'c-inbox', name: 'Go to Inbox', kw: 'messages notifications replies', icon: 'inbox', kbd: 'G I', run: () => go('inbox') },
+    { id: 'c-my', name: 'Go to My Tasks', kw: 'assigned me mine', icon: 'circle-check', kbd: 'G T', run: () => go('mytasks') },
+    { id: 'c-projs', name: 'Go to Projects', kw: 'folders teams', icon: 'folder-kanban', kbd: 'G P', run: () => go('projects') },
+    { id: 'c-shipped', name: 'Go to Shipped', kw: 'done completed archive', icon: 'circle-check', kbd: 'G D', run: () => go('shipped') },
+    { id: 'c-set', name: 'Open settings', kw: 'preferences configuration', icon: 'settings', kbd: 'G S', run: () => go('settings') },
+    {
+      id: 'c-app',
+      name: 'Appearance settings',
+      kw: 'theme color accent dark light display',
+      icon: 'palette',
+      run: () => go('settings', { sec: 'appearance' }),
+    },
     {
       id: 'c-ws',
       name: 'Switch workspace…',
+      kw: 'change team account',
       icon: 'arrow-left-right',
       run: () => {
-        S.ui.palette = { q: '', mode: 'ws', hl: 0 };
+        S.ui.palette = { q: '', mode: 'ws', scope: 'all', hl: 0 };
         render();
       },
     },
     {
       id: 'c-dark',
       name: effectiveDark() ? 'Switch to light mode' : 'Switch to dark mode',
+      kw: 'theme dark light night appearance',
       icon: effectiveDark() ? 'sun' : 'moon',
       kbd: MOD + ' ⇧ L',
       run: () => A.toggleDark(),
     },
-    { id: 'c-side', name: 'Toggle sidebar', icon: 'panel-left', kbd: '[', run: () => A.toggleSide() },
-    { id: 'c-keys', name: 'Keyboard shortcuts', icon: 'keyboard', kbd: '?', run: () => A.shortcuts() },
+    { id: 'c-side', name: 'Toggle sidebar', kw: 'navigation collapse expand menu', icon: 'panel-left', kbd: '[', run: () => A.toggleSide() },
+    { id: 'c-keys', name: 'Keyboard shortcuts', kw: 'help keys bindings', icon: 'keyboard', kbd: '?', run: () => A.shortcuts() },
   ];
 }
 export function paletteItems() {
@@ -67,7 +76,12 @@ export function paletteItems() {
     return groups;
   }
   if (pl.mode === 'cmd') {
-    const cmds = commands().filter(c => !q || c.name.toLowerCase().includes(ql));
+    const rank = c => {
+      const n = c.name.toLowerCase();
+      return n.startsWith(ql) ? 0 : n.includes(ql) ? 1 : 2;
+    };
+    const cmds = commands().filter(c => !q || `${c.name} ${c.kw || ''}`.toLowerCase().includes(ql));
+    if (q) cmds.sort((a, b) => rank(a) - rank(b));
     if (!q) {
       groups.push({ name: 'Suggestions', items: cmds.slice(0, 3).concat(cmds.filter(c => c.id === 'c-dark' || c.id === 'c-ws')) });
       const recent = sortTasks(
@@ -87,8 +101,9 @@ export function paletteItems() {
       groups.push({ name: 'Navigation', items: cmds.filter(c => c.id.startsWith('c-') && c.name.startsWith('Go to')) });
       return groups;
     }
-    if (cmds.length) groups.push({ name: 'Commands', items: cmds.slice(0, 5) });
+    if (cmds.length) groups.push({ name: 'Commands', items: cmds });
   }
+  const beforeSearch = groups.length;
   const r = searchAll(q);
   const sc = pl.mode === 'search' ? pl.scope : 'all';
   const lim = sc === 'all' ? 4 : 12;
@@ -99,9 +114,9 @@ export function paletteItems() {
         items: D().recentSearches.map(s => ({
           icon: 'history',
           name: s,
+          keepPalette: true,
           run: () => {
-            pl.q = s;
-            pl.hl = 0;
+            S.ui.palette = { ...(S.ui.palette || pl), q: s, hl: 0 };
             render();
           },
         })),
@@ -166,24 +181,27 @@ export function paletteItems() {
         .slice(0, lim)
         .map(c => ({ html: av(c.by, 'sm', false), name: c.text, sub: 'on ' + task(c.task).title, run: () => A.openTask({ dataset: { id: c.task } }) })),
     });
+  const workspaceResults = groups.slice(beforeSearch).filter(g => g.items.length);
   const out = groups.filter(g => g.items.length);
-  out.push({
-    name: '',
-    items: [
-      {
-        icon: 'search',
-        name: `View all results for “${q}”`,
-        run: () => {
-          S.ui.searchQ = q;
-          S.ui.searchCat = sc;
-          if (!D().recentSearches.includes(q)) D().recentSearches.unshift(q);
-          D().recentSearches = D().recentSearches.slice(0, 5);
-          save();
-          go('search');
+  if (workspaceResults.length) {
+    out.push({
+      name: '',
+      items: [
+        {
+          icon: 'search',
+          name: `View all results for “${q}”`,
+          run: () => {
+            S.ui.searchQ = q;
+            S.ui.searchCat = sc;
+            if (!D().recentSearches.includes(q)) D().recentSearches.unshift(q);
+            D().recentSearches = D().recentSearches.slice(0, 5);
+            save();
+            go('search');
+          },
         },
-      },
-    ],
-  });
+      ],
+    });
+  }
   return out;
 }
 export function paletteHtml() {
@@ -206,7 +224,10 @@ export function paletteHtml() {
             ['files', 'Files', 'paperclip'],
             ['comments', 'Comments', 'message-square'],
           ]
-            .map(([k, n, i]) => `<button role="tab" class="${pl.scope === k ? 'on' : ''}" data-a="palScope" data-v="${k}">${ic(i, 12)}${n}</button>`)
+            .map(
+              ([k, n, i]) =>
+                `<button role="tab" aria-selected="${pl.scope === k}" tabindex="${pl.scope === k ? '0' : '-1'}" class="${pl.scope === k ? 'on' : ''}" data-a="palScope" data-v="${k}">${ic(i, 12)}${n}</button>`,
+            )
             .join('')}</div>`
         : ''
     }
@@ -230,8 +251,8 @@ export function paletteHtml() {
                   .join('')}</div>`,
             )
             .join('')
-        : `<div class="empty-state sm"><div class="glyph">${ic('search-x', 18)}</div><h2 class="es-h">No results found</h2><p>Try a different keyword, or press Tab to search everything.</p></div>`
+        : `<div class="empty-state sm"><div class="glyph">${ic('search-x', 18)}</div><h2 class="es-h">No results found</h2><p>${pl.mode === 'cmd' ? 'Try a different keyword, or press Tab to search everything.' : 'Try a different keyword or another scope.'}</p></div>`
     }</div>
-    <div class="pal-f"><span><kbd>↑</kbd><kbd>↓</kbd>navigate</span><span><kbd>↵</kbd>select</span>${pl.mode === 'cmd' ? '<span><kbd>Tab</kbd>search mode</span>' : '<span><kbd>⌫</kbd>back to commands</span>'}<span class="sp" style="flex:1"></span><span>${LOGO(12)}</span></div>
+    <div class="pal-f"><span><kbd>↑</kbd><kbd>↓</kbd>navigate</span><span><kbd>↵</kbd>select</span>${pl.mode === 'cmd' ? '<span><kbd>Tab</kbd>search mode</span>' : '<span><kbd>Tab</kbd>scopes</span><span><kbd>⌫</kbd>back to commands</span>'}<span class="sp" style="flex:1"></span><span>${LOGO(12)}</span></div>
   </div>`;
 }

@@ -77,6 +77,11 @@ function listenOnce(target, eventName, handler) {
 let opening;
 /** @type {unknown} */
 let memorySnapshot;
+let readFailed = false;
+
+export function clearReadFailure() {
+  readFailed = false;
+}
 
 /** @returns {Promise<IdbDatabaseLike | null>} */
 function database() {
@@ -139,19 +144,31 @@ function database() {
 
 /** @returns {Promise<unknown>} */
 export async function readCache() {
-  const db = await database();
-  if (!db) {
+  if (!readIndexedDb(globalThis)) {
     return structuredClone(memorySnapshot);
   }
-  return new Promise((resolve, reject) => {
-    const req = db.transaction('workspace').objectStore('workspace').get('snapshot');
-    listenOnce(req, 'success', () => {
-      resolve(req.result);
+  try {
+    const db = await database();
+    if (!db) {
+      throw new Error('Offline cache storage is unavailable.');
+    }
+    /** @type {Promise<unknown>} */
+    const pending = new Promise((resolve, reject) => {
+      const req = db.transaction('workspace').objectStore('workspace').get('snapshot');
+      listenOnce(req, 'success', () => {
+        resolve(req.result);
+      });
+      listenOnce(req, 'error', () => {
+        reject(req.error ?? new Error('IndexedDB read failed'));
+      });
     });
-    listenOnce(req, 'error', () => {
-      reject(req.error ?? new Error('IndexedDB read failed'));
-    });
-  });
+    const value = await pending;
+    readFailed = false;
+    return value;
+  } catch (err) {
+    readFailed = true;
+    throw err;
+  }
 }
 
 /**
@@ -159,6 +176,9 @@ export async function readCache() {
  * @returns {Promise<boolean>}
  */
 export async function writeCache(value) {
+  if (readFailed) {
+    return false;
+  }
   const db = await database();
   if (!db) {
     memorySnapshot = structuredClone(value);

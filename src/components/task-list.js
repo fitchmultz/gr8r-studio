@@ -1,11 +1,11 @@
 /* =====================================================================
    PAGES
    ===================================================================== */
-import { ago, esc, relDate } from '../core/utils.js';
+import { ago, esc, fmtDate, relDate } from '../core/utils.js';
 import { ic } from '../core/icons.js';
-import { PR, ST, isClosedStatus, sortableColumnField } from '../core/constants.js';
+import { PR, ST, VIEW_SORT_LABELS, isClosedStatus } from '../core/constants.js';
 import { openDepsOfTask } from '../core/domain.js';
-import { D, S, canSee, childrenOf, commentsOf, isOver, mem, pColor, proj, task } from '../core/store.js';
+import { D, S, canSee, childrenOf, commentsOf, isOver, mem, pColor, proj, task, visibleProjects } from '../core/store.js';
 import { agentBadge, av, dueHtml, empty, lbl, prIcon, prPill, stIcon, stPill } from '../ui/helpers.js';
 import { soloAssignee, taskSignals } from '../ui/execution.js';
 import { fxc } from '../shell/render.js';
@@ -59,17 +59,18 @@ export function taskRow(t, cols, tpl, opt = {}) {
         ? `<input type="checkbox" class="check round" ${isClosedStatus(t.status) ? 'checked' : ''} data-a="toggleDone" data-id="${t.id}" aria-label="${isClosedStatus(t.status) ? 'Reopen' : 'Mark complete'}: ${esc(t.title)}">`
         : `<input type="checkbox" class="check" ${sel ? 'checked' : ''} data-a="selRow" data-id="${t.id}" aria-label="Select ${esc(t.title)}">`
     }</div>
-    <div class="ttl" ${editing ? '' : `data-a="openTask" data-id="${t.id}"`} data-dbl="editTitle">
+    <div class="ttl" ${editing ? '' : `data-a="openTask" data-id="${t.id}"`}>
       ${t.subtasks.length ? `<span class="ibtn ibtn-xs" data-a="expandRow" data-id="${t.id}" aria-label="${open ? 'Hide' : 'Show'} subtasks" aria-expanded="${!!open}" style="margin-left:-4px">${ic(open ? 'chevron-down' : 'chevron-right', 13)}</span>` : '<span style="width:18px;flex-shrink:0"></span>'}
       <span class="key">${t.key}</span>
       ${parentTask ? `<span class="meta-mini mono" data-tip="Sub-issue of ${esc(parentTask.key)}: ${esc(parentTask.title)}">↳ ${parentTask.key}</span>` : ''}
-      ${editing ? `<input class="inline-in" id="edit-title" data-in="noop" data-blur="commitTitle" data-key-enter="commitTitle" data-id="${t.id}" value="${esc(t.title)}" aria-label="Task title">` : `<span class="tt">${esc(t.title)}</span>`}
+      ${editing ? `<input class="inline-in" id="edit-cell" data-blur="commitTitle" data-key-enter="commitTitle" data-id="${t.id}" value="${esc(t.title)}" aria-label="Task title">` : `<span class="tt">${esc(t.title)}</span>`}
       ${taskSignals(t)}
       ${!isClosedStatus(t.status) && openDeps.length ? `<span class="meta-mini" data-tip="Blocked by ${esc(openDeps.map(d => d.key).join(', '))}" style="color:var(--amber)">${ic('lock', 11)}</span>` : ''}
       ${t.recur ? `<span class="meta-mini" data-tip="Repeats ${esc(t.recur.toLowerCase())}">${ic('repeat', 11)}</span>` : ''}
       ${kids.length ? `<span class="meta-mini" data-tip="Sub-issues">${ic('git-fork', 11)}${doneKids}/${activeKids.length}</span>` : ''}
       ${t.subtasks.length ? `<span class="meta-mini">${ic('list-checks', 11)}${sd}/${t.subtasks.length}</span>` : ''}
       ${cc ? `<span class="meta-mini">${ic('message-square', 11)}${cc}</span>` : ''}
+      ${editing ? '' : `<button class="ibtn ibtn-xs" data-a="editCell" data-id="${t.id}" data-f="title" aria-label="Rename task" title="Rename task" style="margin-left:auto;opacity:.65">${ic('pencil', 12)}</button>`}
     </div>
     ${cols.map(c => `<div class="c-meta c-${c === 'labels' ? 'lbl' : c}">${CELL[c](t)}</div>`).join('')}
     <div class="c-more"><button class="ibtn ibtn-sm" data-a="ctxBtn" data-ctx="task" data-id="${t.id}" aria-label="More actions">${ic('ellipsis', 15)}</button></div>
@@ -79,56 +80,75 @@ export function taskRow(t, cols, tpl, opt = {}) {
 export function listHtml(groups, key, opt = {}) {
   const cols = opt.cols || ['status', 'assignee', 'priority', 'due', 'labels'];
   const tpl = `18px 30px minmax(220px,1fr) ${cols.map(c => LCOLS[c][1]).join(' ')} 40px`;
-  const all = groups.flatMap(g => g.tasks.map(t => t.id));
-  const nSel = all.filter(id => S.ui.sel.has(id)).length;
-  const total = all.length;
-  if (!total && !opt.keepEmpty)
+  const v = S.views[key];
+  const filtered = Boolean(v && (v.filters.length || v.q));
+  const defaultDest = opt.project ? proj(opt.project) : key === 'tasks' || key === 'mytasks' ? visibleProjects().filter(canSee)[0] : null;
+  const placeholderFor = g => {
+    const dest = (g.set?.project ? proj(g.set.project) : null) || defaultDest;
+    if (!dest) return 'Task name — press Enter to add, Esc to cancel';
+    return `Task name — adds to ${dest.name}${g.set?.due ? `, due ${fmtDate(g.set.due)}` : ''}, Enter to add, Esc to cancel`;
+  };
+  if (!opt.keepEmpty && !groups.some(g => g.tasks.length))
     return (
       opt.emptyHtml ||
-      empty(
-        'list-checks',
-        'No tasks here',
-        'Add a task to get things moving.',
-        `<button class="btn btn-primary btn-sm" data-a="newTask" ${opt.project ? `data-project="${opt.project}"` : ''}>${ic('plus', 14)}New task</button>`,
-      )
+      (filtered
+        ? empty(
+            'search-x',
+            'No results found',
+            'No tasks match these filters.',
+            `<button class="btn btn-secondary btn-sm" data-a="clearFilters" data-key="${key}">Clear filters</button>`,
+          )
+        : empty(
+            'list-checks',
+            'No tasks here',
+            'Add a task to get things moving.',
+            `<button class="btn btn-primary btn-sm" data-a="newTask" ${opt.project ? `data-project="${opt.project}"` : ''}>${ic('plus', 14)}New task</button>`,
+          ))
     );
-  const v = S.views[key];
+  const groupCollapsed = g => S.ui.collapsedGroups[key + ':' + g.key] ?? (g.collapsed || false);
+  const visible = groups.flatMap(g => (groupCollapsed(g) ? [] : g.tasks));
+  const nSel = visible.filter(t => S.ui.sel.has(t.id)).length;
   return `<div class="tlist" role="table" aria-label="Tasks">
     <div class="thead" style="--cols:${tpl}" role="row">
       <div></div>
-      <div>${opt.complete ? '' : `<input type="checkbox" class="check" data-a="selAll" data-key="${key}" ${nSel && nSel === total ? 'checked' : ''} ${nSel && nSel < total ? 'data-indet="1"' : ''} aria-label="Select all">`}</div>
+      <div>${opt.complete ? '' : `<input type="checkbox" class="check" data-a="selAll" data-key="${key}" ${nSel && nSel === visible.length ? 'checked' : ''} ${nSel && nSel < visible.length ? 'data-indet="1"' : ''} aria-label="Select all">`}</div>
       <div data-a="sortBy" data-key="${key}" data-f="title" style="cursor:pointer">Task ${v?.sort.f === 'title' ? ic(v.sort.dir > 0 ? 'arrow-up' : 'arrow-down', 11) : ''}</div>
-      ${cols.map(c => `<div data-a="sortBy" data-key="${key}" data-f="${sortableColumnField(c)}" style="cursor:pointer">${LCOLS[c][0]} ${v?.sort.f === c ? ic(v.sort.dir > 0 ? 'arrow-up' : 'arrow-down', 11) : ''}</div>`).join('')}
+      ${cols
+        .map(c => {
+          const sortable = Object.hasOwn(VIEW_SORT_LABELS, c);
+          return `<div ${sortable ? `data-a="sortBy" data-key="${key}" data-f="${c}" style="cursor:pointer"` : ''}>${LCOLS[c][0]} ${sortable && v?.sort.f === c ? ic(v.sort.dir > 0 ? 'arrow-up' : 'arrow-down', 11) : ''}</div>`;
+        })
+        .join('')}
       <div></div>
     </div>
     ${groups
       .map(g => {
         const gk = key + ':' + g.key;
-        const coll = S.ui.collapsedGroups[gk] ?? (g.collapsed || false);
+        const coll = groupCollapsed(g);
+        const noAdd = opt.noAdd || g.noAdd;
         const comp = S.ui.composer && S.ui.composer.ctx === key && S.ui.composer.group === g.key;
         return `${
           groups.length > 1 || g.key !== 'all'
             ? `<div class="grp" data-grp-drop="${g.key}" data-key="${key}">
           <button class="ibtn ibtn-xs" data-a="toggleGroup" data-gk="${gk}" aria-expanded="${!coll}" aria-label="Toggle group">${ic(coll ? 'chevron-right' : 'chevron-down', 13)}</button>
           ${g.html || ''}<span>${esc(g.name)}</span><span class="cnt">${g.tasks.length}</span>
-          ${opt.noAdd ? '' : `<button class="ibtn ibtn-xs" data-a="startComposer" data-ctx="${key}" data-group="${g.key}" data-gb="${esc(JSON.stringify(g.set || {}))}" aria-label="Add task to ${esc(g.name)}">${ic('plus', 13)}</button>`}
+          ${noAdd ? '' : `<button class="ibtn ibtn-xs" data-a="startComposer" data-ctx="${key}" data-group="${g.key}" data-gb="${esc(JSON.stringify(g.set || {}))}" aria-label="Add task to ${esc(g.name)}">${ic('plus', 13)}</button>`}
         </div>`
             : ''
         }
         ${coll ? '' : g.tasks.map(t => taskRow(t, cols, tpl, { group: g.key, drag: opt.drag, complete: opt.complete, key })).join('')}
-        ${coll || opt.noAdd ? '' : comp ? `<div class="addrow" style="background:var(--surface-2)">${ic('plus', 14)}<input class="inline-in" id="composer-in" data-key-enter="commitComposer" placeholder="Task name — press Enter to add, Esc to cancel" aria-label="New task name"></div>` : `<button class="addrow" data-a="startComposer" data-ctx="${key}" data-group="${g.key}" data-gb="${esc(JSON.stringify(g.set || {}))}">${ic('plus', 14)}Add task</button>`}`;
+        ${coll || noAdd ? '' : comp ? `<div class="addrow" style="background:var(--surface-2)">${ic('plus', 14)}<input class="inline-in" id="composer-in" data-key-enter="commitComposer" placeholder="${esc(placeholderFor(g))}" aria-label="New task name"></div>` : `<button class="addrow" data-a="startComposer" data-ctx="${key}" data-group="${g.key}" data-gb="${esc(JSON.stringify(g.set || {}))}">${ic('plus', 14)}Add task</button>`}`;
       })
       .join('')}
-  </div>${bulkBar(all)}`;
+  </div>${bulkBar(key, nSel)}`;
 }
-export function bulkBar(ids) {
-  const n = ids.filter(id => S.ui.sel.has(id)).length;
+function bulkBar(key, n) {
   if (!n) return '';
   return `<div class="bulkbar${S.ui.fx.bulk ? ' enter' : ''}" role="toolbar" aria-label="Bulk actions"><b style="font-weight:600">${n} selected</b><span class="sep"></span>
-    <button class="btn btn-sm" data-a="pop" data-pop="bulk-status">${ic('circle-dot', 14)}Status</button>
-    <button class="btn btn-sm" data-a="pop" data-pop="bulk-assignee">${ic('user', 14)}Assignee</button>
-    <button class="btn btn-sm" data-a="pop" data-pop="bulk-priority">${ic('signal-high', 14)}Priority</button>
-    <button class="btn btn-sm" data-a="bulkDelete">${ic('trash-2', 14)}Delete</button><span class="sep"></span>
+    <button class="btn btn-sm" data-a="pop" data-pop="bulk-status" data-key="${key}">${ic('circle-dot', 14)}Status</button>
+    <button class="btn btn-sm" data-a="pop" data-pop="bulk-assignee" data-key="${key}">${ic('user', 14)}Assignee</button>
+    <button class="btn btn-sm" data-a="pop" data-pop="bulk-priority" data-key="${key}">${ic('signal-high', 14)}Priority</button>
+    <button class="btn btn-sm" data-a="bulkDelete" data-key="${key}">${ic('trash-2', 14)}Delete</button><span class="sep"></span>
     <button class="btn btn-sm" data-a="clearSel" aria-label="Clear selection">${ic('x', 14)}</button></div>`;
 }
 

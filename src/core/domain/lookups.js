@@ -32,7 +32,11 @@ export const visibleProjectsOf = (data, actor = data.me) =>
 /** @param {WorkspaceData} data @param {string} pid */
 export const tasksOfProject = (data, pid) => data.tasks.filter(t => t.project === pid && !isArchived(t));
 /** @param {WorkspaceData} data */
-export const allTasksOf = (data, actor = data.me) => data.tasks.filter(t => !isArchived(t) && canSeeProject(data, findProject(data, t.project), actor));
+export const allTasksOf = (data, actor = data.me) =>
+  data.tasks.filter(t => {
+    const p = findProject(data, t.project);
+    return !isArchived(t) && p !== null && !isArchived(p) && canSeeProject(data, p, actor);
+  });
 /** @param {WorkspaceData} data @param {string} tid */
 export const commentsOfTask = (data, tid) => rowsOf(data.comments).filter(c => c.task === tid);
 /** @param {WorkspaceData} data @param {string} tid */
@@ -205,17 +209,17 @@ export function updateLabel(data, ref, patch = {}) {
   return lbl;
 }
 
-/** @template Filter @param {Filter[]} filters @param {Set<string>} validLabelIds */
-export function scrubLabelFiltersInList(filters, validLabelIds) {
+/** @template Filter @param {Filter[]} filters @param {string} field @param {Set<string>} validIds */
+function scrubFiltersInList(filters, field, validIds) {
   if (!Array.isArray(filters)) {
     return { filters, changed: false };
   }
   let changed = false;
   const out = [];
   for (const f of filters) {
-    if (isPlainObject(f) && f.f === 'labels' && Array.isArray(f.v) && f.v.length > 0) {
+    if (isPlainObject(f) && f.f === field && Array.isArray(f.v) && f.v.length > 0) {
       /** @type {unknown[]} */ const ids = f.v;
-      const clean = ids.filter(id => typeof id === 'string' && validLabelIds.has(id));
+      const clean = ids.filter(id => typeof id === 'string' && validIds.has(id));
       if (clean.length !== f.v.length) {
         changed = true;
         if (clean.length === 0) {
@@ -230,15 +234,12 @@ export function scrubLabelFiltersInList(filters, validLabelIds) {
   return { filters: changed ? out : filters, changed };
 }
 
-/** @param {Record<string,unknown>|null|undefined} viewsMap @param {Set<string>} validLabelIds */
-export function scrubViewsLabelFilters(viewsMap, validLabelIds) {
-  if (!viewsMap || typeof viewsMap !== 'object' || Array.isArray(viewsMap)) {
-    return false;
-  }
+/** @param {unknown[]} savedViews @param {WorkspaceState['views']|undefined} views @param {string} field @param {Set<string>} validIds */
+export function scrubViewFilters(savedViews, views, field, validIds) {
   let changed = false;
-  for (const v of Object.values(viewsMap)) {
+  for (const v of [...rowsOf(savedViews), ...Object.values(views ?? {})]) {
     if (isPlainObject(v) && Array.isArray(v.filters)) {
-      const res = scrubLabelFiltersInList(v.filters, validLabelIds);
+      const res = scrubFiltersInList(v.filters, field, validIds);
       if (res.changed) {
         v.filters = res.filters;
         changed = true;
@@ -252,26 +253,13 @@ export function scrubViewsLabelFilters(viewsMap, validLabelIds) {
 export function deleteLabel(data, ref, opts = {}) {
   const lbl = requireLabel(data, ref);
   data.labels = mutableLabels(data).filter(l => l.id !== lbl.id);
-  const validLabelIds = new Set(data.labels.map(l => l.id));
+  const validIds = new Set(data.labels.map(l => l.id));
   for (const t of rowsOf(data.tasks)) {
     if (Array.isArray(t.labels) && t.labels.includes(lbl.id)) {
       t.labels = t.labels.filter(id => id !== lbl.id);
     }
   }
-  for (const v of rowsOf(data.savedViews)) {
-    if (!isPlainObject(v)) {
-      continue;
-    }
-    if (Array.isArray(v.filters)) {
-      const res = scrubLabelFiltersInList(v.filters, validLabelIds);
-      if (res.changed) {
-        v.filters = res.filters;
-      }
-    }
-  }
-  if (opts.views) {
-    scrubViewsLabelFilters(opts.views, validLabelIds);
-  }
+  scrubViewFilters(data.savedViews, opts.views, 'labels', validIds);
   return lbl;
 }
 

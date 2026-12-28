@@ -11,17 +11,17 @@ src/
     index.css           imports every stylesheet in cascade order
     tokens.css          colours, spacing, type, radius, the shared --gutter
     base.css  components.css  shell.css  panels.css  overlays.css  states.css  motion.css  responsive.css
-    views/              list, board, table, calendar, timeline, projects, files, docs
-    pages/              settings, projects, inbox, members, and more
+    views/              board.css, calendar.css, list.css, projects-files.css, table.css, timeline.css
+    pages/              mission-control.css, settings.css
   core/                 shared domain/markdown/dates/constants, icons, store (state + lookups), theme, optional sync
   data/seed.js          starter workspace data
   ui/                   shared render helpers, toasts, the select dropdown
   shell/                render loop and router, sidebar/topbar layout, skeletons, view engine
   components/           task list renderer
   pages/                one module per route (home, inbox, my-tasks, projects, activity, settings, …)
-  views/                project views: board, table, calendar, timeline, files, docs, overview
+  views/                project views: board, table, calendar, timeline, files, docs, project-overview
   overlays/             task drawer, modals, popovers, context menu, command palette
-  features/             teams, subtasks, archive (rendering)
+  features/             archive, mission-control, needs-inbox, subtasks, workspace-api
   actions/              user actions, event wiring, keyboard shortcuts, drag and drop
 ```
 
@@ -59,8 +59,8 @@ Agent integrations share the tool schema (`extensions/gr8r-schema.js`) and actio
 - **Pi Roam (`roam/`):** Declared via `package.json#chord.plugins`, `roam/worker.ts` contributes the `fitchmultz.gr8r` harness extension (direct `gr8r` tool plus codemode support) and `roam/web.tsx` contributes the transcript tool card (`roam/gr8r-card.tsx`, typed by `roam/tsconfig.json` and tested with `npm run test:roam`).
 - **Compatibility matrix:** `scripts/verify-6cell-matrix.mjs` and `scripts/compat-matrix/*` verify Official and Fitch Pi 1.12.0 coding-agent, Durable, and Roam hosts end to end against live ephemeral Gr8r servers.
 
-`POST /api/sync` seeds the
-initial workspace at revision `0`; once synced, browsers cache snapshots in
+A fresh server starts at revision `0` with no state; the first `POST /api/sync`
+at `baseRev: 0` commits revision `1`. Once synced, browsers cache snapshots in
 IndexedDB, fetch `GET /api/state?lite=1` on cold boot and `GET /api/changes?since=<rev>`
 on SSE/poll updates, and send field-level workspace deltas to `PATCH /api/workspace`.
 

@@ -141,6 +141,8 @@ export function updateSubtask(data, taskOrRef, subRef, patch = {}, opts = {}) {
   const fmt = opts.fmtDate || (s => formatDateWith(s, 'MMM d', false, todayDate(now, opts.tz)));
   const t = requireTask(data, taskOrRef);
   const s = requireSubtask(t, subRef);
+  const assignee = patch.assignee === undefined ? undefined : resolveMember(data, patch.assignee);
+  const due = patch.due === undefined ? undefined : validateOptionalDate(patch.due, 'due');
   updateSubtaskStatus();
   updateSubtaskSchedule();
   if (patch.note !== undefined) {
@@ -149,19 +151,13 @@ export function updateSubtask(data, taskOrRef, subRef, patch = {}, opts = {}) {
   }
   return s;
   function updateSubtaskSchedule() {
-    if (patch.assignee !== undefined) {
-      const nv = resolveMember(data, patch.assignee);
-      if (nv !== (nonEmpty(s.assignee) ?? null)) {
-        s.assignee = nv;
-        logActivity(data, 'assigned a subtask on', t, hasText(nv) ? `to ${String(findMember(data, nv)?.name)}` : '(unassigned)', { by, agent, now });
-      }
+    if (assignee !== undefined && assignee !== (nonEmpty(s.assignee) ?? null)) {
+      s.assignee = assignee;
+      logActivity(data, 'assigned a subtask on', t, hasText(assignee) ? `to ${String(findMember(data, assignee)?.name)}` : '(unassigned)', { by, agent, now });
     }
-    if (patch.due !== undefined) {
-      const nv = validateOptionalDate(patch.due, 'due');
-      if (nv !== (nonEmpty(s.due) ?? null)) {
-        s.due = nv;
-        logActivity(data, 'set a subtask due date on', t, hasText(nv) ? fmt(nv) : '(cleared)', { by, agent, now });
-      }
+    if (due !== undefined && due !== (nonEmpty(s.due) ?? null)) {
+      s.due = due;
+      logActivity(data, 'set a subtask due date on', t, hasText(due) ? fmt(due) : '(cleared)', { by, agent, now });
     }
   }
 

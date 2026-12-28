@@ -112,7 +112,6 @@ Note on live git inventory: `HEAD` at `49aebf0` has **137** tracked files: **24*
 - `src/overlays/popover-interaction.js`
 - `src/pages/shipped.js`
 - `src/shell/router.js`
-- `src/styles/pages/design-system.css`
 - `src/styles/pages/mission-control.css`
 - `src/ui/execution.js`
 - `src/views/docs.js`

@@ -26,14 +26,10 @@ export function tlControls() {
 }
 export function timelineHtml(ts, key, p) {
   const dw = S.ui.tlZoom === 'week' ? 32 : 11;
-  const rs = startOfWeek(addD(TODAY, S.ui.tlZoom === 'week' ? -21 : -56));
-  const nDays = S.ui.tlZoom === 'week' ? 7 * 13 : 7 * 34;
-  const X = ds => diffD(parse(ds), rs) * dw;
   const g = S.ui.tlGroup;
-  const groups = groupTasks(
-    ts.filter(t => t.due),
-    g === 'project' && p ? 'status' : g,
-  ).filter(G => G.tasks.length);
+  const groupBy = g === 'project' && p ? 'status' : g;
+  const dated = ts.filter(t => t.due || t.start);
+  const groups = groupTasks(dated, groupBy).filter(G => G.tasks.length);
   const rows = [];
   const ms = p
     ? p.milestones || []
@@ -43,8 +39,37 @@ export function timelineHtml(ts, key, p) {
   if (ms.length) rows.push({ type: 'ms' });
   groups.forEach(G => {
     if (g !== 'none') rows.push({ type: 'g', G });
-    G.tasks.sort((a, b) => ((a.start || a.due) > (b.start || b.due) ? 1 : -1)).forEach(t => rows.push({ type: 't', t }));
+    G.tasks
+      .sort((a, b) => {
+        const av = a.start || a.due,
+          bv = b.start || b.due;
+        return av > bv ? 1 : av < bv ? -1 : 0;
+      })
+      .forEach(t => rows.push({ type: 't', t }));
   });
+  const baseStart = startOfWeek(addD(TODAY, S.ui.tlZoom === 'week' ? -21 : -56));
+  const baseDays = S.ui.tlZoom === 'week' ? 7 * 13 : 7 * 34;
+  const baseEnd = addD(baseStart, baseDays - 1);
+  let minDate = baseStart,
+    maxDate = baseEnd;
+  const includeDate = value => {
+    const d = value instanceof Date ? value : parse(value);
+    if (!d || Number.isNaN(d.getTime())) return;
+    if (d < minDate) minDate = d;
+    if (d > maxDate) maxDate = d;
+  };
+  includeDate(TODAY);
+  rows.forEach(r => {
+    if (r.type !== 't') return;
+    if (r.t.start) includeDate(r.t.start);
+    if (r.t.due) includeDate(r.t.due);
+  });
+  ms.forEach(m => includeDate(m.date));
+  const rs = startOfWeek(minDate);
+  const nDays = diffD(startOfWeek(maxDate), rs) + 7;
+  const X = ds => diffD(parse(ds), rs) * dw;
+  const barStart = t => (t.start && t.due && t.start <= t.due ? t.start : t.due || t.start);
+  const barEnd = t => t.due || t.start;
   const RH = 36;
   const H = rows.length * RH;
   const W = nDays * dw;
@@ -89,12 +114,14 @@ export function timelineHtml(ts, key, p) {
       if (r.type === 'ms') return `<div class="tl-rowbg" style="top:${y}px"></div>` + msLane(ms, X, dw, y);
       const t = r.t;
       const pp = proj(t.project);
-      const s = t.start && t.start <= t.due ? t.start : t.due;
+      const s = barStart(t);
+      const e = barEnd(t);
       const x = X(s);
-      const w = Math.max(dw, (diffD(parse(t.due), parse(s)) + 1) * dw);
+      const w = Math.max(dw, (diffD(parse(e), parse(s)) + 1) * dw);
       const c = g === 'status' || g === 'none' ? pColor(pp) : `var(--st-${t.status})`;
       const inside = w > 110;
-      return `<div class="tl-rowbg" style="top:${y}px"></div><div class="bar ${isClosedStatus(t.status) ? 'done' : ''}" style="--c:${c};left:${x}px;top:${y + 7}px;width:${w}px" data-bar="${t.id}" data-dw="${dw}" data-a="openTask" data-id="${t.id}" data-ctx="task" title="${esc(t.title)} · ${fmtDate(s)} → ${fmtDate(t.due)}"><span class="pf" style="width:${taskProg(t)}%"></span>${inside ? `${av(t.assignee, 'sm', false)}<span class="trunc">${esc(t.title)}</span>` : ''}</div>${inside ? '' : `<div class="bar-lbl" style="left:${x + w + 8}px;top:${y + 10}px">${esc(t.title)}</div>`}`;
+      const range = t.due ? (t.start && t.start < t.due ? `${fmtDate(t.start)} → ${fmtDate(t.due)}` : fmtDate(t.due)) : `Starts ${fmtDate(t.start)}`;
+      return `<div class="tl-rowbg" style="top:${y}px"></div><div class="bar ${isClosedStatus(t.status) ? 'done' : ''}" style="--c:${c};left:${x}px;top:${y + 7}px;width:${w}px" data-bar="${t.id}" data-dw="${dw}" data-a="openTask" data-id="${t.id}" data-ctx="task" title="${esc(t.title)} · ${esc(range)}"><span class="pf" style="width:${taskProg(t)}%"></span>${inside ? `${av(t.assignee, 'sm', false)}<span class="trunc">${esc(t.title)}</span>` : ''}</div>${inside ? '' : `<div class="bar-lbl" style="left:${x + w + 8}px;top:${y + 10}px">${esc(t.title)}</div>`}`;
     })
     .join('');
   // dependency paths
@@ -104,9 +131,12 @@ export function timelineHtml(ts, key, p) {
         .filter(d => rowY[d] != null && rowY[t.id] != null)
         .map(d => {
           const a = task(d);
-          const x1 = X(a.due) + dw;
+          if (!a) return '';
+          const aEnd = barEnd(a);
+          const s = barStart(t);
+          if (!aEnd || !s) return '';
+          const x1 = X(aEnd) + dw;
           const y1 = rowY[d];
-          const s = t.start && t.start <= t.due ? t.start : t.due;
           const x2 = X(s);
           const y2 = rowY[t.id];
           const mx = Math.max(x1 + 10, x2 - 10);
@@ -123,13 +153,25 @@ export function timelineHtml(ts, key, p) {
       return `<div class="tl-row" data-a="openTask" data-id="${t.id}">${stIcon(t.status, 13)}<span class="trunc grow" style="${isClosedStatus(t.status) ? 'color:var(--text-3)' : ''}">${esc(t.title)}</span>${t.subtasks.length ? `<span class="faint num" style="font-size:11px">${t.subtasks.filter(s => s.done).length}/${t.subtasks.length}</span>` : ''}${av(t.assignee, 'sm')}</div>`;
     })
     .join('');
-  if (!rows.length)
+  if (!rows.length) {
+    const v = viewOf(key);
+    const filtered = Boolean(v.filters.length || v.q);
+    if (filtered && !ts.length)
+      return empty(
+        'search-x',
+        'No results found',
+        'No tasks match these filters.',
+        `<button class="btn btn-secondary btn-sm" data-a="clearFilters" data-key="${key}">Clear filters</button>`,
+      );
     return empty(
       'chart-gantt',
       'Nothing on the timeline',
-      'Give tasks a start and due date to see them here.',
-      `<button class="btn btn-primary btn-sm" data-a="newTask" ${p ? `data-project="${p.id}"` : ''}>${ic('plus', 14)}New task</button>`,
+      filtered ? 'Matching tasks have no start or due date. Add a date to see them here.' : 'Give tasks a start or due date to see them here.',
+      filtered
+        ? `<button class="btn btn-secondary btn-sm" data-a="clearFilters" data-key="${key}">Clear filters</button>`
+        : `<button class="btn btn-primary btn-sm" data-a="newTask" ${p ? `data-project="${p.id}"` : ''}>${ic('plus', 14)}New task</button>`,
     );
+  }
   const todayX = diffD(TODAY, rs) * dw;
   return `<div class="tl" data-tl-today="${todayX}" data-tl-key="${key}">
     <div class="tl-left"><div class="tl-head">Task</div><div class="tl-rows" id="tl-rows">${left}<div style="height:40px"></div></div></div>
@@ -168,8 +210,18 @@ export function tlAfter() {
   const r = $('#tl-right'),
     l = $('#tl-rows');
   if (!r || !l) return;
+  let syncing = false;
   r.onscroll = () => {
+    if (syncing) return;
+    syncing = true;
     l.scrollTop = r.scrollTop;
+    syncing = false;
+  };
+  l.onscroll = () => {
+    if (syncing) return;
+    syncing = true;
+    r.scrollTop = l.scrollTop;
+    syncing = false;
   };
   l.scrollTop = r.scrollTop;
   const k = $('.tl').dataset.tlKey + S.ui.tlZoom;
@@ -187,5 +239,5 @@ export function pageWsTimeline() {
     S.ui.tlGroup = 'project';
   }
   return `<div class="page flush"><div class="ph"><div><h1>Timeline</h1><p>Schedules, dependencies, and milestones across projects.</p></div></div>
-  ${viewToolbar(key, { group: false, extra: tlControls(key) })}${timelineHtml(applyView(allTasks(), v), key, null)}</div>`;
+  ${viewToolbar(key, { group: false, extra: tlControls(key), sort: false })}${timelineHtml(applyView(allTasks(), v), key, null)}</div>`;
 }

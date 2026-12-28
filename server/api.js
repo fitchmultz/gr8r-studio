@@ -17,8 +17,7 @@ import * as domain from '../src/core/domain.js';
  * @typedef {{ method?: string | undefined; headers?: Record<string, string | string[] | undefined> | undefined; socket?: { destroyed?: boolean | undefined } | undefined }} ApiRequest
  * @typedef {{ destroyed?: boolean | undefined }} ApiResponse
  * @typedef {{ rev: number; initialized: boolean; state: WorkspaceState }} ViewSnapshot
- * @typedef {{ __unchanged?: boolean; [key: string]: unknown }} MutationOutput
- * @typedef {(data: WorkspaceData, body: Body, draft: WorkspaceState) => MutationOutput} MutateFn
+ * @typedef {(data: WorkspaceData, body: Body, draft: WorkspaceState) => Body} MutateFn
  * @typedef {{
  *   req: ApiRequest;
  *   res: ApiResponse;
@@ -37,7 +36,7 @@ import * as domain from '../src/core/domain.js';
  *   readView: () => ViewSnapshot;
  *   mutationBase: (body: Body, progress?: Body) => StoreSnapshot | null;
  *   replyCommit: (state: WorkspaceState, status: number, format: (snapshot: CommittedSnapshot) => Body) => void;
- *   replyMutate: (status: number | ((result: MutationOutput) => number), fn: MutateFn) => Promise<true>;
+ *   replyMutate: (status: number | ((result: Body) => number), fn: MutateFn) => Promise<true>;
  *   replyGet: (fn: (view: ViewSnapshot) => unknown) => true;
  * }} ApiCtx
  */
@@ -547,8 +546,8 @@ async function handleProjects(ctx, segments) {
       }));
     }
     if (ctx.method === 'DELETE') {
-      return ctx.replyMutate(200, data => {
-        const p = domain.deleteProject(data, ref);
+      return ctx.replyMutate(200, (data, _body, state) => {
+        const p = domain.deleteProject(data, ref, { views: state.views });
         return { deleted: p.id, key: p.key };
       });
     }
@@ -680,8 +679,9 @@ function handleTasksGet(ctx) {
       return format(t);
     }
     /** @type {Body} */
-    const item = format({ ...t, desc: '' });
+    const item = format({ ...t, desc: '', descMd: '' });
     delete item.desc;
+    delete item.descMd;
     delete item.descMarkdown;
     delete item.description;
     return item;
@@ -842,7 +842,7 @@ function handleClaimNext(ctx) {
       ...(ttlMs !== undefined ? { ttlMs } : {}),
       ...(body.sessionId !== undefined ? { sessionId: nullStr(body.sessionId) } : {}),
     });
-    return claimed ? { task: domain.formatTaskForApi(data, claimed) } : { __unchanged: true, task: null };
+    return { task: claimed ? domain.formatTaskForApi(data, claimed) : null };
   });
 }
 
@@ -888,8 +888,6 @@ function handleTaskClaim(ctx, taskRef, action) {
     if (action === 'release') {
       return { task: domain.formatTaskForApi(data, domain.releaseTask(data, taskRef, { ...actor, ...(status !== undefined ? { status } : {}) })) };
     }
-    const before = domain.resolveTask(data, taskRef);
-    const beforeSnap = before ? JSON.stringify(before) : null;
     const assignee = body.assignee === null ? null : optStr(body.assignee);
     const ttlMs = parseTtlMs(body.ttlMs);
     const t = domain.claimTask(data, taskRef, {
@@ -900,8 +898,7 @@ function handleTaskClaim(ctx, taskRef, action) {
       ...(ttlMs !== undefined ? { ttlMs } : {}),
       ...(body.sessionId !== undefined ? { sessionId: nullStr(body.sessionId) } : {}),
     });
-    const unchanged = beforeSnap !== null && beforeSnap === JSON.stringify(t);
-    return { ...(unchanged ? { __unchanged: true } : {}), task: domain.formatTaskForApi(data, t) };
+    return { task: domain.formatTaskForApi(data, t) };
   });
 }
 
@@ -1141,10 +1138,10 @@ export async function handleDomainApi(options) {
       const body = parseJsonBody(await ctx.readBody());
       const cur = mutationBase(body);
       if (cur) {
-        const { state, result } = editWorkspace(cur.state ?? domain.createDefaultState(), draft => fn(draft.data, body, draft));
+        const base = cur.state ?? domain.createDefaultState();
+        const { state, result } = editWorkspace(base, draft => fn(draft.data, body, draft));
         const code = typeof status === 'function' ? status(result) : status;
-        if (result.__unchanged === true) {
-          delete result.__unchanged;
+        if (state === base) {
           ctx.replyUnchanged(code, { rev: cur.rev, ...result });
         } else {
           ctx.replyCommit(state, code, ({ rev }) => ({ rev, ...result }));

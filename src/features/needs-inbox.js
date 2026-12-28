@@ -104,3 +104,16 @@ export const loadNeedsInbox = () => controller.load();
  * @returns {Promise<void>}
  */
 export const dismissOlder = id => controller.dismissOlder(id);
+
+/** @param {'activity' | 'notifs'} kind @returns {boolean} */
+export function hasActiveFeedFilter(kind) {
+  const ui = S.ui;
+  if (kind === 'notifs') {
+    if (ui.route === 'inbox') {
+      return (ui.inboxCat.length > 0 && ui.inboxCat !== 'all') || ui.inboxUnread;
+    }
+    return ui.route === 'notifications' && ui.notifFilter === 'unread';
+  }
+  const actFilter = typeof ui.actFilter === 'string' ? ui.actFilter : '';
+  return ui.route === 'activity' && ((actFilter.length > 0 && actFilter !== 'all') || Boolean(ui.actAgent) || Boolean(ui.actProject));
+}

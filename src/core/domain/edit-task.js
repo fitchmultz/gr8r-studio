@@ -2,7 +2,7 @@ import { PR, ST, isClosedStatus } from '../constants.js';
 import { addD, formatDateWith, iso, parse, todayDate, uid } from '../dates.js';
 import { markdownToHtml, stripHtml } from '../markdown.js';
 import { DomainError, RECUR_DAYS, notificationPreferences, hasText, nonEmpty, rowsOf, nonZero } from './base.js';
-import { findMember, findProject, findTask, requireProject, resolveTask, requireTask, resolveMember, validMemberId } from './lookups.js';
+import { findMember, findProject, findTask, isArchived, requireProject, resolveTask, requireTask, resolveMember, validMemberId } from './lookups.js';
 import {
   validateStatus,
   validatePriority,
@@ -169,6 +169,9 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
   /** @param {string} nv */
   function moveTask(nv) {
     const p = requireProject(data, nv);
+    if (isArchived(p)) {
+      clearClaim(t);
+    }
     t.key = nextTaskKey(data, p);
     t.deps = activeProjectDeps(data, p.id, t.deps, t.id);
     t.parent = activeProjectParent(data, p.id, t.parent, t.id);
@@ -238,6 +241,9 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
   /** @param {string} nv */
   function repeatTask(nv) {
     if (nv === 'done' && hasText(t.recur) && hasText(t.due)) {
+      if (data.tasks.some(other => other.repeatOf === t.id && other.status !== 'canceled' && !isArchived(other))) {
+        return;
+      }
       const nd = iso(addD(parse(t.due) ?? 0, nonZero(RECUR_DAYS[t.recur]) ?? 7));
       spawned = createTask(
         data,
@@ -246,6 +252,10 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
           id: undefined,
           key: undefined,
           status: 'todo',
+          created: now,
+          updated: now,
+          order: undefined,
+          fav: false,
           assignee: validMemberId(data, t.assignee),
           due: nd,
           start: nd,
@@ -269,6 +279,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
         },
         { by, agent, now, skipNotifs: true },
       );
+      spawned.repeatOf = t.id;
       delete spawned.prevStatus;
       delete spawned.claimedBy;
       delete spawned.claimedAt;

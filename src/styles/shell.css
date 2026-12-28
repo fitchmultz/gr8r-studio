@@ -62,8 +62,7 @@
   width: 100%;
   height: 100%;
 }
-.brand .logo,
-.auth-card .logo {
+.brand .logo {
   color: var(--text);
 }
 svg.logo {
@@ -100,11 +99,11 @@ svg.logo {
   color: var(--text-3);
 }
 .sgroup-h .ibtn {
-  opacity: 0;
+  opacity: 0.6;
   transition: opacity var(--dur);
 }
 .sgroup:hover .sgroup-h .ibtn,
-.sgroup-h .ibtn:focus-visible {
+.sgroup:focus-within .sgroup-h .ibtn {
   opacity: 1;
 }
 .sitem {
@@ -188,27 +187,7 @@ svg.logo {
 .picon {
   --pc: color-mix(in srgb, var(--c) var(--pc-mix, 100%), var(--text));
 }
-.sitem .sdot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  margin-left: auto;
-  flex-shrink: 0;
-}
-.sitem .fav {
-  color: var(--amber);
-  margin-left: 4px;
-}
-.sitem .hov {
-  margin-left: auto;
-  display: none;
-}
-.sitem:hover .hov {
-  display: flex;
-}
-.sitem:hover .sdot {
-  display: none;
-}
+
 .sitem.drop-before::before {
   content: '';
   position: absolute;
@@ -222,65 +201,57 @@ svg.logo {
 .sitem.dragging {
   opacity: 0.4;
 }
-.sub {
-  padding-left: 14px;
-  margin-left: 8px;
-  border-left: 1px solid var(--border);
-  display: none;
-}
-.sub.open {
-  display: block;
-}
-.sitem .chev {
-  transition: transform var(--dur);
-  color: var(--text-4);
-}
-.sitem .chev.open {
-  transform: rotate(90deg);
-}
 .side-bot {
   padding: 6px 8px 8px;
   border-top: 1px solid var(--border);
 }
-.collapsed .sitem {
-  justify-content: center;
-  padding: 0;
-}
 .sitem .sdot-unread {
   display: none;
 }
-.collapsed .sitem > span:not(.pico):not(.sdot-unread),
-.collapsed .sitem .ct,
-.collapsed .sgroup-h,
-.collapsed .ws-name,
-.collapsed .ws .chev-d,
-.collapsed .sitem .sdot,
-.collapsed .sitem .fav,
-.collapsed .sitem .hov,
-.collapsed .sub,
-.collapsed .side-search,
-.collapsed .sitem .chev {
-  display: none !important;
-}
-.collapsed .sitem .sdot-unread {
-  display: block;
-  position: absolute;
-  top: 5px;
-  right: 7px;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 2px var(--bg-side);
-}
-.collapsed .sgroup {
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
-}
-.collapsed .ws {
-  justify-content: center;
-  padding: 5px 0;
+@media (min-width: 901px) {
+  .collapsed .side .sitem {
+    justify-content: center;
+    padding: 0;
+  }
+  .collapsed .side .sitem > span:not(.pico):not(.sdot-unread):not(.av),
+  .collapsed .side .sgroup-h,
+  .collapsed .side .ws-name,
+  .collapsed .side .ws .chev-d {
+    display: none;
+  }
+  .collapsed .side .sitem .sdot-unread {
+    display: block;
+    position: absolute;
+    top: 5px;
+    right: 7px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 2px var(--bg-side);
+  }
+  .collapsed .side .sgroup {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .collapsed .side .ws {
+    justify-content: center;
+    padding: 5px 0;
+  }
+  .collapsed .side [data-tip-pos='right']::after {
+    left: 50%;
+    top: calc(100% + 4px);
+    transform: translateX(-50%);
+    max-width: 48px;
+    padding: 4px 3px;
+    font-size: 10px;
+    line-height: 1.2;
+  }
+  .collapsed .side-bot [data-tip-pos='right']::after {
+    top: auto;
+    bottom: calc(100% + 4px);
+  }
 }
 
 .main {
@@ -325,6 +296,16 @@ svg.logo {
 .crumbs .cur {
   color: var(--text);
   font-weight: 500;
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+}
+.crumbs .cur > .pico {
+  float: left;
+  margin: 1px 6px 0 0;
 }
 .crumbs .sep {
   color: var(--text-4);

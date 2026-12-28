@@ -43,7 +43,10 @@ export function focusPopover(el, activation) {
   if (!el || (detail > 0 && isTouch)) {
     return;
   }
-  const first = el.querySelector('input[data-pop-q]') ?? el.querySelector('.mi[aria-checked="true"]') ?? el.querySelector('.mi, button, input');
+  const first =
+    el.querySelector('input[data-pop-q]') ??
+    el.querySelector('button.mi[aria-checked="true"], .mi input[type="checkbox"]:checked') ??
+    el.querySelector('button.mi, .mi input, .valbtn, button, input');
   first?.focus({ preventScroll: true });
 }
 

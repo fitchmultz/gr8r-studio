@@ -131,10 +131,14 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
-  padding-left: 64px;
+  min-height: 32px;
+  padding: 5px 8px 5px 64px;
   border-bottom: 1px solid var(--divider);
   font-size: var(--fs-sm);
+}
+.subrow > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .subrow.done span {
   color: var(--text-3);
@@ -268,4 +272,26 @@
    the handle+cell inset puts the checkbox (and group chevrons) exactly on the shared gutter. */
 .list-wrap {
   padding: 0 var(--gutter) 90px calc(var(--gutter) - 26px);
+}
+@media (min-width: 641px) and (max-width: 1231px) {
+  .thead,
+  .trow {
+    grid-template-columns: 18px 30px minmax(120px, 2fr) repeat(auto-fit, minmax(56px, 1fr));
+  }
+  .trow > .c-meta {
+    overflow: hidden;
+  }
+  .trow .c-meta .pillbtn {
+    min-width: 0;
+  }
+  .trow .c-meta .pillbtn > span:not(.lbl) {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .trow > div:last-child {
+    justify-content: flex-end;
+    padding-right: 4px;
+  }
 }

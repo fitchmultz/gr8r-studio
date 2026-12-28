@@ -151,6 +151,7 @@ export interface WorkspaceTask {
   fav?: boolean;
   archived?: boolean;
   recur?: string | null;
+  repeatOf?: string;
   claimedBy?: string | null;
   claimedAt?: number | null;
   claimExpiresAt?: number | null;
@@ -396,7 +397,7 @@ export interface TaskInput {
   sessionId?: string;
   created?: number;
   updated?: number;
-  order?: number;
+  order?: number | undefined;
   fav?: boolean;
   recur?: string | null;
   completedAt?: number | null;
@@ -475,6 +476,8 @@ export interface ListPatch<Row, Update = FieldPatch> {
 export interface TaskPatch {
   fields?: FieldPatch;
   subtasks?: ListPatch<Subtask>;
+  base?: Partial<Pick<WorkspaceTask, 'labels' | 'deps'>>;
+  attachments?: ListPatch<TaskAttachment>;
 }
 
 export interface CommentPatch {

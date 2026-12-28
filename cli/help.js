@@ -1,5 +1,5 @@
 import { parseArgs } from 'node:util';
-import { isClosedStatus, PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
+import { isClosedStatus, PRIOS, PSTAT, STATUSES, VIEW_SORT_OPTIONS } from '../src/core/constants.js';
 import { normalizeTaskStatus } from './client.js';
 
 /**
@@ -13,6 +13,8 @@ export const HELP = `gr8r — CLI for Gr8r Studio
 
 Usage:
   gr8r [--url URL] [--token TOKEN] [--proxy URL] [--json] <command> ...
+
+Use --flag=-foo for values starting with a dash. Use - to read text from stdin.
 
 Commands:
   status                                    Show workspace overview, projects, and vocabulary
@@ -32,8 +34,8 @@ Commands:
 
   tasks [-p PROJECT] [--ready] ...          List/filter tasks (--ready: unblocked & unclaimed)
   task view <ref> [<ref> ...]                Inspect tasks, Markdown descriptions, subtasks, comments
-  task create <title> -p PROJECT ...        Create a task (--dep, --desc - reads Markdown from stdin)
-  task update <ref> [<ref> ...] [flags]      Update task fields, one task at a time
+  task create <title> [-p PROJECT] ...      Create a task (--dep, --desc - reads Markdown from stdin)
+  task update <ref> [<ref> ...] [flags]      Update one or more tasks
   task claim <ref> [--ttl 4h] [--agent NAME] Atomically claim a task for an agent session
   task claim --next [-p PROJECT] [-l LABEL] Atomically claim highest-priority ready task
   task release <ref> [--status todo]        Release an active agent claim
@@ -67,14 +69,14 @@ Commands:
 
   docs [-p PROJECT]                         List Markdown Project Docs
   doc view <id-or-slug> [-p PROJECT]        Read a Project Doc as Markdown
-  doc create <title> -p PROJECT [--body -]  Create a Markdown Project Doc
+  doc create <title> [-p PROJECT] [--body -] Create a Markdown Project Doc
   doc update <id-or-slug> [-p PROJECT] ...  Update or --append Markdown to a Project Doc
   doc delete <id-or-slug> [-p PROJECT] -y   Delete a Project Doc
 
   pr-sync --url <PR-URL> [--url <PR-URL>]   Refresh pull requests from GitHub
   pr-sync --task <task-ref>                 Refresh every linked pull request for a task
   pr-sync [--file -] | [--repo R --pr N ..] Link PR metadata to tasks & sync status
-  search <query>                            Search tasks, projects, people, files, and comments
+  search <query>                            Search tasks, projects, people, files, docs, and comments
   activity [-p PROJECT] [-t TASK] [--limit] Show recent workspace activity
 `;
 
@@ -425,6 +427,7 @@ export function parseCliArgs(argv) {
   const { values, positionals, tokens } = parseArgs({
     args: argv,
     allowPositionals: true,
+    allowNegative: true,
     strict: true,
     tokens: true,
     options: PARSE_OPTIONS,
@@ -447,12 +450,17 @@ export function resolveCommand(pos) {
   return { pos };
 }
 
-/**
- * @param {string} flag
- * @param {string} cmd
- * @param {string} label
- * @returns {string}
- */
+const STDIN_FLAGS = new Set(['desc', 'body', 'note', 'comment', 'append', 'append-desc']);
+/** @type {Record<string, string>} */
+const FLAG_VALUES = {
+  priority: PRIOS.map(({ id }) => id).join('|'),
+  state: 'open|merged|closed',
+  sort: [...VIEW_SORT_OPTIONS.map(([id]) => id), 'key', 'ready'].join('|'),
+  dir: 'asc|desc|1|-1',
+  claimed: 'none|any|agent',
+};
+
+/** @param {string} flag @param {string} cmd @param {string} label */
 function formatHelpFlag(flag, cmd, label) {
   /** @type {Record<string, { readonly type: 'string' | 'boolean'; readonly short?: string; readonly multiple?: boolean }>} */
   const optionMap = PARSE_OPTIONS;
@@ -464,17 +472,17 @@ function formatHelpFlag(flag, cmd, label) {
   if (spec.type === 'boolean') {
     return name;
   }
-  let value = 'value';
+  let value = FLAG_VALUES[flag] ?? 'value';
   if (flag === 'status') {
     const statuses = cmd === 'project' ? Object.keys(PSTAT) : STATUSES.map(({ id }) => id);
     if (cmd === 'tasks') {
       statuses.push('open');
     }
     value = (label === 'task claim' ? statuses.filter(id => !isClosedStatus(id)) : statuses).join('|');
-  } else if (flag === 'priority') {
-    value = PRIOS.map(({ id }) => id).join('|');
-  } else if (flag === 'state') {
-    value = 'open|merged|closed';
+  } else if (flag === 'type') {
+    value = cmd === 'files' ? 'fig|pdf|zip|img|sheet|doc|code|other|all' : 'blocker|mention|assign|comment|update|all';
+  } else if (STDIN_FLAGS.has(flag)) {
+    value = 'text-or-';
   }
   return `${name} <${value}>${spec.multiple === true && flag !== 'url' ? ' (repeatable)' : ''}`;
 }
@@ -524,7 +532,10 @@ function buildCommandHelpLines(cmd, sub, entry, alias) {
     ...examples.map(example => `  gr8r ${displayLabel} ${example}`),
   );
   if (cmd === 'pr-sync') {
-    lines.push('', 'To set the Gr8r server URL, put the global --url before pr-sync.');
+    lines.push('', 'Put the server --url before pr-sync. Use - or pipe JSON to read from stdin.');
+  }
+  if (commandFlags.some(flag => STDIN_FLAGS.has(flag))) {
+    lines.push('', 'Use - to read text from stdin. For values starting with a dash, use --flag=-foo.');
   }
   return lines;
 }
@@ -675,12 +686,6 @@ export function validateOperands(pos, opts) {
   }
 }
 
-/**
- * @param {string} cmd
- * @param {string | undefined} sub
- * @param {CliOpts} opts
- * @returns {void}
- */
 /**
  * @param {string} cmd
  * @param {string | undefined} sub

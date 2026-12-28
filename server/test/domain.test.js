@@ -319,6 +319,13 @@ await test('applyTaskPatch preserves completion, recurrence, project-move rekeyi
   assert.equal(res.spawned.status, 'todo');
   assert.equal(res.spawned.due, '2026-11-21');
   assert.equal(required(res.spawned.subtasks[0]).done, false);
+  assert.equal(res.spawned.created, FIXED_NOW + 1000);
+  applyTaskPatch(data, rec, { status: 'todo' });
+  applyTaskPatch(data, rec, { status: 'done' });
+  assert.deepEqual(
+    data.tasks.filter(t => t.repeatOf === rec.id),
+    [res.spawned],
+  );
 
   // Moving to another project assigns a key in the destination project and drops cross-project deps.
   applyTaskPatch(data, res.spawned.id, { project: 'GS', addDeps: [] }, { now: FIXED_NOW + 2000 });
@@ -620,12 +627,14 @@ await test('diffWorkspacePatch and applyWorkspacePatch merge concurrent field, s
   const rescuedTask = createTask(rescueBase.data, { project: pOld.id, title: 'Rescue me' }, { now: FIXED_NOW });
   const rescuedComment = addComment(rescueBase.data, rescuedTask.id, 'Keep this comment', { now: FIXED_NOW });
   rescueBase.data.files.push({ id: 'f_rescue', name: 'spec.md', project: pOld.id, task: rescuedTask.id });
+  rescueBase.data.events.push({ id: 'moved', project: pOld.id }, { id: 'deleted', project: pOld.id });
 
   const rescueServer = structuredClone(rescueBase);
   const rescueBrowser = structuredClone(rescueBase);
   const pDest = createProject(rescueBrowser.data, { name: 'Fresh Home', key: 'OLD_NEXT' }, { now: FIXED_NOW + 50 });
   applyTaskPatch(rescueBrowser.data, rescuedTask.id, { project: pDest.id }, { now: FIXED_NOW + 100 });
   required(rescueBrowser.data.files.find(f => f.id === 'f_rescue')).project = pDest.id;
+  required(rescueBrowser.data.events.find(e => e.id === 'moved')).project = pDest.id;
   deleteProject(rescueBrowser.data, pOld.id);
 
   const rescueOut = applyWorkspacePatch(rescueServer, diffWorkspacePatch(rescueBase, rescueBrowser));
@@ -640,6 +649,11 @@ await test('diffWorkspacePatch and applyWorkspacePatch merge concurrent field, s
     true,
   );
   assert.equal(rescueServer.data.files.find(f => f.id === 'f_rescue')?.project, pDest.id);
+  assert.equal(rescueServer.data.events.find(e => e.id === 'moved')?.project, pDest.id);
+  assert.equal(
+    rescueServer.data.events.some(e => e.id === 'deleted'),
+    false,
+  );
 
   // Creating a savedView on project P, deleting P in the same patch, then undoing and renaming the savedView
   // keeps client and server in sync throughout without dropping the savedView.
@@ -979,6 +993,7 @@ await test('syncGitHubPullRequests handles draft/ready/merge, stacked (1/n) PRs,
 
   syncGitHubPullRequests(state.data, { ...openWithKey, body: 'Removed accidental task ref', updatedAt: '2026-11-15T01:05:00Z' }, { now: FIXED_NOW + 2100 });
   assert.equal(tUnlink.prs.length, 0);
+  assert.equal(tUnlink.status, 'progress');
   applyTaskPatch(state.data, tUnlink.id, { status: 'todo' }, { now: FIXED_NOW + 2200 });
 
   const staleRedelivery = syncGitHubPullRequests(state.data, openWithKey, { now: FIXED_NOW + 2300 });
@@ -2309,4 +2324,109 @@ await test('commentsOfTask handles sparse snapshots missing comments cleanly', (
   const sparse = { ...data };
   assert.ok(Reflect.deleteProperty(sparse, 'comments'));
   assert.deepEqual(commentsOfTask(sparse, task.id), []);
+  deleteTasks(sparse, [task.id]);
+  assert.deepEqual(sparse.comments, []);
+});
+
+await test('concurrent task list edits preserve standalone attachments and send full fields for older peers', () => {
+  const base = createDefaultState();
+  const a = createTask(base.data, { title: 'A' });
+  const b = createTask(base.data, { title: 'B' });
+  const task = createTask(base.data, { title: 'Target', attachments: [{ id: 'local', name: 'note' }] });
+  const red = createLabel(base.data, { name: 'Red', color: 'rose' });
+  const blue = createLabel(base.data, { name: 'Blue', color: 'blue' });
+  const server = structuredClone(base);
+  const browser = structuredClone(base);
+  applyTaskPatch(server.data, task.id, { addLabels: [red.id], addDeps: [a.id] });
+  applyTaskPatch(browser.data, task.id, { addLabels: [blue.id], addDeps: [b.id] });
+  attachFileRecord(server.data, { task: task.id, name: 'one.txt' });
+  attachFileRecord(browser.data, { task: task.id, name: 'two.txt' });
+  browser.data.unreadInboxCount = 5;
+  const patch = diffWorkspacePatch(base, browser);
+  assert.equal(patch.extraData, undefined);
+  const set = required(patch.tasks?.updated?.[task.id]?.fields?.set);
+  assert.deepEqual(set.labels, [blue.id]);
+  assert.deepEqual(set.deps, [b.id]);
+  assert.deepEqual(set.attachments, browser.data.tasks.find(t => t.id === task.id)?.attachments);
+  const oldClientTarget = structuredClone(server);
+  applyWorkspacePatch(oldClientTarget, { files: required(patch.files), tasks: { updated: { [task.id]: { fields: { set } } } } });
+  const files = required(oldClientTarget.data.tasks.find(t => t.id === task.id)).attachments;
+  assert.deepEqual(new Set(files.map(f => f.name)), new Set(['note', 'one.txt', 'two.txt']));
+  applyWorkspacePatch(server, patch);
+  const merged = required(server.data.tasks.find(t => t.id === task.id));
+  assert.deepEqual(merged.labels, [red.id, blue.id]);
+  assert.deepEqual(merged.deps, [a.id, b.id]);
+  assert.deepEqual(
+    merged.attachments.map(f => f.name),
+    ['note', 'one.txt', 'two.txt'],
+  );
+});
+
+await test('closing a follow-up PR only considers merges from its own review cycle', () => {
+  const { data } = createDefaultState();
+  const t = createTask(data, { title: 'Delivery' });
+  const pr = { repo: 'acme/app', title: t.key };
+  syncGitHubPullRequests(data, { ...pr, number: 10, state: 'merged' }, { now: FIXED_NOW });
+  assert.equal(t.status, 'done');
+  syncGitHubPullRequests(data, { ...pr, number: 11, state: 'open', createdAt: FIXED_NOW + 1 });
+  assert.equal(t.status, 'review');
+  syncGitHubPullRequests(data, { ...pr, number: 11, state: 'closed' });
+  assert.equal(t.status, 'progress');
+  syncGitHubPullRequests(data, [
+    { ...pr, number: 12, state: 'open' },
+    { ...pr, number: 13, state: 'open' },
+  ]);
+  syncGitHubPullRequests(data, { ...pr, number: 12, state: 'merged' });
+  assert.equal(t.status, 'review');
+  syncGitHubPullRequests(data, { ...pr, number: 13, state: 'closed' });
+  assert.equal(t.status, 'done');
+});
+
+await test('explicit Refs hold completion even after a mention, and metadata refreshes respect a manual reopen', () => {
+  const { data } = createDefaultState();
+  const t = createTask(data, { title: 'Release', descMd: 'See https://github.com/acme/app/pull/1' });
+  const ref = { repo: 'acme/app', number: 1 };
+  const closing = { repo: 'acme/app', number: 2 };
+  syncGitHubPullRequests(data, { ...ref, body: `Refs ${t.key}`, state: 'open' });
+  syncGitHubPullRequests(data, { ...closing, title: t.key, headRef: 'feature', draft: true });
+  syncGitHubPullRequests(data, { ...closing, body: 'Ready', draft: false });
+  assert.equal(t.status, 'review');
+  syncGitHubPullRequests(data, { ...closing, state: 'merged' }, { agent: 'pi' });
+  assert.equal(t.status, 'review');
+  assert.equal(data.activity.find(a => a.verb === 'merged PR on')?.agent, 'pi');
+  syncGitHubPullRequests(data, { ...ref, state: 'closed' });
+  assert.equal(t.status, 'done');
+  applyTaskPatch(data, t, { status: 'todo' });
+  syncGitHubPullRequests(data, { ...closing, title: '', merged: false });
+  const link = required(t.prs.find(x => x.number === 2));
+  assert.deepEqual([link.title, link.state, link.headRef, t.status], ['', 'merged', 'feature', 'todo']);
+});
+
+await test('an exact post-cancellation merge time counts even when it matches the earlier estimate', () => {
+  const { data } = createDefaultState();
+  const t = createTask(data, { title: 'Release', status: 'canceled', canceledAt: FIXED_NOW });
+  const pr = { repo: 'acme/app', number: 1, title: t.key, state: 'merged', updatedAt: FIXED_NOW + 100 };
+  syncGitHubPullRequests(data, pr);
+  assert.equal(t.status, 'canceled');
+  syncGitHubPullRequests(data, { ...pr, mergedAt: pr.updatedAt });
+  assert.equal(t.status, 'done');
+});
+
+await test('task sorting compares durations and keeps missing values last in either direction', () => {
+  const { data } = createDefaultState();
+  const p = createProject(data, { name: 'Estimates' });
+  const tasks = ['2d', '30m', null, '2h', '10h', '100', '20'].map(estimate => createTask(data, { project: p.id, title: 'Work', estimate }));
+  assert.deepEqual(
+    queryTasks(data, { project: p.id, sort: 'estimate' }).map(t => t.estimate),
+    ['20', '30m', '100', '2h', '10h', '2d', null],
+  );
+  assert.deepEqual(
+    queryTasks(data, { project: p.id, sort: 'estimate', dir: -1 }).map(t => t.estimate),
+    ['2d', '10h', '2h', '100', '30m', '20', null],
+  );
+  const done = required(tasks[2]);
+  applyTaskPatch(data, done, { status: 'done' });
+  for (const dir of [1, -1]) {
+    assert.equal(queryTasks(data, { project: p.id, sort: 'completed', dir })[0], done);
+  }
 });

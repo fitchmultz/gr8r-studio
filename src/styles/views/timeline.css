@@ -36,7 +36,13 @@
   font-weight: 500;
 }
 .tl-rows {
-  overflow: hidden;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.tl-rows::-webkit-scrollbar {
+  display: none;
 }
 .tl-row {
   height: 36px;
@@ -215,7 +221,8 @@
   text-overflow: ellipsis;
   min-width: 0;
 }
-.ms-w[data-tip]:hover::after {
+.ms-w[data-tip]:hover::after,
+.ms-w[data-tip]:focus-visible::after {
   left: 0;
   transform: none;
 }

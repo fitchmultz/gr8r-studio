@@ -1,9 +1,9 @@
 /* ---------- filter engine ---------- */
-import { DAY, TODAY, diffD, esc, parse } from '../core/utils.js';
-import { completedTime } from '../features/mission-control.js';
+import { DAY, TODAY, dOff, diffD, esc, parse } from '../core/utils.js';
+import { sortTasksBy } from '../core/domain.js';
 import { ic } from '../core/icons.js';
-import { PR, PRIOS, STATUSES, VIEW_GROUP_LABELS, VIEW_SORT_LABELS } from '../core/constants.js';
-import { D, S, canSee, isOver, labelsList, mem, pColor, proj, visibleProjects } from '../core/store.js';
+import { PRIOS, STATUSES, VIEW_GROUP_LABELS, VIEW_SORT_LABELS, isClosedStatus } from '../core/constants.js';
+import { D, S, canSee, isOver, labelsList, pColor, visibleProjects } from '../core/store.js';
 import { av, prIcon, stIcon } from '../ui/helpers.js';
 
 export const FIELDS = {
@@ -64,7 +64,7 @@ export function viewOf(key) {
   if (!S.views[key])
     S.views[key] = {
       filters: [],
-      sort: { f: 'manual', dir: 1 },
+      sort: key === 'mytasks' ? { f: 'due', dir: 1 } : { f: 'manual', dir: 1 },
       group: key === 'tasks' || key === 'mytasks' ? 'status' : 'status',
       q: '',
       hidden: ['start', 'created', 'deps'],
@@ -83,7 +83,7 @@ export function matchF(t, f) {
       if (v === 'nodate') return !t.due;
       if (!t.due) return false;
       const n = diffD(parse(t.due), TODAY);
-      return v === 'overdue' ? isOver(t) : v === 'today' ? n === 0 : v === 'week' ? n >= 0 && n <= 7 : n > 7;
+      return v === 'overdue' ? isOver(t) : !isClosedStatus(t.status) && (v === 'today' ? n === 0 : v === 'week' ? n >= 0 && n <= 7 : n > 7);
     });
   } else if (f.f === 'created' || f.f === 'updated') {
     const ts = f.f === 'created' ? t.created : t.updated;
@@ -100,28 +100,7 @@ export function applyView(ts, v) {
   return sortTasks(out, v.sort);
 }
 export function sortTasks(ts, s) {
-  const d = s.dir || 1;
-  const a = [...ts];
-  const key =
-    {
-      manual: t => t.order,
-      title: t => t.title.toLowerCase(),
-      due: t => t.due || '9999',
-      start: t => t.start || '9999',
-      priority: t => -PR[t.priority || 'none'].w,
-      status: t => STATUSES.findIndex(x => x.id === t.status),
-      assignee: t => mem(t.assignee)?.name || 'zzz',
-      created: t => -t.created,
-      updated: t => -(t.updated || 0),
-      completed: t => (t.status === 'done' ? -completedTime(t) : 0),
-      estimate: t => t.estimate || 'zzz',
-      project: t => proj(t.project)?.name,
-    }[s.f] || (t => t.order);
-  return a.sort((x, y) => {
-    const p = key(x),
-      q = key(y);
-    return (p > q ? 1 : p < q ? -1 : 0) * d;
-  });
+  return sortTasksBy(D(), ts, s.f, s.dir);
 }
 export function groupTasks(ts, g) {
   if (g === 'none') return [{ key: 'all', name: 'All tasks', html: '', tasks: ts }];
@@ -139,16 +118,21 @@ export function groupTasks(ts, g) {
       .map(p => ({ key: p.id, name: p.name, html: `<span class="pdot" style="--c:${pColor(p)}"></span>`, set: { project: p.id } }));
   else if (g === 'due')
     groups = [
-      { key: 'overdue', name: 'Overdue' },
-      { key: 'today', name: 'Today' },
-      { key: 'week', name: 'Next 7 days' },
-      { key: 'later', name: 'Later' },
+      { key: 'overdue', name: 'Overdue', noAdd: true },
+      { key: 'today', name: 'Today', set: { due: dOff(0) } },
+      { key: 'week', name: 'Next 7 days', noAdd: true },
+      { key: 'later', name: 'Later', noAdd: true },
       { key: 'nodate', name: 'No due date' },
     ].map(x => ({ ...x, html: ic('calendar', 14) }));
+  const dueGroup = t => {
+    if (!t.due) return 'nodate';
+    const n = diffD(parse(t.due), TODAY);
+    return n < 0 ? 'overdue' : n === 0 ? 'today' : n <= 7 ? 'week' : 'later';
+  };
   groups.forEach(G => {
     G.tasks = ts.filter(t => {
       if (g === 'assignee') return (t.assignee || 'none') === G.key;
-      if (g === 'due') return matchF(t, { f: 'due', op: 'is', v: [G.key] });
+      if (g === 'due') return dueGroup(t) === G.key;
       return t[g] === G.key;
     });
   });
@@ -174,7 +158,7 @@ export function viewToolbar(key, opt = {}) {
   return `<div class="toolbar" role="toolbar">
     <div class="inwrap">${ic('search', 13)}<input class="input search-sm" id="vq-${key}" data-in="viewQ" data-key="${key}" placeholder="Search tasks" value="${esc(v.q)}" aria-label="Search tasks"></div>
     <button class="btn btn-ghost ${v.filters.length ? 'on' : ''}" data-a="pop" data-pop="filter" data-key="${key}">${ic('list-filter', 14)}Filter${v.filters.length ? ` <span class="badge accent" style="height:16px;padding:0 5px">${v.filters.length}</span>` : ''}</button>
-    <button class="btn btn-ghost" data-a="pop" data-pop="sort" data-key="${key}">${ic('arrow-up-down', 14)}<span class="hide-m">Sort:</span> ${sortName}</button>
+    ${opt.sort !== false ? `<button class="btn btn-ghost" data-a="pop" data-pop="sort" data-key="${key}">${ic('arrow-up-down', 14)}<span class="hide-m">Sort:</span> ${sortName}</button>` : ''}
     ${opt.group !== false ? `<button class="btn btn-ghost" data-a="pop" data-pop="group" data-key="${key}">${ic('rows-3', 14)}<span class="hide-m">Group:</span> ${VIEW_GROUP_LABELS[v.group] || VIEW_GROUP_LABELS.status}</button>` : ''}
     ${opt.cols ? `<button class="btn btn-ghost" data-a="pop" data-pop="cols" data-key="${key}">${ic('columns-3', 14)}Columns</button>` : ''}
     ${opt.extra || ''}

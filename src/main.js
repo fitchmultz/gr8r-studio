@@ -67,9 +67,9 @@ import { applyHashRoute, go, render, syncHashToState } from './shell/render.js';
     l.setAttribute('aria-live', 'polite');
     document.body.appendChild(l);
   }
+  S.ui.loading = cold;
   const parsed = applyHashRoute({ initial: true });
   if (!parsed.unresolved) syncHashToState(true);
-  S.ui.loading = cold;
   setOnPersistError(render);
   render();
   initSync();
@@ -92,7 +92,7 @@ document.addEventListener(
 
 document.addEventListener('click', e => {
   if (e.button !== 0) return;
-  const a = e.target.closest?.('.rte-body a[href]');
+  const a = e.target.closest?.('.rte-body a[href], .md-prose a[href]');
   if (!a) return;
   const inEditor = !!a.closest('[contenteditable="true"]');
   const modified = e.metaKey || e.ctrlKey || e.shiftKey || e.altKey;

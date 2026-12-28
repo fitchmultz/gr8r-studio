@@ -1,7 +1,7 @@
 import { Button, Chip, CodeSnippet, CopyButton, Notice, Stack, Text } from '@earendil-works/elanor-react';
 import { CodeText, ExpandLessIcon, ExpandMoreIcon, useMessages } from '@earendil-works/pi-roam/v1/web';
 import type { NestedCall, ToolCall, ToolCard } from '@earendil-works/pi-roam/v1/web/transcript';
-import { useMemo, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { cardData, description, failure, label } from './card-data.ts';
 import { messages } from './messages.ts';
 import styles from './gr8r-card.module.css';
@@ -9,25 +9,42 @@ import styles from './gr8r-card.module.css';
 const PREVIEW_LINES = 12;
 
 type SectionProps = {
-  readonly name: 'comment' | 'description' | 'appendDescription' | 'body' | 'output' | 'error';
+  readonly name: 'comment' | 'description' | 'appendDescription' | 'body' | 'note' | 'subtasks' | 'output' | 'error';
   readonly text: string;
+  readonly previewOnly?: boolean;
 };
 
-function Section({ name, text }: SectionProps) {
-  const { t } = useMessages(messages);
-  const [visible, setVisible] = useState(true);
-  const [open, setOpen] = useState(false);
+function usePreview(text: string, visible: boolean, open: boolean) {
+  const box = useRef<HTMLDivElement>(null);
+  const [wrapped, setWrapped] = useState(false);
   const preview = useMemo(() => {
     const lines = text.split('\n', PREVIEW_LINES + 1);
     return lines.length > PREVIEW_LINES ? lines.slice(0, PREVIEW_LINES).join('\n') : undefined;
   }, [text]);
-  const cut = preview !== undefined && !open;
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (!element || !visible || open || preview !== undefined) {
+      return;
+    }
+    const observer = new ResizeObserver(() => setWrapped(element.scrollHeight > element.clientHeight));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [visible, open, preview, text]);
+  return { box, foldable: preview !== undefined || wrapped, code: open ? text : (preview ?? text) };
+}
+
+function Section({ name, text, previewOnly = false }: SectionProps) {
+  const { t } = useMessages(messages);
+  const [visible, setVisible] = useState(true);
+  const [open, setOpen] = useState(false);
+  const { box, foldable, code } = usePreview(text, visible, open);
   const output = name === 'output' || name === 'error';
+  const labelText = previewOnly ? t('previewSection', t(name)) : t(name);
   return (
-    <section className={styles.section} data-gr8r-section={name}>
+    <section className={styles.section} data-gr8r-section={name} data-gr8r-preview={previewOnly ? '' : undefined} aria-label={labelText}>
       <Stack direction="row" align="center" gap="auto" className={styles.head}>
         {output ? (
-          <Text className={styles.label}>{t(name)}</Text>
+          <Text className={styles.label}>{labelText}</Text>
         ) : (
           <Button
             className={styles.disclosure}
@@ -37,17 +54,17 @@ function Section({ name, text }: SectionProps) {
             aria-expanded={visible}
             onClick={() => setVisible(!visible)}
           >
-            {t(name)}
+            {labelText}
           </Button>
         )}
-        <CopyButton className={styles.copy} value={text} aria-label={t('copy')} density="compact" />
+        <CopyButton className={styles.copy} value={text} aria-label={t('copy', labelText)} density="compact" />
       </Stack>
-      <div hidden={!visible} className={styles.box} data-gr8r-cut={cut ? '' : undefined}>
+      <div ref={box} hidden={!visible} className={styles.box} data-gr8r-cut={foldable && !open ? '' : undefined} data-gr8r-open={open}>
         <CodeSnippet className={styles.snippet} data-gr8r-output={output ? '' : undefined}>
-          <CodeText code={cut ? preview : text} language={undefined} />
+          <CodeText code={code} language={undefined} />
         </CodeSnippet>
       </div>
-      {!visible || preview === undefined ? null : (
+      {!visible || !foldable ? null : (
         <Button
           className={styles.toggle}
           hierarchy="tertiary"
@@ -56,16 +73,21 @@ function Section({ name, text }: SectionProps) {
           aria-expanded={open}
           onClick={() => setOpen(!open)}
         >
-          {open ? t('showLess') : t('showMore')}
+          {open ? t('showLess', labelText) : t('showMore', labelText)}
         </Button>
       )}
     </section>
   );
 }
 
+function isRunningCall(status: ToolCall['status'], output: string): boolean {
+  return output === '' && (status === 'pending' || status === 'running');
+}
+
 function Gr8rCard({ call }: { readonly call: ToolCall | NestedCall }) {
   const { t } = useMessages(messages);
   const data = cardData(call);
+  const failureBadge = data.uncertain || (data.error && data.output === '');
   return (
     <Stack
       align="stretch"
@@ -89,12 +111,18 @@ function Gr8rCard({ call }: { readonly call: ToolCall | NestedCall }) {
             <Chip.Label>{t.render(data.page)}</Chip.Label>
           </Chip.Root>
         )}
-        {data.uncertain || (data.error && data.output === '') ? (
+        {data.filters === undefined ? null : (
+          <Chip.Root className={styles.filter} density="compact" variant="soft" data-gr8r-filters="">
+            <Chip.Label>{t.render(data.filters)}</Chip.Label>
+          </Chip.Root>
+        )}
+        {failureBadge ? (
           <Chip.Root density="compact" variant="soft" semantic={data.uncertain ? 'warning' : 'negative'}>
             <Chip.Label>{data.uncertain ? t('uncertain') : t('error')}</Chip.Label>
           </Chip.Root>
         ) : null}
       </Stack>
+      {isRunningCall(call.status, data.output) ? <Text className={styles.muted}>{t('runningStatus')}</Text> : null}
       {data.uncertain ? (
         <Notice.Root semantic="warning" live={false} defaultOpen>
           <Notice.Icon />
@@ -103,7 +131,7 @@ function Gr8rCard({ call }: { readonly call: ToolCall | NestedCall }) {
         </Notice.Root>
       ) : null}
       {data.sections.map(section => (
-        <Section key={section.key} name={section.key} text={section.text} />
+        <Section key={section.key} name={section.key} text={section.text} previewOnly={section.preview} />
       ))}
       {data.output === '' ? null : <Section name={data.error ? 'error' : 'output'} text={data.output} />}
       {data.outputNotKept ? <Text className={styles.muted}>{t('outputNotKept')}</Text> : null}

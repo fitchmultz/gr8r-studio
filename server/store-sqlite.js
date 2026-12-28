@@ -37,6 +37,7 @@ import { DomainError, MAX_SUMMARY_CHARS } from '../src/core/domain.js';
  */
 
 export const WORKSPACE_TABLES = /** @type {const} */ (['projects', 'tasks', 'comments', 'docs', 'files', 'activity', 'notifs']);
+export const FEED_COUNTERS = /** @type {const} */ (['activityTotal', 'notifTotal', 'unreadInboxCount']);
 const tables = WORKSPACE_TABLES;
 const FEEDS = /** @type {const} */ (['activity', 'notifs']);
 /** @type {ReadonlySet<string>} */
@@ -403,6 +404,18 @@ function addRows(target, table, changes) {
     target.positions ??= {};
     target.positions[table] = changes.positions;
   }
+}
+
+/** @param {WorkspaceState} state @returns {WorkspaceState} */
+function withoutFeedCounters(state) {
+  if (!FEED_COUNTERS.some(key => Object.hasOwn(state.data, key))) {
+    return state;
+  }
+  const data = { ...state.data };
+  for (const key of FEED_COUNTERS) {
+    delete data[key];
+  }
+  return { ...state, data };
 }
 
 /**
@@ -823,11 +836,11 @@ export class SqliteWorkspaceStore {
     /** @type {FeedDeltaPayload} */
     const liteFeeds = { counts };
     for (const table of FEEDS) {
-      const before = readTableRows(previous, table);
-      const after = readTableRows(next, table);
       if (previous.data[table] === next.data[table]) {
         continue;
       }
+      const before = readTableRows(previous, table);
+      const after = readTableRows(next, table);
       const limit = table === 'activity' ? LITE_ACTIVITY_LIMIT : LITE_NOTIFS_LIMIT;
       const old = pages.get(Array.isArray(previous.data[table]) ? previous.data[table] : before) ?? feedPage(before, limit);
       // A stable sort keeps new events ahead of existing ties. No older
@@ -875,6 +888,17 @@ export class SqliteWorkspaceStore {
    * @returns {StoreSnapshot}
    */
   read() {
+    // A peer can commit between the metadata and table reads. Pin one WAL snapshot.
+    this.db.exec('BEGIN');
+    try {
+      return this.#readSnapshot();
+    } finally {
+      this.db.exec('END');
+    }
+  }
+
+  /** @returns {StoreSnapshot} */
+  #readSnapshot() {
     /** @type {Map<string, unknown>} */
     const meta = new Map();
     for (const row of this.db.prepare('SELECT key,json FROM kv_meta').all()) {
@@ -900,7 +924,7 @@ export class SqliteWorkspaceStore {
     if (!isStoredWorkspaceState(state)) {
       throw new Error('Stored workspace state is malformed');
     }
-    return { rev, state };
+    return { rev, state: withoutFeedCounters(state) };
   }
 
   currentRev() {
@@ -1043,7 +1067,7 @@ export class SqliteWorkspaceStore {
    * @returns {CommittedSnapshot | Replay}
    */
   commit(state, previous, { rev = previous.rev + 1, isFullSync = false, idempotency } = {}) {
-    const nextState = clampNotifSnippets(state, previous.state);
+    const nextState = withoutFeedCounters(clampNotifSnippets(state, previous.state));
     const snapshot = { rev, state: nextState };
     /** @type {CommitDelta} */
     const delta = { upserts: {}, deletes: {} };

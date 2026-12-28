@@ -35,17 +35,18 @@ export function pageActivity() {
     );
   as.sort((a, b) => b.at - a.at);
   const hasMore = hasMoreFeed('activity');
+  const filtered = f !== 'all' || Boolean(actAgent) || Boolean(actProject);
   const b = {};
   as.forEach(a => (b[dayBucket(a.at)] ||= []).push(a));
   return `<div class="page" style="max-width:820px">
     <div class="ph"><div><h1>Activity</h1><p>Recent changes across the workspace.</p></div></div>
-    <div class="row" style="gap:8px;margin-bottom:6px;flex-wrap:wrap"><div class="seg">${[
+    <div class="row" style="gap:8px;margin-bottom:6px;flex-wrap:wrap"><div class="seg" role="group" aria-label="Activity type">${[
       ['all', 'All'],
       ['status', 'Status changes'],
       ['comments', 'Comments'],
       ['projects', 'Projects'],
     ]
-      .map(([k, n]) => `<button class="${f === k ? 'on' : ''}" data-a="set" data-k="actFilter" data-v="${k}">${n}</button>`)
+      .map(([k, n]) => `<button class="${f === k ? 'on' : ''}" aria-pressed="${f === k}" data-a="set" data-k="actFilter" data-v="${k}">${n}</button>`)
       .join('')}</div>
     ${filterSelect(
       'Agent',
@@ -63,7 +64,16 @@ export function pageActivity() {
         ? Object.entries(b)
             .map(([k, list]) => `<div class="day-h">${k}</div><div class="feed lined">${list.map(a => actHtml(a, { proj: true })).join('')}</div>`)
             .join('')
-        : empty('activity', 'No activity yet', 'Changes to tasks and projects will appear here.')
+        : filtered
+          ? empty(
+              'search-x',
+              'No activity matches these filters',
+              hasMore
+                ? 'Older history may match. Load older activity, or clear filters to see everything loaded.'
+                : 'Try different filters or clear them to see all activity.',
+              `<button class="btn btn-secondary btn-sm" data-a="clearActFilters">Clear filters</button>`,
+            )
+          : empty('activity', 'No activity yet', 'Changes to tasks and projects will appear here.')
     }
     ${hasMore ? `<div style="margin-top:14px;text-align:center"><button class="btn btn-secondary btn-sm" data-a="loadMoreActivity">Load older activity (${remainingFeedCount('activity')} remaining)</button></div>` : ''}
   </div>`;

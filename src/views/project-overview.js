@@ -57,8 +57,10 @@ export function projOverview(p) {
 }
 export function projActivity(p) {
   const as = D().activity.filter(a => a.project === p.id);
+  const loggedComments = new Set(as.filter(a => a.verb === 'commented on').map(a => `${a.task}|${a.by}|${a.at}`));
   const cs = D()
     .comments.filter(c => task(c.task)?.project === p.id)
+    .filter(c => !loggedComments.has(`${c.task}|${c.by}|${c.at}`))
     .map(c => ({ id: c.id, by: c.by, verb: 'commented on', task: c.task, project: p.id, at: c.at, extra: '' }));
   const all = [...as, ...cs].sort((a, b) => b.at - a.at);
   const b = {};

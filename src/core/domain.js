@@ -30,6 +30,7 @@ export {
   createLabel,
   updateLabel,
   deleteLabel,
+  scrubViewFilters,
   resolveProject,
   requireProject,
   resolveTask,
@@ -84,7 +85,17 @@ export {
   deleteComment,
   toggleReaction,
 } from './domain/actions.js';
-export { indexById, taskFormatter, formatTaskForApi, formatProjectForApi, queryTasks, searchMatcher, searchWorkspace } from './domain/query.js';
+export {
+  indexById,
+  taskFormatter,
+  formatTaskForApi,
+  formatProjectForApi,
+  completedTime,
+  sortTasksBy,
+  queryTasks,
+  searchMatcher,
+  searchWorkspace,
+} from './domain/query.js';
 export { diffWorkspacePatch, isWorkspacePatchEmpty } from './domain/diff.js';
 export { applyWorkspacePatch } from './domain/merge.js';
 export { extractPullRequestTaskRefs, syncGitHubPullRequests } from './domain/github.js';

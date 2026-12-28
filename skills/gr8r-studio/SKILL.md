@@ -15,7 +15,9 @@ Make targeted workspace changes through the `gr8r` Pi tool or CLI. Never overwri
   - **Pi Durable:** Install `createGr8rDurableExtension` from `gr8r-studio/durable` into your Durable registry (`registry.install(createGr8rDurableExtension({ url, token }))`).
   - Pass `keys: ["PID-201", "PID-202"]` to batch `task_view`, `task_update`, `task_done`, or `task_cancel`; batches stop at the first error, so inspect affected tasks before retrying.
   - Pass returned `offset` values to page long results. Claims and receipts automatically attribute to the current Pi session.
-- **CLI (`gr8r`):** Use for operations outside the Pi tool schema: `project create|update|delete`, `labels`/`label *`, `task claim --next`, `task reopen|delete`, `subtask add|update|undone|promote|remove`, `inbox read|unread`, `attach`/`files`/`file *`, `pr-sync`, and `activity`. Run `gr8r --help` or `gr8r <cmd> --help` for exact flags.
+  - `doc` identifies a document by ID, slug, or exact title. It’s required for `doc_view` and optional for `doc_upsert`. Use `project` to disambiguate. Without `doc`, `doc_upsert` requires `project` and `title`.
+  - For `tasks`, filter by `open` or comma-separated statuses and priorities. Inbox `type` accepts a comma-separated list or `all`.
+- **CLI (`gr8r`):** Use for operations outside the Pi tool schema: `project create|update|delete|view`, `doc delete`, `comment delete`, `labels`/`label *`, `task claim --next`, `task reopen|delete`, `subtask add|update|undone|promote|remove`, `inbox read|unread`, `attach`/`files`/`file *`, `pr-sync`, and `activity`. Run `gr8r --help` or `gr8r <cmd> --help` for exact flags.
   - **CLI installation prerequisite:** Do not assume `./cli/gr8r.js` exists in an arbitrary working directory. Install the `gr8r` binary on `PATH` (for example via `npm link` or a global install of `gr8r-studio`). Only fall back to `node <SKILL_DIR>/../../cli/gr8r.js` when this skill is loaded from an installed `gr8r-studio` package or repo checkout; a standalone copy of `SKILL.md` outside the repo requires `gr8r` on `PATH`.
 
 ## Tracking results
@@ -30,7 +32,6 @@ Make targeted workspace changes through the `gr8r` Pi tool or CLI. Never overwri
 - Do not blindly retry an `uncertain` write. Reconcile state on the reported workspace (`apiBase`) first:
   - `task_create`: check `tasks` or `search` to verify whether the task was created.
   - `doc_upsert`: check `doc_view` or `search` to verify whether the document was saved.
-  - `inbox_add`: check `inbox` to confirm whether the entry landed.
   - All other mutations (`task_update`, `task_claim`, `task_release`, `task_done`, `task_cancel`, `comment_add`, `comment_update`, `subtask_done`): check `task_view` on the target task key(s) before retrying.
 
 ## Connectivity & Auth

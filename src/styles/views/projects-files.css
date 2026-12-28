@@ -25,6 +25,9 @@
   border-color: var(--border-strong);
   box-shadow: 0 4px 12px -6px rgba(0, 0, 0, 0.1);
 }
+.pcard > .row:first-child {
+  padding-right: 30px;
+}
 .pcard .desc {
   font-size: var(--fs-sm);
   color: var(--text-2);
@@ -65,7 +68,8 @@
   right: 10px;
   opacity: 0;
 }
-.pcard:hover .more {
+.pcard:hover .more,
+.pcard:focus-within .more {
   opacity: 1;
 }
 .pstatus {
@@ -284,8 +288,15 @@
   background: var(--surface);
   box-shadow: 0 0 0 1px var(--border);
 }
-.fcard:hover .more {
+.fcard:hover .more,
+.fcard:focus-within .more {
   opacity: 1;
+}
+@media (hover: none) {
+  .pcard .more,
+  .fcard .more {
+    opacity: 1;
+  }
 }
 .ftype {
   width: 28px;

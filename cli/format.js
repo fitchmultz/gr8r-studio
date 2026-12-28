@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { asRecord, displayValue, nonEmptyStr, optRec, optStr } from './json.js';
+import { asRecord, displayValue, firstNonEmptyField, nonEmptyStr, num, optRec, optStr, str } from './json.js';
+import { formatTaskStatus } from './task-format.js';
+
+const segmenter = new Intl.Segmenter();
 
 export { formatTaskDetail, formatTaskStatus, projectArchiveNote, taskArchiveNote } from './task-format.js';
 
@@ -68,7 +71,11 @@ export function pad(value, width) {
  */
 export function clipText(value, max = 110) {
   const s = displayValue(value).replace(/\s+/g, ' ').trim();
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+  if (s.length <= max) {
+    return s;
+  }
+  const end = segmenter.segment(s).containing(max - 1)?.index ?? 0;
+  return `${s.slice(0, end)}…`;
 }
 
 /**
@@ -81,18 +88,36 @@ export function formatTable(rows, columns) {
   if (rows.length === 0) {
     return '(none)';
   }
-  const widths = columns.map(([header, getter]) => Math.min(68, Math.max(header.length, ...rows.map(r => displayValue(getter(r)).length))));
-  const head = columns.map(([h], i) => (i === columns.length - 1 ? h : pad(h, widths[i] ?? 0))).join('  ');
-  const lines = rows.map(r =>
-    columns
-      .map(([, getter], i) => {
-        const raw = displayValue(getter(r));
-        const clipped = raw.length > 68 && i < columns.length - 1 ? `${raw.slice(0, 67)}…` : raw;
-        return i === columns.length - 1 ? clipped : pad(clipped, widths[i] ?? 0);
-      })
-      .join('  '),
+  const widths = columns.map(([header]) => header.length);
+  const lines = rows.map(row =>
+    columns.map(([, getter], i) => {
+      const cell = clipText(getter(row), i === columns.length - 1 ? Infinity : 68);
+      widths[i] = Math.max(widths[i] ?? 0, cell.length);
+      return cell;
+    }),
   );
-  return [head, ...lines].join('\n');
+  const header = columns.map(([name]) => name);
+  return [header, ...lines].map(cells => cells.map((cell, i) => (i === columns.length - 1 ? cell : pad(cell, widths[i] ?? 0))).join('  ')).join('\n');
+}
+
+/** @param {JsonRecord[]} tasks */
+export function formatTaskTable(tasks) {
+  return formatTable(tasks, [
+    ['KEY', t => str(t, 'key')],
+    ['STATUS', formatTaskStatus],
+    ['PRIO', t => str(t, 'priority')],
+    [
+      'ASSIGNEE',
+      t => {
+        const name = firstNonEmptyField(t, ['assigneeName'], '-');
+        const claimedBy = nonEmptyStr(t, 'claimedBy');
+        return claimedBy !== '' ? `${name} [${claimedBy}]` : name;
+      },
+    ],
+    ['SUBS', t => (num(t, 'subtaskCount') > 0 ? `${num(t, 'subtaskDoneCount')}/${num(t, 'subtaskCount')}` : '-')],
+    ['DUE', t => firstNonEmptyField(t, ['due'], '-')],
+    ['TITLE', t => str(t, 'title')],
+  ]);
 }
 
 /**

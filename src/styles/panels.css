@@ -101,8 +101,8 @@
 .nrow:hover {
   background: var(--surface-2);
 }
-/* Inbox list works as a secondary sidebar: no visible scrollbar (it narrowed the rows), and the
-   tab labels start on the gutter with tighter spacing so all five categories fit without clipping. */
+/* Inbox list works as a secondary sidebar with no visible scrollbar. Tabs start on the gutter and
+   wrap so all six categories and their counts stay reachable without a hidden horizontal scroller. */
 .inbox-list {
   overflow-y: auto;
   flex: 1;
@@ -114,11 +114,12 @@
 .inbox-tabs {
   margin-top: 8px;
   padding: 0 14px 0 var(--gutter);
-  gap: 9px;
-  overflow-x: auto;
-  scrollbar-width: none;
+  gap: 2px 8px;
+  flex-wrap: wrap;
+  overflow-x: visible;
 }
 .inbox-tabs .tab {
+  height: 32px;
   padding: 0;
   gap: 4px;
   white-space: nowrap;
