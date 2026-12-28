@@ -1828,6 +1828,32 @@ await test('an unguarded task create rebuilds its draft after a peer write witho
   assert.deepEqual(revision.get(), before);
 });
 
+await test('a keyed claim-next retries an empty draft and replays the peer-added task', async t => {
+  const { base } = await withPeer(t);
+  const saves = t.mock.method(SqliteWorkspaceStore.prototype, 'saveIdempotency');
+  const claim = () => keyedWrite(base, 'tasks/claim-next', { project: 'AA', agent: 'pi:claimer' }, 'claim');
+  const claimed = await claim();
+  assert.equal(claimed.status, 200);
+  assert.equal(claimed.json.rev, 3);
+  assert.equal(record(claimed.json.task).key, 'AA-201');
+  assert.ok(required(saves.mock.calls[0]).error instanceof StaleRevisionError);
+  assert.deepEqual(await claim(), { ...claimed, replay: 'true' });
+  assert.equal((await jsonBody(await fetch(base + '/api/status', { headers: auth }))).rev, 3);
+});
+
+await test('a guarded empty claim-next rejects a stale revision without saving a receipt', async t => {
+  const { base } = await withPeer(t);
+  const body = { project: 'AA', agent: 'pi:claimer', ifRev: 1 };
+  const guarded = await keyedWrite(base, 'tasks/claim-next', body, 'guarded');
+  assert.equal(guarded.status, 409);
+  assert.deepEqual(guarded.json, { error: 'conflict', rev: 2 });
+  const request = { method: 'POST', path: '/api/tasks/claim-next', body: JSON.stringify(body) };
+  const miss = await keyedWrite(base, 'idempotency/replay', request, 'guarded');
+  assert.equal(miss.status, 404);
+  assert.equal(miss.json.code, 'idempotency_miss');
+  await verifyPeerRefresh(base);
+});
+
 await test('a stale guarded draft rechecks ifRev against the peer revision', async t => {
   const { base } = await withPeer(t);
   const stale = await keyedWrite(base, 'tasks', { ...peerTask, ifRev: 1 }, 'stale');

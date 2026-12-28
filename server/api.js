@@ -33,6 +33,7 @@ import * as domain from '../src/core/domain.js';
  *   keyed: boolean;
  *   readBody: () => Promise<string>;
  *   send: (code: number, body: unknown) => void;
+ *   replyUnchanged: (code: number, body: Body & { rev: number }) => void;
  *   readView: () => ViewSnapshot;
  *   mutationBase: (body: Body, progress?: Body) => StoreSnapshot | null;
  *   replyCommit: (state: WorkspaceState, status: number, format: (snapshot: CommittedSnapshot) => Body) => void;
@@ -332,7 +333,7 @@ async function handleWorkspacePatch(ctx) {
   const baseRev = typeof body.baseRev === 'number' ? body.baseRev : cur.rev;
   if (domain.isWorkspacePatchEmpty(body.patch)) {
     const merged = baseRev !== cur.rev;
-    ctx.send(200, { rev: cur.rev, merged, ...(merged ? { state: cur.state } : {}) });
+    ctx.replyUnchanged(200, { rev: cur.rev, merged, ...(merged ? { state: cur.state } : {}) });
     return;
   }
   const patchObj = body.patch;
@@ -405,7 +406,7 @@ async function handleGitHubPullRequests(ctx) {
   const rawList = Array.isArray(body.pullRequests) ? body.pullRequests : [body.pullRequest ?? body];
   const cur = ctx.getStore();
   if (rawList.length === 0) {
-    ctx.send(200, { rev: cur.rev, changed: false, updated: [] });
+    ctx.replyUnchanged(200, { rev: cur.rev, changed: false, updated: [] });
     return true;
   }
   if (!cur.state) {
@@ -417,7 +418,7 @@ async function handleGitHubPullRequests(ctx) {
   if (result.changed) {
     ctx.replyCommit(state, 200, ({ rev }) => ({ rev, changed: true, updated }));
   } else {
-    ctx.send(200, { rev: cur.rev, changed: false, updated });
+    ctx.replyUnchanged(200, { rev: cur.rev, changed: false, updated });
   }
   return true;
 }
@@ -1119,13 +1120,10 @@ export async function handleDomainApi(options) {
       rawBody ??= readBody(req);
       return rawBody;
     },
-    send: (code, body) => {
-      if (idempotency && code >= 200 && code < 300) {
-        const receipt = idempotency.save(code, body);
-        if (typeof receipt !== 'string') {
-          options.syncStoreFromDisk?.();
-        }
-        sendReceipt(code, receipt);
+    send: (code, body) => send(res, code, body),
+    replyUnchanged: (code, body) => {
+      if (idempotency) {
+        sendReceipt(code, idempotency.save(code, body, body.rev, options.syncStoreFromDisk));
       } else {
         send(res, code, body);
       }
@@ -1147,7 +1145,7 @@ export async function handleDomainApi(options) {
         const code = typeof status === 'function' ? status(result) : status;
         if (result.__unchanged === true) {
           delete result.__unchanged;
-          ctx.send(code, { rev: cur.rev, ...result });
+          ctx.replyUnchanged(code, { rev: cur.rev, ...result });
         } else {
           ctx.replyCommit(state, code, ({ rev }) => ({ rev, ...result }));
         }

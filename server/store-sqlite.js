@@ -19,7 +19,7 @@ import { DomainError, MAX_SUMMARY_CHARS } from '../src/core/domain.js';
  * @typedef {{ isFullSync?: boolean | undefined; idempotency?: PendingReceipt | undefined }} CommitOptions
  * @typedef {((state: WorkspaceState) => CommittedSnapshot) & ((state: WorkspaceState, opts: CommitOptions) => CommittedSnapshot | Replay)} CommitState
  * @typedef {{
- *   save: (status: number, body: unknown) => string | Replay;
+ *   save: (status: number, body: unknown, expectedRev?: number, refresh?: () => void) => string | Replay;
  *   commit: (commitState: CommitState, state: WorkspaceState, status: number, format: (snapshot: CommittedSnapshot) => unknown) => string | Replay;
  * }} IdempotentWrite
  * @typedef {{ set?: Record<string, unknown> | undefined; unset?: string[] | undefined }} MetaPatch
@@ -950,9 +950,21 @@ export class SqliteWorkspaceStore {
     const receipt = (status, body) => ({ ...request, status, responseJson: JSON.stringify(body), createdAt: Date.now() });
     return {
       write: {
-        save: (status, body) => {
+        save: (status, body, expectedRev, refresh) => {
           const entry = receipt(status, body);
-          return this.saveIdempotency(entry) ?? entry.responseJson;
+          let replay;
+          try {
+            replay = this.saveIdempotency(entry, expectedRev);
+          } catch (err) {
+            if (err instanceof StaleRevisionError) {
+              refresh?.();
+            }
+            throw err;
+          }
+          if (replay) {
+            refresh?.();
+          }
+          return replay ?? entry.responseJson;
         },
         commit: (commitState, state, status, format) => {
           // Lite workspace responses need the just-written revision log, before COMMIT.
@@ -984,13 +996,19 @@ export class SqliteWorkspaceStore {
       .run(REV_LOG_WINDOW);
   }
 
-  /** @template T @param {IdempotencyRequest | undefined} request @param {() => T} write @returns {T | Replay} */
-  #transaction(request, write) {
+  /** @template T @param {IdempotencyRequest | undefined} request @param {number | undefined} expectedRev @param {() => T} write @returns {T | Replay} */
+  #transaction(request, expectedRev, write) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const existing = request && this.#lookupIdempotency(request);
       if (existing && 'conflict' in existing) {
         throw new IdempotencyConflictError();
+      }
+      if (!existing && expectedRev !== undefined) {
+        const persistedRev = this.currentRev();
+        if (persistedRev !== expectedRev) {
+          throw new StaleRevisionError(expectedRev, persistedRev);
+        }
       }
       const result = existing ?? write();
       this.db.exec('COMMIT');
@@ -1001,9 +1019,9 @@ export class SqliteWorkspaceStore {
     }
   }
 
-  /** @param {IdempotencyEntry} entry */
-  saveIdempotency(entry) {
-    return this.#transaction(entry, () => this.#insertIdempotency(entry));
+  /** @param {IdempotencyEntry} entry @param {number} [expectedRev] */
+  saveIdempotency(entry, expectedRev) {
+    return this.#transaction(entry, expectedRev, () => this.#insertIdempotency(entry));
   }
 
   /**
@@ -1030,11 +1048,7 @@ export class SqliteWorkspaceStore {
     /** @type {CommitDelta} */
     const delta = { upserts: {}, deletes: {} };
     const db = this.db;
-    const inboxChanged = this.#transaction(idempotency, () => {
-      const persistedRev = this.currentRev();
-      if (persistedRev !== previous.rev) {
-        throw new StaleRevisionError(previous.rev, persistedRev);
-      }
+    const inboxChanged = this.#transaction(idempotency, previous.rev, () => {
       writeAllTableChanges(db, delta, previous.state, nextState);
       writeMetaChanges(db, delta, previous.state, nextState);
       const putMeta = db.prepare('INSERT OR REPLACE INTO kv_meta VALUES(?,?)');
