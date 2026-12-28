@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cp, mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -14,7 +14,8 @@ import { messages } from '../../roam/messages.ts';
 /** @import { JsonObject } from '@earendil-works/pi-roam/v1' */
 /** @typedef {Required<Pick<ToolCard, 'describe' | 'running' | 'description' | 'failure' | 'summary' | 'detail' | 'callDetail' | 'input'>>} Gr8rCard */
 
-const { createHost } = await import('@earendil-works/chord');
+const { createHost, defineRegistry } = await import('@earendil-works/chord');
+const { testPlugin } = await import('@earendil-works/chord/plugins');
 const { BACKGROUND_CONTEXT: context } = await import('@earendil-works/chord/context');
 const { HostProvider } = await import('@earendil-works/chord/react');
 const { ids, testServer } = await import('@earendil-works/pi-roam/v1/testing');
@@ -49,7 +50,7 @@ await test('Roam builds the worker and browser facets from a clean plugin source
   // Keep Roam's installed API outside the plugin source, as it is in a Git install.
   const source = await mkdtemp(join(tmpdir(), 'gr8r-roam-'));
   t.after(() => rm(source, { recursive: true, force: true }));
-  for (const path of ['package.json', 'roam', 'extensions', 'cli', 'src']) {
+  for (const path of ['package.json', 'roam', 'skills', 'extensions', 'cli', 'src']) {
     await cp(join(root, path), join(source, path), { recursive: true });
   }
   const server = await testServer({ plugins: [source] }, context);
@@ -65,6 +66,25 @@ await test('Roam builds the worker and browser facets from a clean plugin source
   const bundle = await fetch(new URL(scripts, page.url));
   assert.deepEqual(server.errors, []);
   assert.ok((await bundle.text()).includes('data-gr8r-card'));
+});
+
+await test('Roam contributes the bundled Gr8r Studio skill before and during a session', async t => {
+  const PluginSkills = defineRegistry('pi.prompt.plugin-skills', { version: 1 });
+  const modules = {
+    '@earendil-works/pi-roam/v1': await import('@earendil-works/pi-roam/v1'),
+    '@earendil-works/pi-roam/v1/prompt': { PluginSkills },
+    '@earendil-works/pi-roam/v1/worker': await import('@earendil-works/pi-roam/v1/worker'),
+    '@earendil-works/pi-roam/v1/worker/harness': await import('@earendil-works/pi-roam/v1/worker/harness'),
+  };
+  const api = { name: '@earendil-works/pi-roam', versions: ['v1'] };
+  const text = await readFile(join(root, 'skills/gr8r-studio/SKILL.md'), 'utf8');
+  for (const kind of ['server', 'worker']) {
+    const facet = await testPlugin(join(root, 'roam'), { kind, modules, api }, context);
+    t.after(() => facet.close(context));
+    const entries = facet.contributions(PluginSkills);
+    assert.equal(entries.length, 1, kind);
+    assert.deepEqual(entries[0]?.value, [{ id: 'gr8r-studio', text }], kind);
+  }
 });
 
 /** @param {unknown} value @returns {value is Gr8rCard} */
