@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
-test('eslint enforces SHARED_CORE browser-free boundary and nested server/cli zero-dep boundary', async () => {
+await test('eslint enforces SHARED_CORE browser-free boundary and nested server/cli zero-dep boundary', async () => {
   const cases = [
     {
       filePath: 'src/core/domain.js',
@@ -118,13 +118,19 @@ test('eslint enforces SHARED_CORE browser-free boundary and nested server/cli ze
     cwd: ROOT,
     env: { ...process.env, LINT_CASES: JSON.stringify(cases) },
   });
+  /** @type {unknown} */
   const results = JSON.parse(stdout);
+  assert.ok(Array.isArray(results));
+  assert.equal(results.length, cases.length);
 
-  for (let i = 0; i < cases.length; i++) {
+  for (const [i, item] of cases.entries()) {
+    /** @type {unknown} */
+    const result = results[i];
+    assert.ok(result !== null && typeof result === 'object' && 'restricted' in result && 'messages' in result);
     assert.equal(
-      results[i].restricted,
-      cases[i].expectRestricted,
-      `case ${i} (${cases[i].filePath}): expected restricted=${cases[i].expectRestricted}, got messages=${JSON.stringify(results[i].messages)}`,
+      result.restricted,
+      item.expectRestricted,
+      `case ${String(i)} (${item.filePath}): expected restricted=${String(item.expectRestricted)}, got messages=${JSON.stringify(result.messages)}`,
     );
   }
 });

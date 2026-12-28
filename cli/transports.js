@@ -1,9 +1,40 @@
 import http from 'node:http';
 import https from 'node:https';
 
+/**
+ * @typedef {{
+ *   controller: AbortController;
+ *   waiters: number;
+ *   promise: Promise<string>;
+ * }} PendingTokenBootstrap
+ */
+
+/**
+ * @typedef {{
+ *   explicitToken: string;
+ *   token: string;
+ *   generation: number;
+ *   pending?: PendingTokenBootstrap | undefined;
+ * }} TransportAuthState
+ */
+
+/**
+ * @typedef {{
+ *   agent: http.Agent | https.Agent;
+ *   tokens: Map<string, TransportAuthState>;
+ * }} TransportRoute
+ */
+
 export class Gr8rTransports {
+  /** @readonly @type {Map<string, TransportRoute>} */
   #routes = new Map();
 
+  /**
+   * @param {string} apiBase
+   * @param {string} proxy
+   * @param {string} noProxy
+   * @returns {TransportRoute}
+   */
   get(apiBase, proxy, noProxy) {
     const key = JSON.stringify([apiBase, proxy, noProxy]);
     let transport = this.#routes.get(key);
@@ -14,7 +45,7 @@ export class Gr8rTransports {
         keepAlive: true,
         // http.Agent#keepSocketAlive needs a nonzero timeout to honor Keep-Alive: timeout=N (nodejs/node#66734); remove once nodejs/node#66779 ships.
         timeout: 15_000,
-        proxyEnv: proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: noProxy } : undefined,
+        ...(proxy !== '' ? { proxyEnv: { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: noProxy } } : {}),
       });
       transport = { agent, tokens: new Map() };
       this.#routes.set(key, transport);
@@ -22,6 +53,7 @@ export class Gr8rTransports {
     return transport;
   }
 
+  /** @returns {void} */
   destroy() {
     for (const { agent, tokens } of this.#routes.values()) {
       agent.destroy();
@@ -30,6 +62,7 @@ export class Gr8rTransports {
     this.#routes.clear();
   }
 
+  /** @returns {void} */
   [Symbol.dispose]() {
     this.destroy();
   }

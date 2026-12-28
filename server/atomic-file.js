@@ -2,8 +2,27 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+/**
+ * @typedef {{
+ *   mode?: number | undefined;
+ *   finalMode?: number | undefined;
+ *   preserveGid?: number | undefined;
+ * }} WriteExclusiveOptions
+ *
+ * @typedef {WriteExclusiveOptions & {
+ *   replace?: boolean | undefined;
+ * }} AtomicWriteOptions
+ */
+
+/**
+ * @param {number} fd
+ * @param {number} gid
+ * @returns {boolean}
+ */
 function preserveGroup(fd, gid) {
-  if (fs.fstatSync(fd).gid === gid) return true;
+  if (fs.fstatSync(fd).gid === gid) {
+    return true;
+  }
   try {
     fs.fchownSync(fd, -1, gid);
     return fs.fstatSync(fd).gid === gid;
@@ -12,14 +31,20 @@ function preserveGroup(fd, gid) {
   }
 }
 
+/**
+ * @param {string} file
+ * @param {string | Uint8Array} data
+ * @param {WriteExclusiveOptions} options
+ * @returns {void}
+ */
 function writeExclusive(file, data, { mode, finalMode, preserveGid }) {
   const fd = fs.openSync(file, 'wx', mode);
   try {
     try {
       fs.writeFileSync(fd, data);
       if (finalMode !== undefined) {
-        if (preserveGid !== undefined && !preserveGroup(fd, preserveGid)) finalMode &= 0o700;
-        fs.fchmodSync(fd, finalMode);
+        const nextMode = preserveGid !== undefined && !preserveGroup(fd, preserveGid) ? finalMode & 0o700 : finalMode;
+        fs.fchmodSync(fd, nextMode);
       }
     } finally {
       fs.closeSync(fd);
@@ -34,16 +59,29 @@ function writeExclusive(file, data, { mode, finalMode, preserveGid }) {
   }
 }
 
-export function writeFileAtomic(file, data, { replace = true, ...options } = {}) {
+/**
+ * @param {string} file
+ * @param {string | Uint8Array} data
+ * @param {AtomicWriteOptions} [opts]
+ * @returns {void}
+ */
+export function writeFileAtomic(file, data, opts = {}) {
+  const { replace = true, ...options } = opts;
   const tmp = path.join(path.dirname(file), `.gr8r-${randomUUID()}.tmp`);
   writeExclusive(tmp, data, options);
   try {
-    if (replace) return fs.renameSync(tmp, file);
+    if (replace) {
+      fs.renameSync(tmp, file);
+      return;
+    }
     // A hard link publishes the complete file only if the destination doesn't exist.
     try {
       fs.linkSync(tmp, file);
     } catch (err) {
-      if (!['EPERM', 'ENOTSUP', 'EXDEV'].includes(err.code)) throw err;
+      const code = err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : '';
+      if (!['EPERM', 'ENOTSUP', 'EXDEV'].includes(code)) {
+        throw err;
+      }
       fs.rmSync(tmp, { force: true });
       writeExclusive(file, data, options);
     }

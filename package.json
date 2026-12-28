@@ -20,9 +20,10 @@
     "build": "vite build",
     "build:server": "VITE_SYNC_URL=/api vite build",
     "preview": "vite preview",
-    "lint": "eslint .",
-    "format": "prettier --write .",
-    "format:check": "prettier --check .",
+    "lint": "eslint . && oxlint --type-aware --deny-warnings .",
+    "format": "prettier --ignore-path .prettierignore.fork --write . && oxfmt --write .",
+    "format:check": "prettier --ignore-path .prettierignore.fork --check . && oxfmt --check .",
+    "typecheck": "tsc -p tsconfig.fork-types.json --noEmit && tsc -p tsconfig.fork-node.json --noEmit && tsc -p tsconfig.fork-browser.json --noEmit",
     "test": "node --test 'server/test/*.test.js'"
   },
   "engines": {
@@ -50,11 +51,16 @@
     "@earendil-works/pi-schema": "1.12.0",
     "@earendil-works/pi-tui": "1.12.0",
     "@eslint/js": "^10.0.1",
+    "@types/node": "24.19.5",
     "eslint": "^10.14.0",
     "eslint-plugin-import-x": "4.20.0",
     "globals": "^17.15.0",
     "lucide": "^1.90.0",
+    "oxfmt": "0.84.0",
+    "oxlint": "1.99.0",
     "prettier": "^3.10.2",
+    "tsrs": "7.1.0",
+    "typescript": "7.1.2",
     "vite": "^8.4.2"
   }
 }

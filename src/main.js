@@ -51,7 +51,7 @@ import './features/archive.js';
 import './actions/subtasks.js';
 import './actions/archive.js';
 import { initSync, isSyncEnabled } from './core/sync.js';
-import { S, D, getPendingSave, getSyncedBase, loadCache, setColdWorkspace } from './core/store.js';
+import { S, D, getPendingSave, getSyncedBase, loadCache, setColdWorkspace, setOnPersistError } from './core/store.js';
 import { A } from './actions/actions.js';
 import { applyHashRoute, go, render, syncHashToState } from './shell/render.js';
 
@@ -70,6 +70,7 @@ import { applyHashRoute, go, render, syncHashToState } from './shell/render.js';
   const parsed = applyHashRoute({ initial: true });
   if (!parsed.unresolved) syncHashToState(true);
   S.ui.loading = cold;
+  setOnPersistError(render);
   render();
   initSync();
 })();

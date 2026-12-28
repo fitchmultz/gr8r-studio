@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { required } from './json-helpers.js';
 import { DEFAULT_TIME_ZONE, iso, timeZoneId, todayDate } from '../../src/core/dates.js';
 import { htmlToMarkdown, markdownToHtml, normalizeDescriptionMarkdown, stripHtml } from '../../src/core/markdown.js';
 import {
@@ -13,6 +14,7 @@ import {
   childrenOfTask,
   claimNextReadyTask,
   claimTask,
+  commentsOfTask,
   createDefaultState,
   createDoc,
   createLabel,
@@ -28,6 +30,7 @@ import {
   duplicateProject,
   duplicateTask,
   ensureLabels,
+  ensureTeams,
   extractPullRequestTaskRefs,
   fileTypeFromName,
   formatDocForApi,
@@ -50,6 +53,7 @@ import {
   resolveLabel,
   searchWorkspace,
   setNotifRead,
+  sortProjects,
   syncGitHubPullRequests,
   updateComment,
   updateDoc,
@@ -60,30 +64,30 @@ import {
 
 const FIXED_NOW = Date.UTC(2026, 10, 14, 18, 0, 0);
 
-test('search limits only tasks by default and every collection with an explicit limit', () => {
+await test('search limits only tasks by default and every collection with an explicit limit', () => {
   const { data } = createDefaultState(FIXED_NOW);
   for (let i = 0; i < 31; i++) {
-    const title = `Needle ${i}`;
-    const project = createProject(data, { name: title, key: `ND${i}` });
+    const title = `Needle ${String(i)}`;
+    const project = createProject(data, { name: title, key: `ND${String(i)}` });
     const task = createTask(data, { project: project.id, title });
-    data.members.push({ id: `person${i}`, name: title });
-    data.files.push({ id: `file${i}`, name: title, project: project.id });
-    data.docs.push({ id: `doc${i}`, title, project: project.id });
-    data.comments.push({ id: `comment${i}`, text: title, task: task.id });
+    data.members.push({ id: `person${String(i)}`, name: title });
+    data.files.push({ id: `file${String(i)}`, name: title, project: project.id });
+    data.docs.push({ id: `doc${String(i)}`, title, project: project.id });
+    data.comments.push({ id: `comment${String(i)}`, text: title, task: task.id });
   }
   const defaults = searchWorkspace(data, 'needle');
   const limited = searchWorkspace(data, 'needle', { limit: 1 });
-  for (const key of ['tasks', 'people', 'projects', 'docs', 'files', 'comments']) {
+  for (const key of /** @type {const} */ (['tasks', 'people', 'projects', 'docs', 'files', 'comments'])) {
     assert.equal(defaults[key].length, key === 'tasks' ? 30 : 31, key);
     assert.deepEqual(limited[key], defaults[key].slice(0, 1), key);
   }
 });
 
-test('Boise changes calendar day at midnight Mountain time in winter and summer', () => {
-  for (const [midnight, due] of [
+await test('Boise changes calendar day at midnight Mountain time in winter and summer', () => {
+  for (const [midnight, due] of /** @type {const} */ ([
     ['2026-01-02T07:00Z', '2026-01-01'],
     ['2026-07-02T06:00Z', '2026-07-01'],
-  ]) {
+  ])) {
     const state = createDefaultState(FIXED_NOW);
     const tz = 'America/Boise';
     state.prefs.tz = tz;
@@ -99,7 +103,7 @@ test('Boise changes calendar day at midnight Mountain time in winter and summer'
   }
 });
 
-test('saved regions outside the presets keep their calendar day and identifier', () => {
+await test('saved regions outside the presets keep their calendar day and identifier', () => {
   const now = Date.parse('2026-01-02T07:30Z');
   assert.equal(timeZoneId('America/Denver'), 'America/Denver');
   assert.equal(iso(todayDate(now, 'America/Denver')), '2026-01-02');
@@ -108,7 +112,7 @@ test('saved regions outside the presets keep their calendar day and identifier',
   assert.equal(timeZoneId('US/Mountain'), 'US/Mountain');
 });
 
-test('legacy time zone labels still select their region', () => {
+await test('legacy time zone labels still select their region', () => {
   assert.equal(timeZoneId('Eastern Time'), 'America/New_York');
   assert.equal(iso(todayDate(Date.parse('2026-01-02T05:30Z'), 'Eastern Time')), '2026-01-02');
   assert.equal(timeZoneId('(GMT-07:00) Pacific Time'), 'America/Los_Angeles');
@@ -116,14 +120,14 @@ test('legacy time zone labels still select their region', () => {
   assert.equal(timeZoneId('(GMT+01:00) Berlin'), 'Europe/Berlin');
 });
 
-test('shared domain and markdown modules run in Node without browser globals', () => {
-  assert.equal(typeof globalThis.document, 'undefined');
+await test('shared domain and markdown modules run in Node without browser globals', () => {
+  assert.equal('document' in globalThis, false);
   const st = createDefaultState(FIXED_NOW);
-  assert.equal(st.data.projects[0].key, 'GS');
+  assert.equal(required(st.data.projects[0]).key, 'GS');
   assert.equal(st.data.tasks.length, 5);
 });
 
-test('markdown <-> drawer HTML round-trips losslessly and escapes raw HTML', () => {
+await test('markdown <-> drawer HTML round-trips losslessly and escapes raw HTML', () => {
   const pidHtml =
     '<h4>Goal</h4><p>Surface native <b>UsageDoc</b> token and cost accounting inside personal <b>Agent</b> chats—matching <code>/review</code>.</p>' +
     '<h4>Files</h4><ul><li><code>src/chat.ts</code> and <a href="https://example.com/docs">docs</a></li><li><i>Fast</i> path</li></ul>' +
@@ -157,7 +161,8 @@ test('markdown <-> drawer HTML round-trips losslessly and escapes raw HTML', () 
   assert.equal(nonBoundary, '<p>foohttps://example.com</p>');
 });
 
-test('nested inline code round-trips through drawer HTML', async t => {
+await test('nested inline code round-trips through drawer HTML', async t => {
+  /** @type {[string,string][]} */
   const examples = [
     ['bold', '**`foo`**'],
     ['italic', '*bar `baz`*'],
@@ -171,12 +176,12 @@ test('nested inline code round-trips through drawer HTML', async t => {
   }
 });
 
-test('drawer HTML preserves inline code across repeated nested emphasis tags', () => {
+await test('drawer HTML preserves inline code across repeated nested emphasis tags', () => {
   const html = '<p><strong>Outer <em>italic <b><a href="https://example.com"><code>foo</code></a></b> text</em> end</strong></p>';
   assert.equal(htmlToMarkdown(html), '**Outer *italic **[`foo`](https://example.com)** text* end**');
 });
 
-test('GFM tables, headings, lists, quotes, and code render and survive drawer HTML conversion', () => {
+await test('GFM tables, headings, lists, quotes, and code render and survive drawer HTML conversion', () => {
   const headings = ['# One', '## Two', '### Three', '#### Four', '##### Five', '###### Six'];
   const table = [
     '| Left | Center | Right | Plain |',
@@ -220,18 +225,18 @@ test('GFM tables, headings, lists, quotes, and code render and survive drawer HT
   assert.equal(markdownToHtml('[unsafe](javascript:alert(1))'), '<p>[unsafe](javascript:alert(1))</p>');
 });
 
-test('tasks retain exact Markdown while displaying rich HTML, including after legacy client edits', () => {
+await test('tasks retain exact Markdown while displaying rich HTML, including after legacy client edits', () => {
   const state = createDefaultState(FIXED_NOW);
   const md = ' \r\n# Plan\r\n\r\n| A | B |\r\n| --- | --- |\r\n| 1 | `a|b` |\r\n\r\n~~~js\r\nconst a = 1;\r\n~~~\r\n';
   const task = createTask(state.data, { title: 'Preserve the source', description: md }, { now: FIXED_NOW });
   assert.equal(task.descMd, md);
-  assert.match(task.desc, /<h1>Plan<\/h1><table>/);
+  assert.match(required(task.desc), /<h1>Plan<\/h1><table>/);
   assert.equal(formatTaskForApi(state.data, task).description, md);
   assert.equal(formatTaskForApi(state.data, task).descMarkdown, md);
 
   applyTaskPatch(state.data, task, { appendDesc: '> Next step' }, { now: FIXED_NOW + 1 });
   assert.equal(task.descMd, `${md}\n> Next step`);
-  assert.match(task.desc, /<blockquote><p>Next step<\/p><\/blockquote>$/);
+  assert.match(required(task.desc), /<blockquote><p>Next step<\/p><\/blockquote>$/);
   assert.equal(normalizeDescriptionMarkdown('<h2>Legacy</h2><p>More</p>'), '## Legacy\n\nMore');
   const startsWithHtml = '<p>This is literal Markdown.</p>\n\n```html\n<p>Example</p>\n```';
   assert.equal(normalizeDescriptionMarkdown(startsWithHtml), startsWithHtml);
@@ -241,7 +246,7 @@ test('tasks retain exact Markdown while displaying rich HTML, including after le
   assert.equal(formatTaskForApi(state.data, legacy).description, '##### Old drawer\n\n**Old text**');
 
   const legacyEdit = structuredClone(state);
-  legacyEdit.data.tasks.find(t => t.id === task.id).desc = '<h3>Changed in the drawer</h3><pre data-lang="ts"><code>a &lt; b</code></pre>';
+  required(legacyEdit.data.tasks.find(t => t.id === task.id)).desc = '<h3>Changed in the drawer</h3><pre data-lang="ts"><code>a &lt; b</code></pre>';
   const legacyApplied = applyWorkspacePatch(state, diffWorkspacePatch(state, legacyEdit), { now: FIXED_NOW + 2 });
   assert.equal(legacyApplied.rekeyed, false);
   assert.equal(legacyApplied.reconciled, true);
@@ -249,7 +254,7 @@ test('tasks retain exact Markdown while displaying rich HTML, including after le
   assert.equal(task.desc, '<h3>Changed in the drawer</h3><pre data-lang="ts"><code class="language-ts">a &lt; b</code></pre>');
 });
 
-test('task creation enforces sequential keys, date clamping, validation, and markdown descriptions', () => {
+await test('task creation enforces sequential keys, date clamping, validation, and markdown descriptions', () => {
   const { data } = createDefaultState(FIXED_NOW);
   const p = createProject(data, { name: 'Pi Durable', key: 'PID', status: 'active' }, { now: FIXED_NOW });
   assert.equal(p.key, 'PID');
@@ -286,7 +291,7 @@ test('task creation enforces sequential keys, date clamping, validation, and mar
   assert.throws(() => createTask(data, { project: 'PID', title: 'Bad status', status: 'doing' }), DomainError);
 });
 
-test('applyTaskPatch preserves completion, recurrence, project-move rekeying, and cascade rules', () => {
+await test('applyTaskPatch preserves completion, recurrence, project-move rekeying, and cascade rules', () => {
   const { data } = createDefaultState(FIXED_NOW);
   const pid = createProject(data, { name: 'Pi Durable', key: 'PID', status: 'active' }, { now: FIXED_NOW });
   const dep = createTask(data, { project: pid.id, title: 'Prerequisite' }, { now: FIXED_NOW });
@@ -313,7 +318,7 @@ test('applyTaskPatch preserves completion, recurrence, project-move rekeying, an
   assert.equal(res.spawned.key, 'PID-203');
   assert.equal(res.spawned.status, 'todo');
   assert.equal(res.spawned.due, '2026-11-21');
-  assert.equal(res.spawned.subtasks[0].done, false);
+  assert.equal(required(res.spawned.subtasks[0]).done, false);
 
   // Moving to another project assigns a key in the destination project and drops cross-project deps.
   applyTaskPatch(data, res.spawned.id, { project: 'GS', addDeps: [] }, { now: FIXED_NOW + 2000 });
@@ -335,7 +340,7 @@ test('applyTaskPatch preserves completion, recurrence, project-move rekeying, an
   assert.equal(data.comments.length, 0);
 });
 
-test('duplicating projects/tasks and moving+completing recurring tasks preserve HTML and destination project', () => {
+await test('duplicating projects/tasks and moving+completing recurring tasks preserve HTML and destination project', () => {
   const { data } = createDefaultState(FIXED_NOW);
   const alpha = createProject(data, { name: 'Alpha Service', key: 'ALP', status: 'active' }, { now: FIXED_NOW });
   const beta = createProject(data, { name: 'Beta Service', key: 'BET', status: 'active' }, { now: FIXED_NOW });
@@ -356,8 +361,8 @@ test('duplicating projects/tasks and moving+completing recurring tasks preserve 
   assert.notEqual(alphaCopy.key, alpha.key);
   const copiedTasks = queryTasks(data, { project: alphaCopy.id });
   assert.equal(copiedTasks.length, 3);
-  const copiedBase = copiedTasks.find(t => t.title === 'Base');
-  const copiedDep = copiedTasks.find(t => t.title === 'Dependent');
+  const copiedBase = required(copiedTasks.find(t => t.title === 'Base'));
+  const copiedDep = required(copiedTasks.find(t => t.title === 'Dependent'));
   assert.equal(copiedBase.desc, '<p>Research &amp; <b>development</b></p>');
   assert.deepEqual(copiedDep.deps, [copiedBase.id]);
 
@@ -370,7 +375,7 @@ test('duplicating projects/tasks and moving+completing recurring tasks preserve 
   assert.equal(moveDone.spawned.desc, '<p>Hello &amp; world</p>');
 });
 
-test('a claim in a task patch checks the destination project and the requested archive state', () => {
+await test('a claim in a task patch checks the destination project and the requested archive state', () => {
   const { data } = createDefaultState(FIXED_NOW);
   const source = createProject(data, { key: 'AA', name: 'Alpha' });
   const target = createProject(data, { key: 'BB', name: 'Beta' });
@@ -380,10 +385,10 @@ test('a claim in a task patch checks the destination project and the requested a
   assert.throws(() => applyTaskPatch(data, task, claim), { status: 409, message: /project BB is archived/ });
   assert.throws(() => applyTaskPatch(data, task, { ...claim, archived: true }), { status: 409, message: /archived task .*project BB is also archived/ });
   assert.equal(task.project, source.id);
-  assert.ok(!task.claimedBy);
+  assert.ok((task.claimedBy ?? '') === '');
 });
 
-test('stale dependencies, removed members, and archived project queries preserve invariants cleanly', () => {
+await test('stale dependencies, removed members, and archived project queries preserve invariants cleanly', () => {
   const { data } = createDefaultState(FIXED_NOW);
   data.members.push({ id: 'm2', name: 'Sam Rivera', email: 'sam@example.com', role: 'Member' });
 
@@ -420,7 +425,7 @@ test('stale dependencies, removed members, and archived project queries preserve
   removeMember(data, 'm2');
   assert.equal(alpha.lead, data.me);
   assert.equal(rec.assignee, null);
-  assert.equal(rec.subtasks[0].assignee, null);
+  assert.equal(required(rec.subtasks[0]).assignee, null);
 
   alpha.lead = 'm_legacy_removed';
   const alphaDup = duplicateProject(data, alpha.id, { now: FIXED_NOW + 300 });
@@ -446,7 +451,7 @@ test('stale dependencies, removed members, and archived project queries preserve
   );
 });
 
-test('subtask lifecycle, promotion, and workspace queries share identical invariants', () => {
+await test('subtask lifecycle, promotion, and workspace queries share identical invariants', () => {
   const { data } = createDefaultState(FIXED_NOW);
   createProject(data, { name: 'Pi Durable', key: 'PID', status: 'active' }, { now: FIXED_NOW });
   const parent = createTask(data, { project: 'PID', title: 'Parent slice', priority: 'high', labels: ['backend'], assignee: 'me' }, { now: FIXED_NOW });
@@ -467,7 +472,7 @@ test('subtask lifecycle, promotion, and workspace queries share identical invari
   assert.equal(parent.subtasks.length, 0);
 
   updateProject(data, 'PID', { status: 'risk' }, { now: FIXED_NOW + 2000 });
-  assert.equal(data.activity[0].verb, 'changed status of project');
+  assert.equal(required(data.activity[0]).verb, 'changed status of project');
 
   const openPid = queryTasks(data, { project: 'PID', status: 'open' }, { now: FIXED_NOW });
   assert.deepEqual(
@@ -482,8 +487,7 @@ test('subtask lifecycle, promotion, and workspace queries share identical invari
   );
 });
 
-test('diffWorkspacePatch and applyWorkspacePatch merge concurrent field, subtask, reaction, and colliding key edits', async () => {
-  const { addComment, applyWorkspacePatch, diffWorkspacePatch } = await import('../../src/core/domain.js');
+await test('diffWorkspacePatch and applyWorkspacePatch merge concurrent field, subtask, reaction, and colliding key edits', () => {
   const base = createDefaultState(FIXED_NOW);
   createProject(base.data, { name: 'Pi Durable', key: 'PID', status: 'active' }, { now: FIXED_NOW });
   const shared = createTask(base.data, { project: 'PID', title: 'Shared task', priority: 'medium' }, { now: FIXED_NOW });
@@ -510,7 +514,7 @@ test('diffWorkspacePatch and applyWorkspacePatch merge concurrent field, subtask
   const browserProj = createProject(browserState.data, { name: 'WebsiteLocal', key: 'WEB' }, { now: FIXED_NOW + 200 });
   const browserWebTask = createTask(browserState.data, { project: browserProj.id, title: 'Offline web task' }, { now: FIXED_NOW + 200 });
   assert.equal(browserWebTask.key, 'WEB-201');
-  browserState.data.comments.find(c => c.id === c1.id).re['🎉'] = ['m1'];
+  required(required(browserState.data.comments.find(c => c.id === c1.id)).re)['🎉'] = ['m1'];
   browserState.prefs.theme = 'dark';
   browserState.views = { p1: { layout: 'board' } };
 
@@ -518,35 +522,35 @@ test('diffWorkspacePatch and applyWorkspacePatch merge concurrent field, subtask
   const { rekeyed } = applyWorkspacePatch(serverState, patch);
   assert.equal(rekeyed, true);
 
-  const mergedShared = serverState.data.tasks.find(t => t.id === shared.id);
+  const mergedShared = required(serverState.data.tasks.find(t => t.id === shared.id));
   assert.equal(mergedShared.priority, 'urgent');
   assert.equal(mergedShared.status, 'progress');
-  assert.equal(mergedShared.subtasks.find(s => s.id === s1.id).done, true);
-  assert.equal(mergedShared.subtasks.find(s => s.id === s2.id).done, true);
+  assert.equal(required(mergedShared.subtasks.find(s => s.id === s1.id)).done, true);
+  assert.equal(required(mergedShared.subtasks.find(s => s.id === s2.id)).done, true);
   assert.equal(mergedShared.subtasks.length, 3);
 
-  const pidTasks = serverState.data.tasks.filter(t => t.project === base.data.projects.find(p => p.key === 'PID').id);
+  const pidTasks = serverState.data.tasks.filter(t => t.project === required(base.data.projects.find(p => p.key === 'PID')).id);
   assert.deepEqual(
     pidTasks.map(t => `${t.key}:${t.title}`),
     ['PID-201:Shared task', 'PID-202:Agent slice', 'PID-203:Browser slice'],
   );
 
-  const mergedBrowserProj = serverState.data.projects.find(p => p.id === browserProj.id);
+  const mergedBrowserProj = required(serverState.data.projects.find(p => p.id === browserProj.id));
   assert.equal(mergedBrowserProj.key, 'WEBX');
-  assert.equal(serverState.data.tasks.find(t => t.id === browserWebTask.id).key, 'WEBX-201');
-  assert.deepEqual(serverState.data.comments.find(c => c.id === c1.id).re, { '👍': ['m1'], '🎉': ['m1'] });
+  assert.equal(required(serverState.data.tasks.find(t => t.id === browserWebTask.id)).key, 'WEBX-201');
+  assert.deepEqual(required(serverState.data.comments.find(c => c.id === c1.id)).re, { '👍': ['m1'], '🎉': ['m1'] });
   assert.equal(serverState.prefs.theme, 'dark');
   assert.deepEqual(serverState.views, { p1: { layout: 'board' } });
 
   // Prototype-pollution keys in untrusted JSON patches are ignored safely.
-  applyWorkspacePatch(serverState, JSON.parse('{"prefs":{"set":{"__proto__":{"polluted":true}}}}'));
-  assert.equal({}.polluted, undefined);
+  applyWorkspacePatch(serverState, { prefs: { set: { ['__proto__']: { polluted: true } } } });
+  assert.equal('polluted' in {}, false);
 
   // Deleting tasks or projects that own comments (or concurrent deletion) succeeds without 404,
   // and activity histories larger than 1000 entries are preserved intact without silent truncation.
   const delBase = createDefaultState(FIXED_NOW);
   delBase.data.activity = Array.from({ length: 1200 }, (_, i) => ({
-    id: `a_seed_${i}`,
+    id: `a_seed_${String(i)}`,
     by: 'm1',
     verb: 'updated task',
     task: null,
@@ -562,12 +566,11 @@ test('diffWorkspacePatch and applyWorkspacePatch merge concurrent field, subtask
 
   const delServer = structuredClone(delBase);
   const delBrowser = structuredClone(delBase);
-  const { deleteProject, deleteTasks } = await import('../../src/core/domain.js');
   // Server already deleted tDel1 concurrently while browser deletes both tDel1 and project CLN + logs new activity.
   deleteTasks(delServer.data, [tDel1.id]);
   deleteTasks(delBrowser.data, [tDel1.id]);
   deleteProject(delBrowser.data, pDel.id);
-  applyTaskPatch(delBrowser.data, delBrowser.data.tasks[0].id, { status: 'done' }, { now: FIXED_NOW + 500 });
+  applyTaskPatch(delBrowser.data, required(delBrowser.data.tasks[0]).id, { status: 'done' }, { now: FIXED_NOW + 500 });
 
   const delPatch = diffWorkspacePatch(delBase, delBrowser);
   applyWorkspacePatch(delServer, delPatch);
@@ -593,7 +596,7 @@ test('diffWorkspacePatch and applyWorkspacePatch merge concurrent field, subtask
   applyTaskPatch(depBrowser.data, tArch.id, { archived: true }, { now: FIXED_NOW + 200 });
 
   applyWorkspacePatch(depServer, diffWorkspacePatch(depBase, depBrowser));
-  assert.deepEqual(depServer.data.tasks.find(t => t.id === tDependent.id).deps, []);
+  assert.deepEqual(required(depServer.data.tasks.find(t => t.id === tDependent.id)).deps, []);
 
   // Single-patch order independence: when dependent C precedes target B in data.tasks and one patch
   // moves B into C's project and links C -> B, C.deps retains [B] without premature per-entry stripping.
@@ -608,7 +611,7 @@ test('diffWorkspacePatch and applyWorkspacePatch merge concurrent field, subtask
   applyTaskPatch(singleBrowser.data, taskC.id, { addDeps: [taskB.id] }, { now: FIXED_NOW + 200 });
   const singleRes = applyWorkspacePatch(singleServer, diffWorkspacePatch(singleBase, singleBrowser));
   assert.equal(singleRes.rekeyed, false);
-  assert.deepEqual(singleServer.data.tasks.find(t => t.id === taskC.id).deps, [taskB.id]);
+  assert.deepEqual(required(singleServer.data.tasks.find(t => t.id === taskC.id)).deps, [taskB.id]);
 
   // Same-patch move task T (with comment + file) out of project P into newly created project Q, then delete P:
   // T, its comment, and its file survive in Q without being cascade-deleted by deleteProject(P).
@@ -622,7 +625,7 @@ test('diffWorkspacePatch and applyWorkspacePatch merge concurrent field, subtask
   const rescueBrowser = structuredClone(rescueBase);
   const pDest = createProject(rescueBrowser.data, { name: 'Fresh Home', key: 'OLD_NEXT' }, { now: FIXED_NOW + 50 });
   applyTaskPatch(rescueBrowser.data, rescuedTask.id, { project: pDest.id }, { now: FIXED_NOW + 100 });
-  rescueBrowser.data.files.find(f => f.id === 'f_rescue').project = pDest.id;
+  required(rescueBrowser.data.files.find(f => f.id === 'f_rescue')).project = pDest.id;
   deleteProject(rescueBrowser.data, pOld.id);
 
   const rescueOut = applyWorkspacePatch(rescueServer, diffWorkspacePatch(rescueBase, rescueBrowser));
@@ -644,7 +647,7 @@ test('diffWorkspacePatch and applyWorkspacePatch merge concurrent field, subtask
   const pView = createProject(svBase.data, { name: 'View Host', key: 'VWH' }, { now: FIXED_NOW });
   const svServer = structuredClone(svBase);
   const svBrowser = structuredClone(svBase);
-  svBrowser.data.savedViews.push({ id: 'sv_1', name: 'Triage', project: pView.id, layout: 'board', filters: {} });
+  svBrowser.data.savedViews.push({ id: 'sv_1', name: 'Triage', project: pView.id, layout: 'board', filters: [] });
   const undoSnapshot = structuredClone(svBrowser);
   deleteProject(svBrowser.data, pView.id);
   assert.equal(svBrowser.data.savedViews.length, 0);
@@ -660,15 +663,13 @@ test('diffWorkspacePatch and applyWorkspacePatch merge concurrent field, subtask
   applyWorkspacePatch(svServer, diffWorkspacePatch(svBrowser, undoSnapshot));
   assert.equal(svServer.data.savedViews.find(v => v.id === 'sv_1')?.name, 'Triage');
   const renamedBrowser = structuredClone(undoSnapshot);
-  renamedBrowser.data.savedViews.find(v => v.id === 'sv_1').name = 'Bug Triage';
+  required(renamedBrowser.data.savedViews.find(v => v.id === 'sv_1')).name = 'Bug Triage';
   const renameOut = applyWorkspacePatch(svServer, diffWorkspacePatch(undoSnapshot, renamedBrowser));
   assert.equal(renameOut.rekeyed, false);
   assert.equal(svServer.data.savedViews.find(v => v.id === 'sv_1')?.name, 'Bug Triage');
 });
 
-test('syncGitHubPullRequests handles draft/ready/merge, stacked (1/n) PRs, Refs vs Closes, prose safety, and idempotency', async () => {
-  const { applyTaskPatch, createDefaultState, createProject, createTask, duplicateTask, searchWorkspace, syncGitHubPullRequests } =
-    await import('../../src/core/domain.js');
+await test('syncGitHubPullRequests handles draft/ready/merge, stacked (1/n) PRs, Refs vs Closes, prose safety, and idempotency', () => {
   const state = createDefaultState(FIXED_NOW);
   const pid = createProject(state.data, { name: 'Pi Durable', key: 'PID', status: 'active' }, { now: FIXED_NOW });
   const t1 = createTask(state.data, { project: pid.id, title: 'Slice 1', status: 'backlog' }, { now: FIXED_NOW });
@@ -697,7 +698,7 @@ test('syncGitHubPullRequests handles draft/ready/merge, stacked (1/n) PRs, Refs 
   assert.equal(t2.status, 'todo');
   assert.equal(t2.prs.length, 0);
   assert.equal(t3.status, 'progress');
-  assert.equal(t3.prs[0].closing, false);
+  assert.equal(required(t3.prs[0]).closing, false);
 
   // Repeated identical sync is a strict no-op.
   const noop = syncGitHubPullRequests(
@@ -750,7 +751,7 @@ test('syncGitHubPullRequests handles draft/ready/merge, stacked (1/n) PRs, Refs 
     { now: FIXED_NOW + 350 },
   );
   assert.equal(stale.changed, false);
-  assert.equal(t1.prs[0].draft, false);
+  assert.equal(required(t1.prs[0]).draft, false);
 
   // 3. Merging part (1/2) alone keeps PID-201 in review (incomplete stack) and keeps Refs-only PID-203 open.
   syncGitHubPullRequests(
@@ -1250,7 +1251,7 @@ test('syncGitHubPullRequests handles draft/ready/merge, stacked (1/n) PRs, Refs 
   assert.equal(state.data.tasks.length, tasksBefore);
 });
 
-test('canceled status excludes tasks from open/overdue counts and progress denominator without counting as done', () => {
+await test('canceled status excludes tasks from open/overdue counts and progress denominator without counting as done', () => {
   const state = createDefaultState(FIXED_NOW);
   const p = createProject(state.data, { name: 'Cancelation Semantics', key: 'CAN' }, { now: FIXED_NOW });
   const tDone = createTask(state.data, { project: p.id, title: 'Shipped slice', status: 'done' }, { now: FIXED_NOW });
@@ -1455,10 +1456,10 @@ test('canceled status excludes tasks from open/overdue counts and progress denom
   assert.equal(tTodo.status, 'done');
 });
 
-test('custom workspace labels and parent/child sub-issues enforce cycle, cascade, and concurrent patch invariants', () => {
+await test('custom workspace labels and parent/child sub-issues enforce cycle, cascade, and concurrent patch invariants', () => {
   const state = createDefaultState(FIXED_NOW);
   // Simulate a pre-migration workspace without data.labels on disk.
-  delete state.data.labels;
+  assert.ok(Reflect.deleteProperty(state.data, 'labels'));
   const baseSnap = structuredClone(state);
   ensureLabels(state.data);
   // Pure lazy initialization emits no spurious workspace diff.
@@ -1517,8 +1518,8 @@ test('custom workspace labels and parent/child sub-issues enforce cycle, cascade
   // Duplicating a project remaps parent links across copied tasks.
   const pDup = duplicateProject(state.data, p, { now: FIXED_NOW });
   const dupTasks = queryTasks(state.data, { project: pDup.id });
-  const dupEpic = dupTasks.find(t => t.title === epic.title);
-  const dupChildA = dupTasks.find(t => t.title === childA.title);
+  const dupEpic = required(dupTasks.find(t => t.title === epic.title));
+  const dupChildA = required(dupTasks.find(t => t.title === childA.title));
   assert.equal(dupChildA.parent, dupEpic.id);
 
   // Moving a parent task to another project detaches children left behind; deleting a label strips it from tasks.
@@ -1527,8 +1528,8 @@ test('custom workspace labels and parent/child sub-issues enforce cycle, cascade
   state.data.savedViews.push({ id: 'sv-infra', name: 'Infra only', project: p.id, filters: [{ f: 'labels', op: 'is', v: ['infra'] }] });
   deleteLabel(state.data, 'infra', { views: state.views });
   assert.deepEqual(epic.labels, []);
-  assert.deepEqual(state.views[`p:${p.id}`].filters, []);
-  assert.deepEqual(state.data.savedViews.find(v => v.id === 'sv-infra').filters, []);
+  assert.deepEqual(required(state.views[`p:${p.id}`]).filters, []);
+  assert.deepEqual(required(state.data.savedViews.find(v => v.id === 'sv-infra')).filters, []);
   const offlineClient = structuredClone(preDeleteSnap);
   offlineClient.data.savedViews.push({
     id: 'sv-offline',
@@ -1538,8 +1539,8 @@ test('custom workspace labels and parent/child sub-issues enforce cycle, cascade
   });
   offlineClient.views = { [`p:${p.id}`]: { filters: [{ f: 'labels', op: 'is', v: ['infra'] }] } };
   applyWorkspacePatch(state, diffWorkspacePatch(preDeleteSnap, offlineClient));
-  assert.deepEqual(state.data.savedViews.find(v => v.id === 'sv-offline').filters, [{ f: 'labels', op: 'is', v: ['bug'] }]);
-  assert.deepEqual(state.views[`p:${p.id}`].filters, []);
+  assert.deepEqual(required(state.data.savedViews.find(v => v.id === 'sv-offline')).filters, [{ f: 'labels', op: 'is', v: ['bug'] }]);
+  assert.deepEqual(required(state.views[`p:${p.id}`]).filters, []);
   applyTaskPatch(state.data, childB, { project: pOther.id }, { now: FIXED_NOW });
   assert.equal(childB.parent, null);
   assert.equal(promoted.parent, null);
@@ -1555,12 +1556,15 @@ test('custom workspace labels and parent/child sub-issues enforce cycle, cascade
     },
   });
   assert.equal(res.rekeyed, true);
-  assert.equal(Boolean(tab2.data.tasks.find(x => x.id === epic.id).parent && tab2.data.tasks.find(x => x.id === childA.id).parent), false);
+  assert.equal(
+    Boolean(required(tab2.data.tasks.find(x => x.id === epic.id)).parent) && Boolean(required(tab2.data.tasks.find(x => x.id === childA.id)).parent),
+    false,
+  );
   deleteTasks(state.data, [epic.id]);
   assert.equal(childA.parent, null);
 });
 
-test('agent claims, --ready queue ordering, dependency unblocking, and claim cleanup enforce multi-agent invariants', () => {
+await test('agent claims, --ready queue ordering, dependency unblocking, and claim cleanup enforce multi-agent invariants', () => {
   const state = createDefaultState(FIXED_NOW);
   const p = createProject(state.data, { name: 'Swarm Queue', key: 'SWM' }, { now: FIXED_NOW });
   const blocker = createTask(state.data, { project: p.id, title: 'Step 1: Schema', priority: 'medium', status: 'todo' }, { now: FIXED_NOW });
@@ -1582,6 +1586,7 @@ test('agent claims, --ready queue ordering, dependency unblocking, and claim cle
 
   // claimNextReadyTask atomically claims the highest-priority ready slice.
   const firstClaimed = claimNextReadyTask(state.data, { project: p.id }, { agent: 'pi:worker-1', now: FIXED_NOW + 20 });
+  assert.ok(firstClaimed);
   assert.equal(firstClaimed.key, urgentReady.key);
   assert.equal(firstClaimed.status, 'progress');
   assert.equal(firstClaimed.claimedBy, 'pi:worker-1');
@@ -1599,6 +1604,7 @@ test('agent claims, --ready queue ordering, dependency unblocking, and claim cle
 
   // Next worker gets blocker; third worker sees empty queue (null).
   const secondClaimed = claimNextReadyTask(state.data, { project: p.id }, { agent: 'pi:worker-3', now: FIXED_NOW + 60 });
+  assert.ok(secondClaimed);
   assert.equal(secondClaimed.key, blocker.key);
   assert.equal(claimNextReadyTask(state.data, { project: p.id }, { agent: 'pi:worker-4', now: FIXED_NOW + 70 }), null);
 
@@ -1632,11 +1638,11 @@ test('agent claims, --ready queue ordering, dependency unblocking, and claim cle
 
   const sub = addSubtask(state.data, ordA, 'Wire subtask attribution', { agent: 'pi:worker-9', now: FIXED_NOW + 120 });
   updateSubtask(state.data, ordA, sub.id, { assignee: 'me', due: '2026-12-01' }, { agent: 'pi:worker-9', now: FIXED_NOW + 121 });
-  assert.equal(state.data.activity[0].agent, 'pi:worker-9');
-  assert.equal(state.data.activity[1].agent, 'pi:worker-9');
+  assert.equal(required(state.data.activity[0]).agent, 'pi:worker-9');
+  assert.equal(required(state.data.activity[1]).agent, 'pi:worker-9');
 });
 
-test('live inbox keeps blockers, mentions, and human or GitHub updates without routine agent noise', () => {
+await test('live inbox keeps blockers, mentions, and human or GitHub updates without routine agent noise', () => {
   const state = createDefaultState(FIXED_NOW);
   const p = createProject(state.data, { name: 'Inbox Flow', key: 'IBX' }, { now: FIXED_NOW });
   const t = createTask(state.data, { project: p.id, title: 'Rotate webhook secret', assignee: state.data.me }, { now: FIXED_NOW });
@@ -1656,8 +1662,8 @@ test('live inbox keeps blockers, mentions, and human or GitHub updates without r
   assert.equal(queryInbox(state.data, { type: 'mention', unread: true }).length, 1);
   addComment(state.data, t, 'Installed @fitchmultz/pi-subagents', { agent: 'pi:worker-1', now: FIXED_NOW + 31 });
   assert.equal(queryInbox(state.data, { task: t.id }).length, 1);
-  assert.equal(state.data.activity[0].verb, 'commented on');
-  assert.equal(state.data.activity[0].agent, 'pi:worker-1');
+  assert.equal(required(state.data.activity[0]).verb, 'commented on');
+  assert.equal(required(state.data.activity[0]).agent, 'pi:worker-1');
 
   // Completing a recurring task as an agent emits neither a routine update nor an assign for the next occurrence.
   const rec = createTask(
@@ -1694,12 +1700,13 @@ test('live inbox keeps blockers, mentions, and human or GitHub updates without r
   assert.equal(queryInbox(state.data, { task: tNoStatusNotif.id }).length, 0);
   const tCleanDone = createTask(state.data, { project: p.id, title: 'Clean done snippet' }, { now: FIXED_NOW + 36.85 });
   applyTaskPatch(state.data, tCleanDone, { status: 'done' }, { by: 'm2', now: FIXED_NOW + 36.9 });
-  assert.equal(queryInbox(state.data, { task: tCleanDone.id })[0].snippet, '');
+  assert.equal(required(queryInbox(state.data, { task: tCleanDone.id })[0]).snippet, '');
   deleteTasks(state.data, [tNoStatusNotif.id, tCleanDone.id]);
 
   // Claiming an unassigned ready task does not emit spurious "assigned you" notifications.
   createTask(state.data, { project: p.id, title: 'Ready slice', assignee: null }, { now: FIXED_NOW + 37 });
   const claimed = claimNextReadyTask(state.data, { project: p.id, assignee: 'none' }, { agent: 'pi:worker-2', now: FIXED_NOW + 38 });
+  assert.ok(claimed);
   assert.equal(claimed.claimedBy, 'pi:worker-2');
   createTask(state.data, { project: p.id, title: 'Already done', status: 'done', assignee: state.data.me }, { agent: 'pi:worker-2', now: FIXED_NOW + 39 });
   assert.equal(queryInbox(state.data, { type: 'assign' }).length, 0);
@@ -1709,8 +1716,8 @@ test('live inbox keeps blockers, mentions, and human or GitHub updates without r
   const blockerComment = addComment(state.data, t, blockerText, { agent: 'pi:worker-1', needsOwner: true, now: FIXED_NOW + 40 });
   const blockers = queryInbox(state.data, { type: 'blocker', unread: true });
   assert.equal(blockers.length, 1);
-  assert.equal(blockers[0].agent, 'pi:worker-1');
-  assert.equal(blockers[0].snippet, blockerText.slice(0, 240));
+  assert.equal(required(blockers[0]).agent, 'pi:worker-1');
+  assert.equal(required(blockers[0]).snippet, blockerText.slice(0, 240));
   assert.equal(blockerComment.text, blockerText);
 
   // GitHub PR opening ready -> moves task to review AND notifies Inbox with PR snippet.
@@ -1721,10 +1728,10 @@ test('live inbox keeps blockers, mentions, and human or GitHub updates without r
   );
   const updates = queryInbox(state.data, { type: 'update', task: t.id, unread: true });
   assert.equal(updates.length, 1);
-  assert.match(updates[0].snippet, /gr8r-studio#99/);
+  assert.match(required(required(updates[0]).snippet), /gr8r-studio#99/);
 
   // Marking individual and all notifications read updates unread counts; deleting the task cascades its notifications.
-  setNotifRead(state.data, blockers[0].id, true);
+  setNotifRead(state.data, required(blockers[0]).id, true);
   assert.equal(queryInbox(state.data, { unread: true }).length, 2);
   assert.equal(markAllNotifsRead(state.data, { project: p.id }), 2);
   assert.equal(queryInbox(state.data, { unread: true }).length, 0);
@@ -1735,10 +1742,14 @@ test('live inbox keeps blockers, mentions, and human or GitHub updates without r
   assert.equal(queryInbox(state.data).length, 0);
 });
 
-test('dependency writes reject cycles and sync drops only the concurrent edge that closes a cycle', () => {
+await test('dependency writes reject cycles and sync drops only the concurrent edge that closes a cycle', () => {
   const state = createDefaultState(FIXED_NOW);
   const p = createProject(state.data, { name: 'Cycle test', key: 'CYC' }, { now: FIXED_NOW });
   const [a, b, c] = ['A', 'B', 'C'].map(title => createTask(state.data, { project: p.id, title }, { now: FIXED_NOW }));
+  assert.ok(a);
+  assert.ok(b);
+  assert.ok(c);
+  /** @param {string[]} keys */
   const cycle = keys => ({ name: 'DomainError', status: 400, message: `Dependency cycle detected: ${keys.join(' -> ')}` });
   assert.throws(() => createTask(state.data, { id: 'self', project: p.id, key: 'CYC-999', title: 'Self', deps: ['self'] }), cycle(['CYC-999', 'CYC-999']));
   applyTaskPatch(state.data, a, { deps: [b.id] }, { now: FIXED_NOW + 1 });
@@ -1761,7 +1772,7 @@ test('dependency writes reject cycles and sync drops only the concurrent edge th
   );
 });
 
-test('cross-project follow-ups, structured completion receipts, and comment editing share the task domain', () => {
+await test('cross-project follow-ups, structured completion receipts, and comment editing share the task domain', () => {
   const { data } = createDefaultState(FIXED_NOW);
   const origin = createProject(data, { name: 'Overwatch', key: 'OVR' }, { now: FIXED_NOW });
   const target = createProject(data, { name: 'Pi Fork', key: 'PIF' }, { now: FIXED_NOW });
@@ -1829,12 +1840,12 @@ test('cross-project follow-ups, structured completion receipts, and comment edit
   assert.equal(comment.at, FIXED_NOW + 5);
   assert.equal(comment.editedAt, FIXED_NOW + 6);
   assert.equal(comment.needsOwner, true);
-  assert.equal(queryInbox(data, { task: followup.id, type: 'blocker' })[0].snippet, 'Needs review');
+  assert.equal(required(queryInbox(data, { task: followup.id, type: 'blocker' })[0]).snippet, 'Needs review');
   updateComment(data, followup, comment.id, { needsOwner: false }, { now: FIXED_NOW + 7 });
   assert.equal(comment.needsOwner, false);
 });
 
-test('claims expire at their TTL and clear on review, completion, cancellation, and a closing PR merge', () => {
+await test('claims expire at their TTL and clear on review, completion, cancellation, and a closing PR merge', () => {
   const state = createDefaultState(FIXED_NOW);
   const p = createProject(state.data, { name: 'Expiring claims', key: 'TTL' }, { now: FIXED_NOW });
   const t = createTask(state.data, { project: p.id, title: 'Expiring ready claim' }, { now: FIXED_NOW });
@@ -1857,6 +1868,7 @@ test('claims expire at their TTL and clear on review, completion, cancellation, 
   assert.equal(t.claimExpiresAt, FIXED_NOW + 10 + DEFAULT_CLAIM_TTL_MS);
   assert.equal(t.claimedSessionId, null);
 
+  /** @param {import('../../types/fork-domain.js').WorkspaceTask} task @param {string} claimant */
   function assertReleased(task, claimant) {
     assert.equal(task.claimedBy, null);
     assert.equal(task.claimedAt, null);
@@ -1885,22 +1897,22 @@ test('claims expire at their TTL and clear on review, completion, cancellation, 
   assertReleased(merge, 'pi:one');
 });
 
-test('GitHub refs recognize Gr8r and decorated keys outside fenced code and comments', () => {
+await test('GitHub refs recognize Gr8r and decorated keys outside fenced code and comments', () => {
   const { data } = createDefaultState(FIXED_NOW);
   const p = createProject(data, { name: 'Personal Skills', key: 'PAS' }, { now: FIXED_NOW });
   const t = createTask(data, { project: p.id, title: 'Reference', key: 'PAS-220' }, { now: FIXED_NOW });
-  for (const [body, closing] of [
+  for (const [body, closing] of /** @type {const} */ ([
     ['Gr8r: **PAS-220**', false],
     ['Closes `PAS-220`', true],
     ['Completes Gr8r: PAS-220', true],
-  ]) {
+  ])) {
     assert.deepEqual(extractPullRequestTaskRefs(data, { body }).get(t.id), { closing });
   }
   const fenced = '````md\n```\nCloses `PAS-220`\n````\n<!-- Completes Gr8r: PAS-220 -->\n~~~\nGr8r: **PAS-220**\n~~~\n> ```\n> Closes PAS-220\n> ```';
   assert.equal(extractPullRequestTaskRefs(data, { body: fenced }).size, 0);
 });
 
-test('pasted PR links deduplicate, enrich without a task key in GitHub, and backfill older comments', () => {
+await test('pasted PR links deduplicate, enrich without a task key in GitHub, and backfill older comments', () => {
   const { data } = createDefaultState(FIXED_NOW);
   const url = 'https://github.com/fitchmultz/gr8r-studio/pull/';
   const task = createTask(data, { title: 'Track delivery', description: `See [PR](${url}1).` }, { now: FIXED_NOW });
@@ -1911,39 +1923,39 @@ test('pasted PR links deduplicate, enrich without a task key in GitHub, and back
     task.prs.map(pr => pr.number),
     [1, 2, 3, 4],
   );
-  assert.ok(task.prs.every(pr => pr.source === 'mention' && !pr.closing && pr.state === 'open' && pr.title === ''));
-  assert.equal(task.prs[0].url, `${url}1`);
+  assert.ok(task.prs.every(pr => pr.source === 'mention' && (pr.closing === false || pr.closing === undefined) && pr.state === 'open' && pr.title === ''));
+  assert.equal(required(task.prs[0]).url, `${url}1`);
 
   const repo = 'fitchmultz/gr8r-studio';
   syncGitHubPullRequests(data, { repo, number: 1, title: 'PR without a key', body: 'No task ref', draft: true, state: 'open' }, { now: FIXED_NOW + 4 });
-  assert.equal(task.prs[0].title, 'PR without a key');
-  assert.equal(task.prs[0].draft, true);
-  assert.equal(task.prs[0].source, 'mention');
+  assert.equal(required(task.prs[0]).title, 'PR without a key');
+  assert.equal(required(task.prs[0]).draft, true);
+  assert.equal(required(task.prs[0]).source, 'mention');
   syncGitHubPullRequests(
     data,
     { repo, number: 1, title: 'Merged without a key', state: 'merged', createdAt: FIXED_NOW, mergedAt: FIXED_NOW + 5, updatedAt: FIXED_NOW + 5 },
     { now: FIXED_NOW + 5 },
   );
-  assert.equal(task.prs[0].title, 'Merged without a key');
-  assert.equal(task.prs[0].state, 'merged');
-  assert.equal(task.prs[0].mergedAt, FIXED_NOW + 5);
-  assert.equal(task.prs[0].createdAt, FIXED_NOW);
-  assert.equal(task.prs[0].updatedAt, FIXED_NOW + 5);
-  assert.equal(task.prs[0].source, 'mention');
-  assert.equal(task.prs[0].closing, false);
+  assert.equal(required(task.prs[0]).title, 'Merged without a key');
+  assert.equal(required(task.prs[0]).state, 'merged');
+  assert.equal(required(task.prs[0]).mergedAt, FIXED_NOW + 5);
+  assert.equal(required(task.prs[0]).createdAt, FIXED_NOW);
+  assert.equal(required(task.prs[0]).updatedAt, FIXED_NOW + 5);
+  assert.equal(required(task.prs[0]).source, 'mention');
+  assert.equal(required(task.prs[0]).closing, false);
   assert.equal(task.status, 'todo');
 
   const oldTask = createTask(data, { title: 'Old delivery', status: 'done' }, { now: FIXED_NOW });
   data.comments.push({ id: 'legacy-comment', task: oldTask.id, text: `Merged ${url}5.` });
   syncGitHubPullRequests(data, { repo, number: 5, title: 'Old PR without a key', body: '', state: 'merged' }, { now: FIXED_NOW + 6 });
-  assert.equal(oldTask.prs[0].title, 'Old PR without a key');
-  assert.equal(oldTask.prs[0].source, 'mention');
-  assert.equal(oldTask.prs[0].closing, false);
+  assert.equal(required(oldTask.prs[0]).title, 'Old PR without a key');
+  assert.equal(required(oldTask.prs[0]).source, 'mention');
+  assert.equal(required(oldTask.prs[0]).closing, false);
   addComment(data, oldTask, `Another delivery: ${url}6`, { now: FIXED_NOW + 7 });
-  assert.equal(oldTask.prs[1].state, 'merged');
+  assert.equal(required(oldTask.prs[1]).state, 'merged');
 });
 
-test('project last activity uses epoch milliseconds for tasks, subtasks, comments, and docs', () => {
+await test('project last activity uses epoch milliseconds for tasks, subtasks, comments, and docs', () => {
   const state = createDefaultState(FIXED_NOW);
   const { data } = state;
   const p = createProject(data, { name: 'Activity', key: 'ACT' }, { now: FIXED_NOW });
@@ -1966,7 +1978,7 @@ test('project last activity uses epoch milliseconds for tasks, subtasks, comment
   assert.equal(formatProjectForApi(state, { ...p, last: 0 }, FIXED_NOW + 9).last, FIXED_NOW + 8);
 });
 
-test('syncing a browser PR mention does not overwrite GitHub metadata received in the meantime', () => {
+await test('syncing a browser PR mention does not overwrite GitHub metadata received in the meantime', () => {
   const base = createDefaultState(FIXED_NOW);
   const task = createTask(base.data, { title: 'PR sync race' }, { now: FIXED_NOW });
   const server = structuredClone(base);
@@ -1982,15 +1994,16 @@ test('syncing a browser PR mention does not overwrite GitHub metadata received i
     { now: FIXED_NOW + 2 },
   );
   applyWorkspacePatch(server, diffWorkspacePatch(base, client), { now: FIXED_NOW + 3 });
-  const merged = server.data.tasks.find(t => t.id === task.id);
+  const merged = required(server.data.tasks.find(t => t.id === task.id));
+  assert.ok(merged.prs);
   assert.equal(merged.prs.length, 2);
-  assert.equal(merged.prs[0].source, 'mention');
-  assert.equal(merged.prs[0].closing, true);
-  assert.equal(merged.prs[0].title, `Ship the fix (${task.key})`);
-  assert.equal(merged.prs[1].title, `Follow-up (${task.key})`);
+  assert.equal(required(merged.prs[0]).source, 'mention');
+  assert.equal(required(merged.prs[0]).closing, true);
+  assert.equal(required(merged.prs[0]).title, `Ship the fix (${task.key})`);
+  assert.equal(required(merged.prs[1]).title, `Follow-up (${task.key})`);
 });
 
-test('persisted attachment records and Markdown Project Docs round-trip, search, sync, and cascade cleanly', () => {
+await test('persisted attachment records and Markdown Project Docs round-trip, search, sync, and cascade cleanly', () => {
   const state = createDefaultState(FIXED_NOW);
   const p = createProject(state.data, { name: 'Docs & Blobs', key: 'DCB' }, { now: FIXED_NOW });
   const t = createTask(state.data, { project: p.id, title: 'QA UI flow' }, { now: FIXED_NOW });
@@ -2001,17 +2014,17 @@ test('persisted attachment records and Markdown Project Docs round-trip, search,
     { task: t.key, name: 'qa-shot.png', blobId: sha, sizeBytes: 4096, mime: 'image/png', url: 'blob:http://localhost/dead' },
     { agent: 'pi:qa-agent', now: FIXED_NOW + 10 },
   );
-  assert.equal(state.data.activity[0].extra, '“qa-shot.png”');
+  assert.equal(required(state.data.activity[0]).extra, '“qa-shot.png”');
   assert.equal(fileRec.url, `/api/blobs/${sha}?name=qa-shot.png&mime=image%2Fpng`);
   assert.equal(t.attachments.length, 1);
-  assert.equal(t.attachments[0].blobId, sha);
+  assert.equal(required(t.attachments[0]).blobId, sha);
   assert.equal(fileTypeFromName('bundle.tgz'), 'zip');
   assert.equal(fileTypeFromName('App.tsx'), 'code');
   const localOnly = attachFileRecord(state.data, { project: p.id, name: 'local.png', url: 'blob:http://localhost/ephemeral' }, { now: FIXED_NOW + 15 });
   assert.equal(localOnly.url, undefined);
 
   deleteWorkspaceFile(state.data, fileRec.id, { now: FIXED_NOW + 20 });
-  assert.equal(state.data.activity[0].extra, '“qa-shot.png”');
+  assert.equal(required(state.data.activity[0]).extra, '“qa-shot.png”');
   assert.equal(t.attachments.length, 0);
 
   // formatTaskForApi exposes reverse dependency keys via blocksKeys for non-archived dependents.
@@ -2063,7 +2076,7 @@ test('persisted attachment records and Markdown Project Docs round-trip, search,
   // Updating d2's slug via diffWorkspacePatch to collide with d1's untouched 'alpha' slug keeps d1='alpha' and assigns d2='alpha-3' (or 'alpha-2').
   const slugUpdBase = structuredClone(state);
   const slugUpdLocal = structuredClone(state);
-  slugUpdLocal.data.docs.find(x => x.id === d2.id).slug = 'alpha';
+  required(slugUpdLocal.data.docs.find(x => x.id === d2.id)).slug = 'alpha';
   applyWorkspacePatch(slugUpdBase, diffWorkspacePatch(state, slugUpdLocal));
   assert.equal(slugUpdBase.data.docs.find(x => x.id === d1.id)?.slug, 'alpha');
   assert.equal(slugUpdBase.data.docs.find(x => x.id === d2.id)?.slug, 'alpha-2');
@@ -2073,13 +2086,13 @@ test('persisted attachment records and Markdown Project Docs round-trip, search,
   const dRescueMoved = createDoc(state.data, { project: pRescueSrc.id, title: 'Alpha' }, { now: FIXED_NOW + 64 });
   const rescueBase = structuredClone(state);
   const rescuePeer = structuredClone(state);
-  rescuePeer.data.docs.find(x => x.id === dRescueMoved.id).project = p.id;
-  deleteProject(rescuePeer.data, pRescueSrc.id, { now: FIXED_NOW + 64 });
+  required(rescuePeer.data.docs.find(x => x.id === dRescueMoved.id)).project = p.id;
+  deleteProject(rescuePeer.data, pRescueSrc.id);
   applyWorkspacePatch(rescueBase, diffWorkspacePatch(state, rescuePeer));
   assert.equal(rescueBase.data.docs.find(x => x.id === d1.id)?.slug, 'alpha');
   assert.equal(rescueBase.data.docs.find(x => x.id === dRescueMoved.id)?.slug, 'alpha-3');
   deleteDoc(state.data, dRescueMoved.id, { now: FIXED_NOW + 64 });
-  deleteProject(state.data, pRescueSrc.id, { now: FIXED_NOW + 64 });
+  deleteProject(state.data, pRescueSrc.id);
 
   // attachFileRecord supports { project, target: <project-ref> } without misclassifying project ref as task.
   const projFile = attachFileRecord(state.data, { project: 'DCB', target: 'DCB', name: 'spec.pdf', blobId: sha }, { now: FIXED_NOW + 65 });
@@ -2090,12 +2103,13 @@ test('persisted attachment records and Markdown Project Docs round-trip, search,
   const origAttach = attachFileRecord(state.data, { task: t.id, name: 'qa-shot.png', blobId: sha, sizeBytes: 42 }, { now: FIXED_NOW + 70 });
   const tCopy = duplicateTask(state.data, t.id, { now: FIXED_NOW + 71 });
   assert.equal(tCopy.attachments.length, 1);
-  assert.notEqual(tCopy.attachments[0].id, origAttach.id);
+  const copyId = required(required(tCopy.attachments[0]).id);
+  assert.notEqual(copyId, origAttach.id);
   assert.equal(
-    state.data.files.some(f => f.id === tCopy.attachments[0].id && f.task === tCopy.id),
+    state.data.files.some(f => f.id === copyId && f.task === tCopy.id),
     true,
   );
-  deleteWorkspaceFile(state.data, tCopy.attachments[0].id, { now: FIXED_NOW + 72 });
+  deleteWorkspaceFile(state.data, copyId, { now: FIXED_NOW + 72 });
   assert.equal(tCopy.attachments.length, 0);
   assert.equal(t.attachments.length, 1);
   assert.equal(
@@ -2106,26 +2120,27 @@ test('persisted attachment records and Markdown Project Docs round-trip, search,
   const pCopy = duplicateProject(state.data, p.id, { now: FIXED_NOW + 73 });
   const pCopyFiles = state.data.files.filter(f => f.project === pCopy.id);
   assert.equal(
-    pCopyFiles.some(f => !f.task && f.name === 'spec.pdf' && f.id !== projFile.id),
+    pCopyFiles.some(f => (f.task ?? '') === '' && f.name === 'spec.pdf' && f.id !== projFile.id),
     true,
   );
   assert.equal(
-    pCopyFiles.some(f => f.task && f.name === 'qa-shot.png' && f.id !== origAttach.id),
+    pCopyFiles.some(f => (f.task ?? '') !== '' && f.name === 'qa-shot.png' && f.id !== origAttach.id),
     true,
   );
 });
 
 // Measure parser work, excluding time the test process spends waiting to be scheduled.
+/** @param {string} markdown @param {number} budgetMs */
 function renderWithinCpuBudget(markdown, budgetMs) {
   const start = process.cpuUsage();
   const html = markdownToHtml(markdown);
   const { user, system } = process.cpuUsage(start);
   const elapsedMs = (user + system) / 1000;
-  assert.ok(elapsedMs < budgetMs, `Markdown used ${elapsedMs} ms CPU (budget: ${budgetMs} ms)`);
+  assert.ok(elapsedMs < budgetMs, `Markdown used ${String(elapsedMs)} ms CPU (budget: ${String(budgetMs)} ms)`);
   return html;
 }
 
-test('markdown stays linear on unmatched link parens and bounded on deep block nesting; legacy claims and agent PR sync preserve contracts', () => {
+await test('markdown stays linear on unmatched link parens and bounded on deep block nesting; legacy claims and agent PR sync preserve contracts', () => {
   const unclosedLinks = renderWithinCpuBudget('[x]('.repeat(40000), 200);
   assert.ok(unclosedLinks.includes('[x]('));
 
@@ -2141,7 +2156,7 @@ test('markdown stays linear on unmatched link parens and bounded on deep block n
   task.claimedAt = FIXED_NOW - 73 * 60 * 60 * 1000;
   delete task.claimExpiresAt;
   assert.equal(
-    queryTasks(state.data, { ready: true, now: FIXED_NOW }).some(x => x.id === task.id),
+    queryTasks(state.data, { ready: true }, { now: FIXED_NOW }).some(x => x.id === task.id),
     true,
   );
 
@@ -2153,13 +2168,12 @@ test('markdown stays linear on unmatched link parens and bounded on deep block n
   });
   assert.equal(task.status, 'review');
   assert.equal(
-    state.data.notifs.some(n => n.task === task.id && n.text.includes('In Review')),
+    state.data.notifs.some(n => n.task === task.id && required(n.text).includes('In Review')),
     true,
   );
 });
 
-test('htmlToMarkdown preserves literal block-marker paragraphs and sortProjects orders newest epoch-ms activity first', async () => {
-  const { sortProjects } = await import('../../src/core/domain.js');
+await test('htmlToMarkdown preserves literal block-marker paragraphs and sortProjects orders newest epoch-ms activity first', () => {
   const state = createDefaultState(FIXED_NOW);
   const pOld = createProject(state.data, { name: 'Older Project', key: 'OLD' }, { now: FIXED_NOW - 3_600_000 });
   const pNew = createProject(state.data, { name: 'Newer Project', key: 'NEW' }, { now: FIXED_NOW });
@@ -2170,15 +2184,15 @@ test('htmlToMarkdown preserves literal block-marker paragraphs and sortProjects 
 
   // Drawer desc-only patch on a legacy task without descMd keeps literal paragraph lines literal.
   const legacyBase = structuredClone(state);
-  const legacyTask = legacyBase.data.tasks.find(x => x.id === tLiteral.id);
+  const legacyTask = required(legacyBase.data.tasks.find(x => x.id === tLiteral.id));
   delete legacyTask.descMd;
   legacyTask.desc = '<p>- keep literal</p>';
   const legacyEdited = structuredClone(legacyBase);
-  legacyEdited.data.tasks.find(x => x.id === tLiteral.id).desc = '<p>- keep literal</p><p>&gt; still quote char</p>';
+  required(legacyEdited.data.tasks.find(x => x.id === tLiteral.id)).desc = '<p>- keep literal</p><p>&gt; still quote char</p>';
   const patchedRes = applyWorkspacePatch(legacyBase, diffWorkspacePatch(state, legacyEdited));
   assert.equal(patchedRes.rekeyed, false);
   assert.equal(patchedRes.reconciled, true);
-  assert.equal(legacyBase.data.tasks.find(x => x.id === tLiteral.id).desc, '<p>- keep literal</p><p>&gt; still quote char</p>');
+  assert.equal(required(legacyBase.data.tasks.find(x => x.id === tLiteral.id)).desc, '<p>- keep literal</p><p>&gt; still quote char</p>');
 
   // Projects page default 'recent' sort lists newest epoch-ms project ahead of older project.
   const sorted = sortProjects(state.data, [pOld, pNew], 'recent', FIXED_NOW);
@@ -2188,9 +2202,12 @@ test('htmlToMarkdown preserves literal block-marker paragraphs and sortProjects 
   );
 });
 
-test('indexed task responses match single-task formatting, including archived links and private projects', () => {
+await test('indexed task responses match single-task formatting, including archived links and private projects', () => {
   const { data } = createDefaultState();
   const [parent, child, archived] = data.tasks;
+  assert.ok(parent);
+  assert.ok(child);
+  assert.ok(archived);
   child.parent = parent.id;
   child.deps = [parent.id, 'missing', parent.id];
   child.discoveredFrom = parent.id;
@@ -2198,12 +2215,81 @@ test('indexed task responses match single-task formatting, including archived li
   archived.parent = parent.id;
   archived.deps = [parent.id];
   archived.discoveredFrom = parent.id;
-  data.comments.push({ id: 'one', task: parent.id }, { id: 'two', task: child.id });
-  data.projects.push({ id: 'hidden', private: true, members: [] });
-  data.tasks.push({ id: 'other', project: 'hidden', discoveredFrom: parent.id, title: 'Private' });
+  data.comments.push({ id: 'one', task: parent.id, text: 'one' }, { id: 'two', task: child.id, text: 'two' });
+  data.projects.push({ id: 'hidden', key: 'HID', name: 'Hidden', private: true, members: [] });
+  const privateTask = {
+    id: 'private',
+    key: 'HID-201',
+    project: 'hidden',
+    discoveredFrom: parent.id,
+    title: 'Private',
+    status: 'todo',
+    labels: [],
+    subtasks: [],
+    attachments: [],
+    deps: [],
+  };
+  data.tasks.push(privateTask);
+  // Older workspaces can contain private task rows with just the link and title.
+  const sparse = { ...privateTask, id: 'other' };
+  for (const field of ['key', 'status', 'deps', 'labels', 'subtasks', 'attachments']) {
+    assert.ok(Reflect.deleteProperty(sparse, field));
+  }
+  data.tasks.push(sparse);
   const indexed = taskFormatter(data);
   assert.deepEqual(
     data.tasks.map(indexed),
     data.tasks.map(task => formatTaskForApi(data, task)),
   );
+});
+
+await test('ensureTeams and ensureLabels do not mutate data on read, and timezone resolution stays pure', () => {
+  /** @type {Partial<import('../../types/fork-domain.js').WorkspaceData>} */
+  const data = {};
+  const teams = ensureTeams(data);
+  const labels = ensureLabels(data);
+  assert.ok(Array.isArray(teams));
+  assert.ok(Array.isArray(labels));
+  assert.equal(Object.hasOwn(data, 'teams'), false);
+  assert.equal(Object.hasOwn(data, 'labels'), false);
+  createLabel(data, { name: 'Custom', color: 'teal' });
+  assert.equal(Array.isArray(data.labels), true);
+
+  assert.equal(timeZoneId('Pacific Time'), DEFAULT_TIME_ZONE);
+  assert.equal(timeZoneId('(GMT+01:00) Berlin'), 'Europe/Berlin');
+  assert.equal(timeZoneId('Asia/Tokyo'), 'Asia/Tokyo');
+  assert.equal(timeZoneId('Invalid/Zone'), DEFAULT_TIME_ZONE);
+  assert.match(iso(todayDate(Date.UTC(2026, 0, 1, 2, 0, 0), 'Asia/Tokyo')), /^2026-01-01$/);
+});
+
+await test('createTask and subtask normalization coerce non-string titles instead of throwing TypeError', () => {
+  const { data } = createDefaultState();
+  const project = required(data.projects[0]);
+  /** @type {import('../../types/fork-domain.js').SubtaskInput} */
+  const rawSub = { title: '' };
+  Reflect.set(rawSub, 'title', 456);
+  /** @type {import('../../types/fork-domain.js').TaskInput} */
+  const rawTask = { project: project.id, title: '', subtasks: [rawSub] };
+  Reflect.set(rawTask, 'title', 123);
+  const task = createTask(data, rawTask);
+  assert.equal(task.title, '123');
+  assert.equal(required(task.subtasks[0]).title, '456');
+  assert.throws(() => addSubtask(data, task.id, { title: '   ' }), DomainError);
+  /** @type {import('../../types/fork-domain.js').SubtaskInput} */
+  const numericSub = { title: '' };
+  Reflect.set(numericSub, 'title', 789);
+  const sub = addSubtask(data, task.id, numericSub);
+  assert.equal(sub.title, '789');
+  /** @type {import('../../types/fork-domain.js').TaskInput} */
+  const arrayTitleTask = { project: project.id, title: '' };
+  Reflect.set(arrayTitleTask, 'title', ['Release notes']);
+  assert.equal(createTask(data, arrayTitleTask).title, 'Release notes');
+});
+
+await test('commentsOfTask handles sparse snapshots missing comments cleanly', () => {
+  const { data } = createDefaultState();
+  const task = required(data.tasks[0]);
+  const sparse = { ...data };
+  assert.ok(Reflect.deleteProperty(sparse, 'comments'));
+  assert.deepEqual(commentsOfTask(sparse, task.id), []);
 });

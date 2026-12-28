@@ -27,16 +27,83 @@ import {
   syncRouteHistory,
 } from '../../src/shell/router.js';
 
-test('route and tab transitions replay on identical pages without replaying the shell for overlays', () => {
-  for (const flag of ['route', 'tab', 'tabs']) assert.equal(shouldReplayShellTransition({ [flag]: true }), true);
+/**
+ * @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+function itemIds(value) {
+  assert.ok(Array.isArray(value));
+  return value.map(item => {
+    assert.ok(isRecord(item) && typeof item.id === 'string');
+    return item.id;
+  });
+}
+
+/**
+ * @param {object} target
+ * @param {string} key
+ * @param {unknown} value
+ */
+function setProp(target, key, value) {
+  Object.defineProperty(target, key, { configurable: true, writable: true, value });
+}
+
+/**
+ * @param {object} target
+ * @param {string} key
+ * @param {PropertyDescriptor | undefined} desc
+ */
+function restoreProp(target, key, desc) {
+  if (desc) {
+    Object.defineProperty(target, key, desc);
+  } else {
+    Reflect.deleteProperty(target, key);
+  }
+}
+
+await test('route and tab transitions replay on identical pages without replaying the shell for overlays', () => {
+  for (const flag of ['route', 'tab', 'tabs']) {
+    assert.equal(shouldReplayShellTransition({ [flag]: true }), true);
+  }
   assert.equal(shouldReplayShellTransition({ drawer: true, pop: true, modal: 1 }), false);
 });
 
+/** @returns {import('../../types/fork-domain.js').WorkspaceData} */
 function workspace() {
   const data = seed();
-  data.projects = ['ENG', 'FIN', 'IDLE', 'ARCH'].map(key => ({ ...data.projects[0], id: key, key, archived: key === 'ARCH' }));
+  const baseProj = data.projects[0];
+  assert.ok(baseProj);
+  data.projects = ['ENG', 'FIN', 'IDLE', 'ARCH'].map(key => Object.assign({}, baseProj, { id: key, key, archived: key === 'ARCH' }));
   data.projOrder = data.projects.map(p => p.id);
-  const row = (id, status, extra = {}) => ({ id, project: 'ENG', status, assignee: null, priority: 'high', updated: 10, ...extra });
+  /**
+   * @param {string} id
+   * @param {string} status
+   * @param {Partial<import('../../types/fork-domain.js').WorkspaceTask>} [extra]
+   * @returns {import('../../types/fork-domain.js').WorkspaceTask}
+   */
+  const row = (id, status, extra = {}) => ({
+    id,
+    key: id,
+    project: 'ENG',
+    title: id,
+    status,
+    assignee: null,
+    priority: 'high',
+    labels: [],
+    subtasks: [],
+    attachments: [],
+    deps: [],
+    updated: 10,
+    ...extra,
+  });
   data.tasks = [
     row('old', 'done', { completedAt: 3, updated: 40 }),
     row('recent', 'done', { updated: 15 }),
@@ -56,33 +123,25 @@ function workspace() {
   ];
   return data;
 }
-test('mission lanes rank unassigned ready work, respect expiring claims, and scope finance and archive consistently', () => {
-  const data = workspace(),
-    lanes = missionLanes(data, true, 50);
-  assert.deepEqual(
-    lanes.ready.map(t => t.id),
-    ['urgent', 'expired', 'ready'],
-  );
-  assert.deepEqual(
-    lanes.active.map(t => t.id),
-    ['block', 'claim'],
-  );
-  assert.deepEqual(
-    lanes.needs.map(n => n.id),
-    ['help'],
-  );
-  assert.deepEqual(
-    lanes.shipped.map(t => t.id),
-    ['recent', 'old'],
-  );
-  assert.ok(missionLanes(data, false, 50).ready.some(t => t.id === 'money'));
+await test('mission lanes rank unassigned ready work, respect expiring claims, and scope finance and archive consistently', () => {
+  const data = workspace();
+  /** @type {unknown} */
+  const lanes = missionLanes(data, true, 50);
+  assert.ok(isRecord(lanes));
+  assert.deepEqual(itemIds(lanes.ready), ['urgent', 'expired', 'ready']);
+  assert.deepEqual(itemIds(lanes.active), ['block', 'claim']);
+  assert.deepEqual(itemIds(lanes.needs), ['help']);
+  assert.deepEqual(itemIds(lanes.shipped), ['recent', 'old']);
+  /** @type {unknown} */
+  const allLanes = missionLanes(data, false, 50);
+  assert.ok(isRecord(allLanes));
+  assert.ok(itemIds(allLanes.ready).includes('money'));
 
   // Explicit hiddenProjects in prefs hides arbitrary project IDs/keys instead of hardcoding 'FIN'.
+  /** @type {unknown} */
   const customLanes = missionLanes(data, { hidePersonal: true, hiddenProjects: ['ENG'] }, 50);
-  assert.deepEqual(
-    customLanes.ready.map(t => t.id),
-    ['money'],
-  );
+  assert.ok(isRecord(customLanes));
+  assert.deepEqual(itemIds(customLanes.ready), ['money']);
   assert.deepEqual([...hiddenMissionProjectIds(data.projects, { hiddenProjects: ['IDLE'] })], ['IDLE']);
 
   // Effective hidden state requires hidePersonal so toggling FIN from default prefs hides it instead of no-oping.
@@ -95,7 +154,7 @@ test('mission lanes rank unassigned ready work, respect expiring claims, and sco
   assert.deepEqual(hidEngOnly, { hidden: true, hidePersonal: true, hiddenProjects: ['ENG'] });
 });
 
-test('resolveActiveFilter keeps valid filter ids and clears stale archived or deleted ids', () => {
+await test('resolveActiveFilter keeps valid filter ids and clears stale archived or deleted ids', () => {
   const ui = { shipProject: 'ENG', actProject: 'ARCH' };
   assert.equal(resolveActiveFilter(ui, 'shipProject', ['ENG', 'FIN']), 'ENG');
   assert.equal(resolveActiveFilter(ui, 'actProject', ['ENG', 'FIN']), '');
@@ -104,40 +163,87 @@ test('resolveActiveFilter keeps valid filter ids and clears stale archived or de
   assert.equal(ui.shipProject, '');
 });
 
-test('recentProject normalizes legacy minutes-ago last values and validateWorkspaceImport rejects malformed records', () => {
+await test('recentProject normalizes legacy minutes-ago last values and validateWorkspaceImport rejects malformed records', () => {
   const data = workspace();
-  const legacyProj = { ...data.projects[0], id: 'LEG', key: 'LEG', last: 45 };
+  const baseProj = data.projects[0];
+  assert.ok(baseProj);
+  const legacyProj = { ...baseProj, id: 'LEG', key: 'LEG', last: 45 };
   data.projects.push(legacyProj);
+  /** @type {unknown} */
   const normalizedAt = recentProject(legacyProj, data);
-  assert.ok(normalizedAt > 1e12);
+  assert.ok(typeof normalizedAt === 'number' && normalizedAt > 1e12);
 
   const valid = createDefaultState();
-  assert.equal(validateWorkspaceImport(valid).data.ws.name, valid.data.ws.name);
+  /** @type {unknown} */
+  const validImported = validateWorkspaceImport(valid);
+  assert.ok(isRecord(validImported) && isRecord(validImported.data) && isRecord(validImported.data.ws));
+  assert.equal(validImported.data.ws.name, valid.data.ws.name);
 
-  const badTask = structuredClone(valid);
+  const cloneRaw = () => {
+    const copy = structuredClone(valid);
+    /** @type {unknown[]} */
+    const tasks = [...copy.data.tasks];
+    /** @type {Array<Record<string, unknown>>} */
+    const projects = copy.data.projects.map(p => ({ ...p }));
+    /** @type {Array<Record<string, unknown>>} */
+    const members = copy.data.members.map(m => ({ ...m }));
+    /** @type {Array<Record<string, unknown>>} */
+    const labels = copy.data.labels.map(l => ({ ...l }));
+    /** @type {Array<Record<string, unknown>>} */
+    const workspaces = copy.data.workspaces.map(w => ({ ...w }));
+    /** @type {Record<string, unknown>} */
+    const ws = { ...copy.data.ws };
+    return {
+      ...copy,
+      data: { ...copy.data, tasks, projects, members, labels, workspaces, ws },
+    };
+  };
+
+  const badTask = cloneRaw();
   badTask.data.tasks.push({ id: 't_bad', project: 'missing_proj', title: 'Orphan', status: 'todo' });
   assert.throws(() => validateWorkspaceImport(badTask), /valid project, title, and status/);
 
-  const badDup = structuredClone(valid);
+  const badDup = cloneRaw();
   badDup.data.projects.push({ ...badDup.data.projects[0] });
   assert.throws(() => validateWorkspaceImport(badDup), /malformed or duplicate record/);
 
   const xssColor = 'red"></span><img src=x onerror="alert(1)">';
-  for (const mutate of [d => (d.ws.c = xssColor), d => (d.members[0].c = xssColor), d => (d.labels[0].c = xssColor), d => (d.workspaces[0].c = xssColor)]) {
-    const badColor = structuredClone(valid);
+  /** @type {Array<(d: ReturnType<typeof cloneRaw>['data']) => void>} */
+  const colorMutators = [
+    d => {
+      d.ws.c = xssColor;
+    },
+    d => {
+      assert.ok(d.members[0]);
+      d.members[0].c = xssColor;
+    },
+    d => {
+      assert.ok(d.labels[0]);
+      d.labels[0].c = xssColor;
+    },
+    d => {
+      assert.ok(d.workspaces[0]);
+      d.workspaces[0].c = xssColor;
+    },
+  ];
+  for (const mutate of colorMutators) {
+    const badColor = cloneRaw();
     mutate(badColor.data);
     assert.throws(() => validateWorkspaceImport(badColor), /invalid .* color/);
   }
 
   const badId = structuredClone(valid);
+  assert.ok(badId.data.tasks[0]);
   badId.data.tasks[0].id = 't1" onclick="alert(1)';
   assert.throws(() => validateWorkspaceImport(badId), /malformed or duplicate record/);
 
   const badKey = structuredClone(valid);
+  assert.ok(badKey.data.tasks[0]);
   badKey.data.tasks[0].key = '<img src=x onerror=alert(1)>';
   assert.throws(() => validateWorkspaceImport(badKey), /valid key/);
 
   const badPrio = structuredClone(valid);
+  assert.ok(badPrio.data.tasks[0]);
   badPrio.data.tasks[0].priority = 'p0-bogus';
   assert.throws(() => validateWorkspaceImport(badPrio), /invalid priority/);
 
@@ -156,6 +262,7 @@ test('recentProject normalizes legacy minutes-ago last values and validateWorksp
   assert.throws(() => validateWorkspaceImport(badFilters), /filters must be an array/);
 
   const badRecur = structuredClone(valid);
+  assert.ok(badRecur.data.tasks[0]);
   badRecur.data.tasks[0].recur = 'daily"><img src=x onerror=alert(1)>';
   assert.throws(() => validateWorkspaceImport(badRecur), /Invalid recur/);
 
@@ -167,24 +274,36 @@ test('recentProject normalizes legacy minutes-ago last values and validateWorksp
   for (const [sortField] of VIEW_SORT_OPTIONS) {
     const roundTrip = structuredClone(valid);
     roundTrip.views = { 'p:p1': { filters: [], sort: { f: sortField, dir: 1 }, group: 'due', hidden: [], colW: { title: 6000 } } };
+    /** @type {unknown} */
     const imported = validateWorkspaceImport(roundTrip);
-    assert.equal(imported.views['p:p1'].sort.f, sortField);
-    assert.equal(imported.views['p:p1'].group, 'due');
-    assert.equal(imported.views['p:p1'].colW.title, 4000);
+    assert.ok(isRecord(imported) && isRecord(imported.views) && isRecord(imported.views['p:p1']));
+    const view = imported.views['p:p1'];
+    assert.ok(isRecord(view.sort) && isRecord(view.colW));
+    assert.equal(view.sort.f, sortField);
+    assert.equal(view.group, 'due');
+    assert.equal(view.colW.title, 4000);
   }
   for (const [groupField] of VIEW_GROUP_OPTIONS) {
     const roundTrip = structuredClone(valid);
     roundTrip.views = { tasks: { filters: [], sort: { f: 'assignee', dir: -1 }, group: groupField, hidden: [], colW: {} } };
-    assert.equal(validateWorkspaceImport(roundTrip).views.tasks.group, groupField);
+    /** @type {unknown} */
+    const imported = validateWorkspaceImport(roundTrip);
+    assert.ok(isRecord(imported) && isRecord(imported.views) && isRecord(imported.views.tasks));
+    assert.equal(imported.views.tasks.group, groupField);
   }
   for (const col of ['title', 'status', 'priority', 'assignee', 'due', 'start', 'labels', 'deps', 'estimate', 'created', 'project']) {
     const roundTrip = structuredClone(valid);
     roundTrip.views = { 'p:p1': { filters: [], sort: { f: sortableColumnField(col), dir: 1 }, group: 'status', hidden: [], colW: {} } };
-    assert.equal(validateWorkspaceImport(roundTrip).views['p:p1'].sort.f, col === 'labels' || col === 'deps' ? 'manual' : col);
+    /** @type {unknown} */
+    const imported = validateWorkspaceImport(roundTrip);
+    assert.ok(isRecord(imported) && isRecord(imported.views) && isRecord(imported.views['p:p1']));
+    const view = imported.views['p:p1'];
+    assert.ok(isRecord(view.sort));
+    assert.equal(view.sort.f, col === 'labels' || col === 'deps' ? 'manual' : col);
   }
 });
 
-test('createNeedsInboxController does not loop on failure at the same rev and recovers when rev changes', async () => {
+await test('createNeedsInboxController does not loop on failure at the same rev and recovers when rev changes', async () => {
   const data = workspace();
   data.unreadInboxCount = 3;
   let rev = 5,
@@ -192,6 +311,8 @@ test('createNeedsInboxController does not loop on failure at the same rev and re
     calls = 0,
     renders = 0,
     shouldFail = true;
+  /** @type {Promise<void> | undefined} */
+  let pendingUpdate;
   const ctl = createNeedsInboxController({
     getData: () => data,
     getRev: () => rev,
@@ -199,16 +320,19 @@ test('createNeedsInboxController does not loop on failure at the same rev and re
     isEnabled: () => true,
     fetchOlder: async () => {
       calls++;
-      if (shouldFail) throw new Error('500');
+      if (shouldFail) {
+        throw new Error('500');
+      }
       return [{ id: 'older-1', type: 'blocker', read: false }];
     },
     patchRead: async () => {},
     onUpdate: () => {
       renders++;
-      void ctl.load();
+      pendingUpdate = ctl.load();
     },
   });
   await ctl.load();
+  await pendingUpdate;
   await ctl.load();
   assert.equal(calls, 1);
   assert.equal(renders, 1);
@@ -217,39 +341,59 @@ test('createNeedsInboxController does not loop on failure at the same rev and re
   shouldFail = false;
   rev = 6;
   await ctl.load();
+  await pendingUpdate;
   assert.equal(calls, 2);
   assert.equal(renders, 2);
   assert.equal(ctl.inboxCoverage(), '');
-  assert.ok(ctl.needsInboxData().notifs.some(n => n.id === 'older-1'));
+  /** @type {unknown} */
+  const inboxData = ctl.needsInboxData();
+  assert.ok(isRecord(inboxData));
+  assert.ok(itemIds(inboxData.notifs).includes('older-1'));
 
   route = 'shipped';
   await ctl.load();
   assert.equal(calls, 2);
 });
-test('project work counts exclude canceled, completed, and archived work, preserving idle projects', () => {
+await test('project work counts exclude canceled, completed, and archived work, preserving idle projects', () => {
   const data = workspace();
-  data.tasks.push({ id: 'cancel', project: 'IDLE', status: 'canceled' }, { id: 'archived-task', project: 'IDLE', status: 'todo', archived: true });
+  data.tasks.push(
+    { id: 'cancel', key: 'cancel', project: 'IDLE', title: 'cancel', status: 'canceled', labels: [], subtasks: [], attachments: [], deps: [] },
+    {
+      id: 'archived-task',
+      key: 'archived-task',
+      project: 'IDLE',
+      title: 'archived-task',
+      status: 'todo',
+      archived: true,
+      labels: [],
+      subtasks: [],
+      attachments: [],
+      deps: [],
+    },
+  );
+  /** @type {unknown} */
   const work = projectWork(data);
+  assert.ok(work instanceof Map);
   assert.deepEqual([...work.keys()], ['ENG', 'FIN', 'IDLE']);
-  assert.equal(work.get('ENG').open, 6);
-  assert.equal(work.get('IDLE').open, 0);
-  assert.equal(work.get('ENG').claimed, false);
+  /** @type {unknown} */
+  const eng = work.get('ENG');
+  /** @type {unknown} */
+  const idle = work.get('IDLE');
+  assert.ok(isRecord(eng) && isRecord(idle));
+  assert.equal(eng.open, 6);
+  assert.equal(idle.open, 0);
+  assert.equal(eng.claimed, false);
 });
 
-test('Done column shows latest completions first unless an explicit sort was applied', () => {
+await test('Done column shows latest completions first unless an explicit sort was applied', () => {
   const { tasks } = workspace();
-  assert.deepEqual(
-    boardColumn(tasks, 'done', 'priority').map(t => t.id),
-    ['recent', 'old'],
-  );
-  assert.deepEqual(
-    boardColumn(tasks, 'done', 'title').map(t => t.id),
-    ['old', 'recent'],
-  );
+  assert.deepEqual(itemIds(boardColumn(tasks, 'done', 'priority')), ['recent', 'old']);
+  assert.deepEqual(itemIds(boardColumn(tasks, 'done', 'title')), ['old', 'recent']);
 });
 
-test('cross-project task drill-down restores the exact underlying project tab on Back and Forward', t => {
+await test('cross-project task drill-down restores the exact underlying project tab on Back and Forward', t => {
   const { data, ui, location, history, load, open } = taskHistory(t, '#/project/gs/table');
+  assert.ok(data.tasks[8]);
   data.tasks[8].key = 'FIN-1';
   load();
   open('old');
@@ -273,31 +417,56 @@ test('cross-project task drill-down restores the exact underlying project tab on
   assert.equal(ui.drawerHistoryDepth, 2);
 });
 
-function taskHistory(t, hash) {
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {string} initialHash
+ */
+function taskHistory(t, initialHash) {
   const data = workspace();
+  assert.ok(data.projects[0] && data.tasks[0] && data.tasks[1]);
   data.projects[0].key = 'GS';
   data.tasks[0].key = 'GS-103';
   data.tasks[1].key = 'GS-106';
+  /** @type {{ route: string; params: Record<string, unknown>; drawer?: string | null; drawerHistoryDepth?: number; specEdit?: { id: string; value: string } | null; docSel?: Record<string, string> }} */
   const ui = { route: 'home', params: {} };
   const prefs = { home: 'home', openTasks: 'drawer' };
-  const entries = [{ hash, state: null }];
+  /** @type {Array<{ hash: string; state: unknown }>} */
+  const entries = [{ hash: initialHash, state: null }];
   let index = 0;
+  const currentEntry = () => {
+    const entry = entries[index];
+    assert.ok(entry);
+    return entry;
+  };
   const location = {
     get hash() {
-      return entries[index].hash;
+      return currentEntry().hash;
     },
   };
-  const applyHash = opt => applyParsedHashToUi(ui, prefs, data, location.hash, { ...opt, historyState: entries[index].state });
+  /** @param {Record<string, unknown>} [opt] */
+  const applyHash = opt => applyParsedHashToUi(ui, prefs, data, location.hash, { ...opt, historyState: currentEntry().state });
   const history = {
     get state() {
-      return entries[index].state;
+      return currentEntry().state;
     },
-    pushState(state, _, hash) {
-      entries.splice(++index, entries.length, { hash, state: structuredClone(state) });
+    /**
+     * @param {unknown} state
+     * @param {string} _unused
+     * @param {string} nextHash
+     */
+    pushState(state, _unused, nextHash) {
+      index += 1;
+      entries.splice(index, entries.length, { hash: nextHash, state: structuredClone(state) });
     },
-    replaceState(state, _, hash) {
-      entries[index] = { hash, state: structuredClone(state) };
+    /**
+     * @param {unknown} state
+     * @param {string} _unused
+     * @param {string} nextHash
+     */
+    replaceState(state, _unused, nextHash) {
+      entries[index] = { hash: nextHash, state: structuredClone(state) };
     },
+    /** @param {number} offset */
     go(offset) {
       const next = index + offset;
       assert.ok(next >= 0 && next < entries.length, `History index ${next} is out of range`);
@@ -305,15 +474,19 @@ function taskHistory(t, hash) {
       applyHash({ fromHash: true });
     },
   };
-  Object.assign(globalThis, { location, history });
+  const prevLocationDesc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const prevHistoryDesc = Object.getOwnPropertyDescriptor(globalThis, 'history');
+  setProp(globalThis, 'location', location);
+  setProp(globalThis, 'history', history);
   t.after(() => {
-    delete globalThis.location;
-    delete globalThis.history;
+    restoreProp(globalThis, 'location', prevLocationDesc);
+    restoreProp(globalThis, 'history', prevHistoryDesc);
   });
   const load = () => {
-    assert.equal(!!applyHash({ initial: true }).unresolved, false);
+    assert.equal(Boolean(applyHash({ initial: true }).unresolved), false);
     syncRouteHistory(ui, data, { replace: true });
   };
+  /** @param {string} id */
   const open = id => {
     ui.drawer = id;
     syncRouteHistory(ui, data);
@@ -321,9 +494,9 @@ function taskHistory(t, hash) {
   return { data, ui, location, history, entries, load, open, close: () => dismissDrawerInHistory(ui, data) };
 }
 
-test('cold task deep link seeds a page entry, Back visits each task, and Close skips both tasks', t => {
+await test('cold task deep link seeds a page entry, Back visits each task, and Close skips both tasks', t => {
   const { ui, location, history, entries, load, open, close } = taskHistory(t, '#/task/GS-103');
-  const unresolved = applyParsedHashToUi(ui, {}, { projects: [], tasks: [] }, location.hash, { initial: true });
+  const unresolved = applyParsedHashToUi(ui, {}, { ...createDefaultState().data, projects: [], tasks: [] }, location.hash, { initial: true });
   assert.equal(unresolved.unresolved, true);
   assert.equal(ui.route, '404');
 
@@ -358,7 +531,7 @@ test('cold task deep link seeds a page entry, Back visits each task, and Close s
   assert.equal(ui.drawerHistoryDepth, 0);
 });
 
-test('desktop page navigation preserves the open drawer and its draft; Close lands on the new page', t => {
+await test('desktop page navigation preserves the open drawer and its draft; Close lands on the new page', t => {
   const { data, ui, location, history, load, open, close } = taskHistory(t, '#/home');
   load();
   open('old');
@@ -391,16 +564,17 @@ test('desktop page navigation preserves the open drawer and its draft; Close lan
   assert.equal(ui.drawer, null);
 });
 
-test('closing a desktop task drawer keeps the document selected while it was open', t => {
+await test('closing a desktop task drawer keeps the document selected while it was open', t => {
   const { data, ui, location, history, load, open, close } = taskHistory(t, '#/project/gs/docs/doc-a');
   data.docs = [
-    { id: 'a', slug: 'doc-a', project: 'ENG' },
-    { id: 'b', slug: 'doc-b', project: 'ENG' },
+    { id: 'a', slug: 'doc-a', project: 'ENG', title: 'Doc A' },
+    { id: 'b', slug: 'doc-b', project: 'ENG', title: 'Doc B' },
   ];
   load();
   assert.equal(ui.params.doc, 'a');
   open('old');
 
+  assert.ok(ui.docSel);
   ui.docSel.ENG = 'b';
   ui.params = { ...ui.params, doc: 'b' };
   syncRouteHistory(ui, data, { replace: true });
@@ -416,13 +590,16 @@ test('closing a desktop task drawer keeps the document selected while it was ope
   assert.equal(ui.drawer, 'old');
 });
 
-test('prototype keys are neither routes nor trusted underlying history pages', () => {
+await test('prototype keys are neither routes nor trusted underlying history pages', () => {
   const data = workspace();
+  assert.ok(data.tasks[0]);
   data.tasks[0].key = 'ENG-1';
   for (const key of ['constructor', '__proto__', 'toString']) {
-    assert.equal(parseRouteHash(`#/${key}`, data).route, '404');
+    const parsed = parseRouteHash(`#/${key}`, data);
+    assert.equal(parsed.route, '404');
     assert.equal(buildRouteHash(key), '#/home');
     assert.equal(isValidUnderlyingRoute(key, {}), false);
+    /** @type {{ route: string; params: Record<string, unknown>; drawerHistoryDepth?: number }} */
     const ui = { route: 'home', params: {} };
     applyParsedHashToUi(ui, {}, data, '#/task/ENG-1', { historyState: buildHistoryState(key, {}, 2) });
     assert.equal(ui.route, 'project');
@@ -431,25 +608,39 @@ test('prototype keys are neither routes nor trusted underlying history pages', (
   assert.equal(isValidUnderlyingRoute(['home'], {}), false);
 });
 
-test('height-only and visual viewport resize keep the picker open and inside the visible area', () => {
-  const viewport = Object.assign(new EventTarget(), { innerWidth: 390, innerHeight: 844 });
+await test('height-only and visual viewport resize keep the picker open and inside the visible area', () => {
+  /** @type {EventTarget & { offsetTop?: number; height?: number }} */
+  const visualViewport = new EventTarget();
+  const viewport = Object.assign(new EventTarget(), { innerWidth: 390, innerHeight: 844, visualViewport });
+  /** @type {Map<string, string>} */
+  const vars = new Map();
   const style = {
+    top: '',
+    left: '',
+    /**
+     * @param {string} name
+     * @param {string} value
+     */
     setProperty(name, value) {
-      this[name] = value;
+      vars.set(name, value);
     },
   };
   const pop = {
     style,
     offsetWidth: 200,
+    querySelector: () => null,
     get offsetHeight() {
-      return Math.min(370, parseFloat(style['--pop-available-height']));
+      return Math.min(370, parseFloat(vars.get('--pop-available-height') ?? '0'));
     },
   };
   const anchor = { x: 120, y: 520, top: 488 };
   let closed = false;
-  const place = () => positionPopover(pop, anchor, viewport);
-  viewport.visualViewport = new EventTarget();
-  watchPopoverViewport(viewport, {
+  let placements = 0;
+  const place = () => {
+    placements++;
+    positionPopover(pop, anchor, viewport);
+  };
+  const stopWatching = watchPopoverViewport(viewport, {
     place,
     close: () => {
       closed = true;
@@ -463,25 +654,37 @@ test('height-only and visual viewport resize keep the picker open and inside the
   assert.equal(closed, false);
   assert.equal(parseFloat(style.top) + pop.offsetHeight, 267);
 
-  Object.assign(viewport.visualViewport, { offsetTop: 30, height: 200 });
-  viewport.visualViewport.dispatchEvent(new Event('resize'));
+  Object.assign(visualViewport, { offsetTop: 30, height: 200 });
+  visualViewport.dispatchEvent(new Event('resize'));
   assert.equal(style.top, '38px');
   assert.equal(parseFloat(style.top) + pop.offsetHeight, 222);
 
   viewport.innerWidth = 450;
   viewport.dispatchEvent(new Event('resize'));
   assert.equal(closed, true);
+
+  const placementsBeforeStop = placements;
+  closed = false;
+  stopWatching();
+  stopWatching();
+  viewport.innerWidth = 800;
+  viewport.dispatchEvent(new Event('resize'));
+  visualViewport.dispatchEvent(new Event('resize'));
+  visualViewport.dispatchEvent(new Event('scroll'));
+  assert.equal(placements, placementsBeforeStop);
+  assert.equal(closed, false);
 });
 
-test('only touch activation skips picker search focus', () => {
+await test('only touch activation skips picker search focus', () => {
   let focused = 0;
   const search = {
+    /** @param {unknown} options */
     focus(options) {
       assert.deepEqual(options, { preventScroll: true });
       focused++;
     },
   };
-  const pop = { querySelector: selector => (selector === 'input[data-pop-q]' ? search : null) };
+  const pop = { querySelector: (/** @type {string} */ selector) => (selector === 'input[data-pop-q]' ? search : null) };
   focusPopover(pop, { detail: 1, pointerType: 'touch' });
   focusPopover(pop, { detail: 1, sourceCapabilities: { firesTouchEvents: true } });
   assert.equal(focused, 0);
@@ -491,10 +694,13 @@ test('only touch activation skips picker search focus', () => {
   assert.equal(focused, 3);
 });
 
-test('workspace import normalizes PR lists and preserves only valid HTTP(S) link destinations', () => {
+await test('workspace import normalizes PR lists and preserves only valid HTTP(S) link destinations', () => {
   const state = createDefaultState();
-  state.data.tasks[0].prs = {};
-  state.data.tasks[1].prs = [
+  /** @type {Array<Record<string, unknown>>} */
+  const rawTasks = state.data.tasks.map(t => ({ ...t }));
+  assert.ok(rawTasks[0] && rawTasks[1] && rawTasks[2]);
+  rawTasks[0].prs = {};
+  rawTasks[1].prs = [
     null,
     { repo: { toString: null }, number: 1 },
     { repo: 'owner/repo', number: '2', url: 'https://git.example.com/custom/2' },
@@ -502,13 +708,22 @@ test('workspace import normalizes PR lists and preserves only valid HTTP(S) link
     { repo: 'owner/repo', number: 4, url: 'https://[invalid' },
     { repo: 'owner/repo', number: 5, url: 'http://git.example.com/custom/5' },
   ];
-  delete state.data.tasks[2].prs;
-  const { tasks } = validateWorkspaceImport(state).data;
+  delete rawTasks[2].prs;
+  const importPayload = { ...state, data: { ...state.data, tasks: rawTasks } };
+  /** @type {unknown} */
+  const imported = validateWorkspaceImport(importPayload);
+  assert.ok(isRecord(imported) && isRecord(imported.data) && Array.isArray(imported.data.tasks));
+  const tasks = imported.data.tasks;
+  assert.ok(isRecord(tasks[0]) && isRecord(tasks[1]) && isRecord(tasks[2]));
   assert.deepEqual(tasks[0].prs, []);
   assert.deepEqual(tasks[2].prs, []);
-  assert.deepEqual(state.data.tasks[0].prs, {});
+  assert.deepEqual(rawTasks[0].prs, {});
+  assert.ok(Array.isArray(tasks[1].prs));
   assert.deepEqual(
-    tasks[1].prs.map(pr => [pr.number, pr.url]),
+    tasks[1].prs.map(pr => {
+      assert.ok(isRecord(pr));
+      return [pr.number, pr.url];
+    }),
     [
       [2, 'https://git.example.com/custom/2'],
       [3, 'https://github.com/owner/repo/pull/3'],
@@ -516,6 +731,13 @@ test('workspace import normalizes PR lists and preserves only valid HTTP(S) link
       [5, 'http://git.example.com/custom/5'],
     ],
   );
-  assert.ok(tasks[1].prs.every(pr => isTaskPrUrl(pr.url)));
-  for (const url of ['javascript:alert(1)', 'data:text/plain,PR', 'https://[invalid', '//example.com']) assert.equal(isTaskPrUrl(url), false);
+  assert.ok(
+    tasks[1].prs.every(pr => {
+      assert.ok(isRecord(pr) && typeof pr.url === 'string');
+      return isTaskPrUrl(pr.url);
+    }),
+  );
+  for (const url of ['javascript:alert(1)', 'data:text/plain,PR', 'https://[invalid', '//example.com']) {
+    assert.equal(isTaskPrUrl(url), false);
+  }
 });

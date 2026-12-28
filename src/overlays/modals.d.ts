@@ -1,0 +1,11 @@
+export declare function openModal(m: Record<string, unknown>): void;
+export declare function closeModal(): void;
+export declare function modalHtml(m: Record<string, unknown>): string;
+export declare function formChip(pop: string, html: string, label: string): string;
+export declare function taskModal(m: Record<string, unknown>, H: string): string;
+export declare const TEMPLATES: ReadonlyArray<Record<string, unknown>>;
+export declare function projectModal(m: Record<string, unknown>, H: string): string;
+export declare function confirmModal(m: Record<string, unknown>): string;
+export declare const SHORTCUTS: ReadonlyArray<Record<string, unknown>>;
+export declare function shortcutsModal(H: string): string;
+export declare function filePreviewModal(m: Record<string, unknown>, H: string): string;

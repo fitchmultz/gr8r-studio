@@ -14,12 +14,49 @@ import path from 'node:path';
 import { pipeline, Readable } from 'node:stream';
 import { constants, createGzip, createBrotliCompress } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { DomainError, taskFormatter, syncGitHubPullRequests } from '../src/core/domain.js';
+import { PCOLORS, PR, PSTAT, ST, VIEW_FILTER_FIELD_KEYS, VIEW_GROUP_LABELS, VIEW_MODES, VIEW_SORT_LABELS } from '../src/core/constants.js';
+import { DomainError, RECUR_DAYS, UNSAFE_OBJECT_IDS, isPlainObject, isTaskPrUrl, taskFormatter, syncGitHubPullRequests } from '../src/core/domain.js';
 import { handleDomainApi } from './api.js';
 import { writeFileAtomic } from './atomic-file.js';
-import { blobRefCounts, sanitizeStateBlobs } from './blobs.js';
+import {
+  SAFE_INLINE_BLOB_MIMES,
+  blobRefCounts,
+  buildBlobDisposition,
+  createBlobStore,
+  resolveBlobMime,
+  resolveUploadNameAndMime,
+  sanitizeStateBlobs,
+} from './blobs.js';
 import { liteState, SqliteWorkspaceStore, WORKSPACE_TABLES } from './store-sqlite.js';
 import { editWorkspace } from './workspace-draft.js';
+
+/**
+ * @import { IncomingMessage, Server, ServerResponse } from 'node:http';
+ * @import { WorkspaceState } from '../types/fork-domain.js';
+ * @import { CommittedSnapshot, StoreSnapshot } from './store-sqlite.js';
+ */
+
+/**
+ * @typedef {Record<string, unknown>} PlainRecord
+ * @typedef {{ socket?: { remoteAddress?: string | undefined } | undefined; headers: Record<string, string | string[] | undefined> }} RequestLike
+ * @typedef {{
+ *   port?: number | undefined;
+ *   host?: string | undefined;
+ *   token: string;
+ *   dataFile?: string | undefined;
+ *   distDir?: string | undefined;
+ *   trustBootstrap?: string | undefined;
+ *   webhookSecret?: string | undefined;
+ *   maxBlobBytes?: number | undefined;
+ *   blobLeaseMs?: number | undefined;
+ *   blobDeleteGraceMs?: number | undefined;
+ * }} ServerOptions
+ * @typedef {{ server: Server; port: number; dataFile: string; distDir: string; close: () => Promise<void> }} RunningServer
+ * @typedef {{ 'content-type': string; 'content-length': number; 'cache-control': string; 'x-gr8r-rev': string; 'x-gr8r-sha256': string }} BackupHeaders
+ * @typedef {{ rev: number; dir: string; file: string; headers: Promise<BackupHeaders>; readers: number }} ActiveBackup
+ * @typedef {(res: ServerResponse, code: number, body: unknown, type?: string, extra?: Record<string, string | number>) => void} SendFn
+ * @typedef {{ s?: readonly string[]; ns?: readonly string[]; b?: readonly string[]; n?: readonly string[]; nn?: readonly string[]; sa?: readonly string[] }} RowSchema
+ */
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /* The workspace blob is ~100 KB; 10 MB bounds request memory while leaving room to grow. */
@@ -30,21 +67,10 @@ const PENDING_BLOB_TTL_MS = 5 * 60 * 1000;
 const DELETE_GRACE_TTL_MS = 30 * 1000;
 const DELIVERY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_DELIVERIES = 2048;
-const SAFE_INLINE_BLOB_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf', 'text/plain']);
-const EXT_BLOB_MIMES = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.svg': 'image/svg+xml',
-  '.pdf': 'application/pdf',
-  '.txt': 'text/plain; charset=utf-8',
-  '.md': 'text/plain; charset=utf-8',
-  '.json': 'application/json',
-  '.csv': 'text/csv; charset=utf-8',
-  '.zip': 'application/zip',
-};
+const SAFE_KEY_RE = /^[A-Za-z0-9_-]{1,32}$/;
+const VIEW_FILTER_FIELDS = new Set(VIEW_FILTER_FIELD_KEYS);
+const VIEW_MODE_SET = new Set(VIEW_MODES);
+/** @type {Readonly<Record<string, string>>} */
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -57,30 +83,40 @@ const MIME = {
   '.map': 'application/json',
   '.woff2': 'font/woff2',
 };
-
 const TAILNET_IPS = new net.BlockList();
 TAILNET_IPS.addSubnet('100.64.0.0', 10, 'ipv4');
 TAILNET_IPS.addSubnet('fd7a:115c:a1e0::', 48, 'ipv6');
+const PUBLIC_EDGE_HEADERS = ['tailscale-funnel-request', 'cf-connecting-ip', 'cf-ray', 'true-client-ip', 'cdn-loop'];
+const FORWARDING_HEADERS = ['x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'x-real-ip', 'forwarded'];
 
+/** @param {string | string[] | undefined} value @returns {string} */
+function headerString(value) {
+  if (typeof value === 'string') {
+    return value;
+  }
+  return Array.isArray(value) ? (value[0] ?? '') : '';
+}
+
+/** @param {string | undefined} raw @returns {string} */
 function stripV4Mapped(raw) {
-  const s = String(raw || '')
-    .trim()
-    .replace(/%[^%]+$/, '');
+  const s = (raw ?? '').trim().replace(/%[^%]+$/, '');
   return /^::ffff:/i.test(s) && s.includes('.') ? s.slice(7) : s;
 }
 
+/** @param {string | undefined} raw @returns {boolean} */
 function isTailnetIp(raw) {
   const ip = stripV4Mapped(raw);
   const ver = net.isIP(ip);
-  return !!ver && TAILNET_IPS.check(ip, ver === 6 ? 'ipv6' : 'ipv4');
+  return ver !== 0 && TAILNET_IPS.check(ip, ver === 6 ? 'ipv6' : 'ipv4');
 }
 
+/** @returns {string | null} */
 function readLinuxDefaultGateway() {
   try {
     for (const line of fs.readFileSync('/proc/net/route', 'utf8').split('\n').slice(1)) {
-      const cols = line.trim().split(/\s+/);
-      if (cols[1] === '00000000' && /^[0-9A-Fa-f]{8}$/.test(cols[2])) {
-        const n = Number.parseInt(cols[2], 16);
+      const [, dest, gw] = line.trim().split(/\s+/);
+      if (dest === '00000000' && gw !== undefined && /^[0-9A-Fa-f]{8}$/.test(gw)) {
+        const n = Number.parseInt(gw, 16);
         return `${n & 255}.${(n >>> 8) & 255}.${(n >>> 16) & 255}.${(n >>> 24) & 255}`;
       }
     }
@@ -92,149 +128,412 @@ function readLinuxDefaultGateway() {
 
 const DOCKER_LOOPBACK_GW = process.env.GR8R_DOCKER_LOOPBACK === '1' ? readLinuxDefaultGateway() : null;
 
+/** @param {string | undefined} raw @returns {boolean} */
 function isLocalOrTailnetSocket(raw) {
   const ip = stripV4Mapped(raw);
   return ip === '127.0.0.1' || ip === '::1' || (DOCKER_LOOPBACK_GW !== null && ip === DOCKER_LOOPBACK_GW) || isTailnetIp(ip);
 }
 
+/** @param {string} [val] @returns {'tailnet' | 'none' | 'always'} */
 export function normalizeTrustBootstrap(val = 'tailnet') {
-  const norm = String(val ?? 'tailnet')
-    .trim()
-    .toLowerCase();
-  if (!norm || norm === 'tailnet') return 'tailnet';
-  if (['none', 'false', '0', 'off'].includes(norm)) return 'none';
-  if (['always', 'all', 'true', '1'].includes(norm)) return 'always';
+  const norm = val.trim().toLowerCase();
+  if (norm === '' || norm === 'tailnet') {
+    return 'tailnet';
+  }
+  if (['none', 'false', '0', 'off'].includes(norm)) {
+    return 'none';
+  }
+  if (['always', 'all', 'true', '1'].includes(norm)) {
+    return 'always';
+  }
   throw new Error(`Invalid trustBootstrap "${val}". Expected tailnet, none, or always.`);
 }
+
+/** @param {string | string[] | undefined} raw @returns {string} */
+function bareHost(raw) {
+  const s = headerString(raw).trim().toLowerCase().replace(/\.$/, '');
+  if (s === '') {
+    return '';
+  }
+  return s.startsWith('[') ? s.slice(1, s.indexOf(']')) : s.replace(/:\d+$/, '');
+}
+
+/** @param {Record<string, string | string[] | undefined>} headers @param {readonly string[]} names @returns {boolean} */
+const hasAnyHeader = (headers, names) => names.some(name => headerString(headers[name]) !== '');
 
 /* Direct loopback / direct tailnet sockets bootstrap without extra headers.
    Proxied requests only bootstrap when Tailscale Serve injects Tailscale-User-Login
    (which Serve strips from incoming traffic and never sets on Funnel) on a .ts.net
    Host over a single tailnet X-Forwarded-For hop, with no public edge/Funnel headers. */
-function bareHost(raw) {
-  const s = String(raw || '')
-    .trim()
-    .toLowerCase()
-    .replace(/\.$/, '');
-  if (!s) return '';
-  return s.startsWith('[') ? s.slice(1, s.indexOf(']')) : s.replace(/:\d+$/, '');
-}
-
+/** @param {RequestLike} req @returns {boolean} */
 export function isTrustedPrivateRequest(req) {
-  if (!isLocalOrTailnetSocket(req.socket?.remoteAddress)) return false;
-  if (
-    req.headers['tailscale-funnel-request'] ||
-    req.headers['cf-connecting-ip'] ||
-    req.headers['cf-ray'] ||
-    req.headers['true-client-ip'] ||
-    req.headers['cdn-loop']
-  ) {
+  if (!isLocalOrTailnetSocket(req.socket?.remoteAddress) || hasAnyHeader(req.headers, PUBLIC_EDGE_HEADERS)) {
     return false;
   }
   const host = bareHost(req.headers.host);
-  if (!host) return false;
-  const forwarded = Boolean(
-    req.headers['x-forwarded-for'] || req.headers['x-forwarded-proto'] || req.headers['x-forwarded-host'] || req.headers['x-real-ip'] || req.headers.forwarded,
-  );
-  if (!forwarded) {
+  if (host === '') {
+    return false;
+  }
+  if (!hasAnyHeader(req.headers, FORWARDING_HEADERS)) {
     return host === '127.0.0.1' || host === 'localhost' || host === '::1' || isTailnetIp(host);
   }
-  const fwdHost = req.headers['x-forwarded-host'] ? bareHost(req.headers['x-forwarded-host']) : host;
-  if (!host.endsWith('.ts.net') || !fwdHost.endsWith('.ts.net')) return false;
-  if (!String(req.headers['tailscale-user-login'] || '').trim()) return false;
-  const hops = String(req.headers['x-forwarded-for'] || '')
+  const rawFwdHost = req.headers['x-forwarded-host'];
+  const fwdHost = headerString(rawFwdHost) !== '' ? bareHost(rawFwdHost) : host;
+  if (!host.endsWith('.ts.net') || !fwdHost.endsWith('.ts.net') || headerString(req.headers['tailscale-user-login']).trim() === '') {
+    return false;
+  }
+  const hops = headerString(req.headers['x-forwarded-for'])
     .split(',')
     .map(s => s.trim())
     .filter(Boolean);
   return hops.length === 1 && isTailnetIp(hops[0]);
 }
 
-function matchesETag(req, tag) {
-  return String(req.headers['if-none-match'] || '')
+/** @param {IncomingMessage} req @param {string} tag @returns {boolean} */
+const matchesETag = (req, tag) =>
+  headerString(req.headers['if-none-match'])
     .split(',')
     .some(raw => raw.trim() === '*' || raw.trim().replace(/^W\//, '') === tag);
-}
 
+/** @param {string} [header] @returns {'gzip' | 'br' | undefined} */
 function responseEncoding(header = '') {
+  /** @type {Map<string, number>} */
   const weights = new Map(
     header
       .toLowerCase()
       .split(',')
       .map(part => {
-        const [name, q = '1'] = part.trim().split(/\s*;\s*q\s*=\s*/);
+        const [name = '', q = '1'] = part.trim().split(/\s*;\s*q\s*=\s*/);
         return [name, Number(q)];
       }),
   );
+  /** @param {string} name */
   const weight = name => weights.get(name) ?? weights.get('*') ?? 0;
-  return ['gzip', 'br'].filter(k => weight(k) > 0).sort((a, b) => weight(b) - weight(a))[0];
+  return /** @type {const} */ (['gzip', 'br']).filter(k => weight(k) > 0).sort((a, b) => weight(b) - weight(a))[0];
 }
 
-function safeMime(value) {
-  if (typeof value !== 'string') return '';
-  const mime = value.trim();
-  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;[ \t]*charset=[a-z0-9._-]+)?$/i.test(mime) ? mime : '';
+/** @param {unknown} value @returns {value is PlainRecord} */
+const isRecord = value => isPlainObject(value);
+/** @param {unknown} value @returns {value is PlainRecord} */
+const isStrictObj = value => isRecord(value) && Object.getPrototypeOf(value) === Object.prototype && !Object.keys(value).some(k => UNSAFE_OBJECT_IDS.has(k));
+/** @param {unknown} value @returns {value is string} */
+const isSafeStr = value => typeof value === 'string' && value.trim() !== '' && !UNSAFE_OBJECT_IDS.has(value);
+/** @param {unknown} value @returns {boolean} */
+const isStrArr = value => Array.isArray(value) && value.every(item => typeof item === 'string');
+/** @param {unknown} value @param {Record<string, unknown>} table @returns {boolean} */
+const isOptEnum = (value, table) => value === undefined || (typeof value === 'string' && Object.hasOwn(table, value));
+/** @param {unknown} obj @param {(value: unknown) => boolean} check @returns {boolean} */
+const isOptMap = (obj, check) => obj === undefined || (isStrictObj(obj) && Object.values(obj).every(check));
+
+/** @param {PlainRecord} row @param {RowSchema} spec @returns {boolean} */
+function matchesSchema(row, spec) {
+  const okS = !spec.s || spec.s.every(k => row[k] === undefined || typeof row[k] === 'string');
+  const okNS = !spec.ns || spec.ns.every(k => row[k] === undefined || row[k] === null || typeof row[k] === 'string');
+  const okB = !spec.b || spec.b.every(k => row[k] === undefined || typeof row[k] === 'boolean');
+  const okN = !spec.n || spec.n.every(k => row[k] === undefined || (typeof row[k] === 'number' && Number.isFinite(row[k])));
+  const okNN = !spec.nn || spec.nn.every(k => row[k] === undefined || row[k] === null || (typeof row[k] === 'number' && Number.isFinite(row[k])));
+  const okSA = !spec.sa || spec.sa.every(k => row[k] === undefined || isStrArr(row[k]));
+  return okS && okNS && okB && okN && okNN && okSA;
 }
 
-function validSyncRow(row) {
-  return row !== null && Object.getPrototypeOf(row) === Object.prototype && typeof row.id === 'string' && row.id.trim() !== '';
+/** @param {unknown} sub @returns {boolean} */
+const isValidSubtask = sub => isStrictObj(sub) && isSafeStr(sub.id) && matchesSchema(sub, { s: ['title', 'note'], ns: ['assignee', 'due'], b: ['done'] });
+/** @param {unknown} ms @returns {boolean} */
+const isValidMilestone = ms => isStrictObj(ms) && matchesSchema(ms, { s: ['name', 'date'] });
+/** @param {unknown} att @returns {boolean} */
+const isValidAttachment = att => isStrictObj(att) && matchesSchema(att, { s: ['id', 'name', 'blobId', 'url', 'mime', 'dataUrl'], n: ['sizeBytes'] });
+/** @param {unknown} v @returns {boolean} */
+const isOptNullPrTime = v => v === undefined || v === null || typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v));
+/** @param {unknown} pr @returns {boolean} */
+const isValidPr = pr =>
+  isStrictObj(pr) &&
+  typeof pr.repo === 'string' &&
+  pr.repo.trim() !== '' &&
+  typeof pr.number === 'number' &&
+  Number.isInteger(pr.number) &&
+  pr.number > 0 &&
+  isTaskPrUrl(pr.url) &&
+  matchesSchema(pr, { s: ['title', 'state', 'headRef', 'source'], b: ['draft', 'merged', 'mergedAtExact', 'closing'], n: ['linkedSeq', 'mergedSeq'] }) &&
+  isOptNullPrTime(pr.createdAt) &&
+  isOptNullPrTime(pr.observedOpenAt) &&
+  isOptNullPrTime(pr.mergedAt) &&
+  isOptNullPrTime(pr.updatedAt);
+/** @param {unknown} v @returns {boolean} */
+const isValidRecur = v =>
+  v === undefined || v === null || v === '' || v === 'Does not repeat' || v === 'none' || (typeof v === 'string' && Object.hasOwn(RECUR_DAYS, v));
+/** @param {unknown} f @returns {boolean} */
+const isValidFilter = f => isStrictObj(f) && typeof f.f === 'string' && VIEW_FILTER_FIELDS.has(f.f) && (f.op === 'is' || f.op === 'not') && isStrArr(f.v);
+
+/** @param {PlainRecord} row @returns {boolean} */
+const isValidTaskLists = row =>
+  (row.subtasks === undefined || (Array.isArray(row.subtasks) && row.subtasks.every(isValidSubtask))) &&
+  (row.attachments === undefined || (Array.isArray(row.attachments) && row.attachments.every(isValidAttachment))) &&
+  (row.prs === undefined || (Array.isArray(row.prs) && row.prs.every(isValidPr))) &&
+  (row.receipt === undefined || row.receipt === null || isStrictObj(row.receipt)) &&
+  isValidRecur(row.recur) &&
+  matchesSchema(row, {
+    sa: ['labels', 'deps'],
+    b: ['archived', 'fav'],
+    ns: ['assignee', 'due', 'start', 'parent', 'discoveredFrom', 'estimate', 'claimedBy', 'claimStatus', 'claimedSessionId'],
+  });
+
+/** @param {PlainRecord} row @returns {boolean} */
+function isValidTaskRow(row) {
+  if (typeof row.title !== 'string' || (row.key !== undefined && (typeof row.key !== 'string' || !SAFE_KEY_RE.test(row.key)))) {
+    return false;
+  }
+  if (row.project !== undefined && !isSafeStr(row.project)) {
+    return false;
+  }
+  return (
+    isOptEnum(row.status, ST) &&
+    (row.priority === null || isOptEnum(row.priority, PR)) &&
+    matchesSchema(row, {
+      s: ['desc', 'descMd', 'prevStatus', 'lastAgent'],
+      n: ['created', 'updated', 'order'],
+      nn: ['completedAt', 'canceledAt', 'archivedAt', 'claimedAt', 'claimExpiresAt'],
+    }) &&
+    isValidTaskLists(row)
+  );
 }
 
+/** @param {unknown} sort @returns {boolean} */
+const isValidSort = sort =>
+  sort === undefined ||
+  (isStrictObj(sort) && typeof sort.f === 'string' && Object.hasOwn(VIEW_SORT_LABELS, sort.f) && (sort.dir === undefined || sort.dir === 1 || sort.dir === -1));
+
+/** @param {PlainRecord} view @returns {boolean} */
+const isValidViewCols = view =>
+  (view.hidden === undefined || (Array.isArray(view.hidden) && view.hidden.every(c => typeof c === 'string' && SAFE_KEY_RE.test(c)))) &&
+  isOptMap(view.colW, w => typeof w === 'number' && Number.isFinite(w) && w > 0) &&
+  (view.colW === undefined || (isStrictObj(view.colW) && Object.keys(view.colW).every(k => SAFE_KEY_RE.test(k))));
+
+/** @param {unknown} view @returns {boolean} */
+function isValidViewConfig(view) {
+  if (!isStrictObj(view) || (view.filters !== undefined && (!Array.isArray(view.filters) || !view.filters.every(isValidFilter)))) {
+    return false;
+  }
+  return (
+    isValidSort(view.sort) &&
+    isOptEnum(view.group, VIEW_GROUP_LABELS) &&
+    matchesSchema(view, { s: ['q'], b: ['showDone', '_projHidden'] }) &&
+    isValidViewCols(view) &&
+    (view.mode === undefined || (typeof view.mode === 'string' && VIEW_MODE_SET.has(view.mode)))
+  );
+}
+
+/** @type {Readonly<Record<string, (row: PlainRecord) => boolean>>} */
+const ROW_VALIDATORS = {
+  tasks: isValidTaskRow,
+  projects: r =>
+    matchesSchema(r, {
+      s: ['key', 'name', 'icon', 'team', 'desc'],
+      ns: ['lead', 'due', 'start'],
+      b: ['fav', 'archived', 'private'],
+      n: ['seq', 'last', 'created', 'updated'],
+      nn: ['archivedAt'],
+      sa: ['members'],
+    }) &&
+    isOptEnum(r.status, PSTAT) &&
+    isOptEnum(r.color, PCOLORS) &&
+    (r.milestones === undefined || (Array.isArray(r.milestones) && r.milestones.every(isValidMilestone))),
+  members: r => matchesSchema(r, { s: ['name', 'email', 'role', 'team', 'title', 'c', 'status', 'tz'], nn: ['last'] }),
+  teams: r => matchesSchema(r, { s: ['name', 'icon', 'c', 'desc'], sa: ['members'] }),
+  labels: r => matchesSchema(r, { s: ['name', 'c'] }),
+  comments: r =>
+    matchesSchema(r, { s: ['task', 'text'], ns: ['by', 'agent'], b: ['needsOwner'], n: ['at', 'updated', 'editedAt'] }) && isOptMap(r.re, isStrArr),
+  docs: r => matchesSchema(r, { s: ['title', 'slug', 'body', 'by', 'updatedBy', 'agent'], ns: ['project'], b: ['pinned'], n: ['created', 'updated'] }),
+  files: r =>
+    matchesSchema(r, { s: ['name', 'type', 'size', 'blobId', 'mime', 'url', 'dataUrl', 'by', 'agent'], ns: ['project', 'task'], n: ['sizeBytes', 'at'] }),
+  activity: r => matchesSchema(r, { s: ['verb', 'extra'], ns: ['by', 'agent', 'task', 'project'], nn: ['at'] }),
+  notifs: r => matchesSchema(r, { s: ['type', 'text', 'snippet'], ns: ['by', 'agent', 'task', 'project'], b: ['read'], nn: ['at'] }),
+  events: r => matchesSchema(r, { s: ['title', 'date', 'time'], ns: ['project'] }),
+  savedViews: r =>
+    matchesSchema(r, { s: ['name'], ns: ['project'] }) && (r.filters === undefined || (Array.isArray(r.filters) && r.filters.every(isValidFilter))),
+  workspaces: r => matchesSchema(r, { s: ['name', 'url', 'c', 'plan'], b: ['brand'] }),
+};
+
+const SYNC_ROW_COLLECTIONS = [...WORKSPACE_TABLES, 'members', 'teams', 'labels', 'events', 'savedViews', 'workspaces'];
+const PREFS_SCHEMA = {
+  s: ['theme', 'accent', 'side', 'density', 'dateFmt', 'lang', 'tz', 'motion', 'home', 'openTasks', 'name', 'title'],
+  b: ['hidePersonal'],
+  sa: ['hiddenProjects'],
+};
+const WS_SCHEMA = { s: ['id', 'name', 'url', 'c', 'plan'], b: ['brand'] };
+const COUNTER_FIELDS = ['activityTotal', 'notifTotal', 'unreadInboxCount'];
+
+/** @param {string} table @param {unknown} rows @returns {boolean} */
+function isValidSyncCollection(table, rows) {
+  if (!Array.isArray(rows)) {
+    return false;
+  }
+  const validate = Object.hasOwn(ROW_VALIDATORS, table) ? ROW_VALIDATORS[table] : undefined;
+  /** @type {Set<string>} */
+  const seen = new Set();
+  for (const row of rows) {
+    if (!isStrictObj(row) || !isSafeStr(row.id) || seen.has(row.id) || (validate && !validate(row))) {
+      return false;
+    }
+    seen.add(row.id);
+  }
+  return true;
+}
+
+/** @param {unknown} prefs @returns {boolean} */
+function isValidSyncPrefs(prefs) {
+  if (prefs === undefined) {
+    return true;
+  }
+  if (!isStrictObj(prefs)) {
+    return false;
+  }
+  const ws = prefs.weekStart;
+  return (ws === undefined || (typeof ws === 'number' && Number.isInteger(ws) && ws >= 0 && ws <= 6)) && matchesSchema(prefs, PREFS_SCHEMA);
+}
+
+/** @param {unknown} views @returns {boolean} */
+const isValidSyncViews = views =>
+  views === undefined ||
+  (isStrictObj(views) &&
+    Object.entries(views).every(([k, v]) => (k === 'sidebar' ? isStrictObj(v) && matchesSchema(v, { b: ['idleOpen'] }) : isValidViewConfig(v))));
+
+/** @param {PlainRecord} data @returns {boolean} */
+function isValidSyncObjectsAndScalars(data) {
+  const validOrder = data.projOrder === undefined || (Array.isArray(data.projOrder) && data.projOrder.every(isSafeStr));
+  const validWs = data.ws === undefined || (isStrictObj(data.ws) && matchesSchema(data.ws, WS_SCHEMA));
+  const validCounters = COUNTER_FIELDS.every(f => data[f] === undefined || (typeof data[f] === 'number' && Number.isSafeInteger(data[f]) && data[f] >= 0));
+  return (
+    validOrder &&
+    (data.recentSearches === undefined || isStrArr(data.recentSearches)) &&
+    (data.me === undefined || isSafeStr(data.me)) &&
+    validWs &&
+    isOptMap(data.notifPrefs, v => typeof v === 'boolean') &&
+    isOptMap(data.prWatermarks, v => typeof v === 'number' && Number.isFinite(v)) &&
+    validCounters
+  );
+}
+
+/**
+ * Accepts sparse legacy snapshots (only `data.tasks` is required); present collections are strictly validated.
+ * @param {unknown} state
+ * @returns {state is WorkspaceState}
+ */
+function isValidSyncState(state) {
+  if (!isStrictObj(state) || !isStrictObj(state.data) || !Array.isArray(state.data.tasks)) {
+    return false;
+  }
+  for (const table of SYNC_ROW_COLLECTIONS) {
+    const rows = state.data[table];
+    if (rows !== undefined && !isValidSyncCollection(table, rows)) {
+      return false;
+    }
+  }
+  return (
+    isValidSyncObjectsAndScalars(state.data) && isValidSyncPrefs(state.prefs) && isValidSyncViews(state.views) && matchesSchema(state, { b: ['collapsed'] })
+  );
+}
+
+/** @param {number} bytes @returns {string} */
+const formatByteLimit = bytes => (bytes % (1024 * 1024) === 0 ? `${bytes / (1024 * 1024)} MB` : `${bytes} bytes`);
+/** @param {unknown} err @returns {boolean} */
+const isPayloadTooLarge = err => err !== null && typeof err === 'object' && 'code' in err && err.code === 'PAYLOAD_TOO_LARGE';
+/** @param {ServerResponse} res @param {Error | null} err @returns {void} */
+const destroyOnStreamError = (res, err) => {
+  if (err && !res.destroyed) {
+    res.destroy(err);
+  }
+};
+
+/** @param {unknown} raw @returns {unknown} */
+function parseJson(raw) {
+  if (typeof raw !== 'string') {
+    throw new SyntaxError('Expected JSON string');
+  }
+  return /** @type {unknown} */ (JSON.parse(raw));
+}
+
+/** @param {Buffer} rawBuf @param {string | string[] | undefined} sigHeader @param {string} secret @returns {boolean} */
 function verifyGitHubSignature(rawBuf, sigHeader, secret) {
-  if (!secret || typeof sigHeader !== 'string' || !/^sha256=[0-9a-f]{64}$/i.test(sigHeader)) return false;
+  if (secret === '' || typeof sigHeader !== 'string' || !/^sha256=[0-9a-f]{64}$/i.test(sigHeader)) {
+    return false;
+  }
   const expected = createHmac('sha256', secret).update(rawBuf).digest();
   const actual = Buffer.from(sigHeader.slice(7), 'hex');
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
+/** @param {ServerOptions} options @returns {Promise<RunningServer>} */
 export function startServer({
   port = 0,
   host = '127.0.0.1',
   token,
   dataFile,
   distDir,
-  trustBootstrap = process.env.GR8R_TRUST_BOOTSTRAP || 'tailnet',
-  webhookSecret = process.env.GR8R_GITHUB_WEBHOOK_SECRET || '',
+  trustBootstrap = process.env.GR8R_TRUST_BOOTSTRAP ?? 'tailnet',
+  webhookSecret = process.env.GR8R_GITHUB_WEBHOOK_SECRET ?? '',
   maxBlobBytes = MAX_BLOB_BYTES,
   blobLeaseMs = PENDING_BLOB_TTL_MS,
   blobDeleteGraceMs = Math.min(DELETE_GRACE_TTL_MS, blobLeaseMs),
 }) {
-  if (!token) throw new Error('startServer: token is required');
+  if (token === '') {
+    throw new Error('startServer: token is required');
+  }
   const trustMode = normalizeTrustBootstrap(trustBootstrap);
-  const ghWebhookSecret = String(webhookSecret || '').trim();
+  const ghWebhookSecret = webhookSecret.trim();
   const tokenKey = createHash('sha256').update(token).digest();
   const blobSessionCookie = createHmac('sha256', tokenKey).update('gr8r-blob-read-v1').digest('hex');
+  /** @param {unknown} candidate */
   const matchesToken = candidate =>
     typeof candidate === 'string' && candidate.length > 0 && timingSafeEqual(createHash('sha256').update(candidate).digest(), tokenKey);
+  /** @param {RequestLike} req */
+  const authorized = req => {
+    const m = /^Bearer (.+)$/.exec(headerString(req.headers.authorization));
+    return m !== null && matchesToken(m[1]);
+  };
+  /** @param {RequestLike} req */
   const hasValidBlobCookie = req => {
-    const raw = String(req.headers.cookie || '');
-    for (const part of raw.split(';')) {
+    for (const part of headerString(req.headers.cookie).split(';')) {
       const eq = part.indexOf('=');
-      if (eq < 0) continue;
-      const k = part.slice(0, eq).trim();
+      if (eq < 0) {
+        continue;
+      }
       const v = part.slice(eq + 1).trim();
-      if (k === 'gr8r_blob' && v.length === blobSessionCookie.length) {
+      if (part.slice(0, eq).trim() === 'gr8r_blob' && v.length === blobSessionCookie.length) {
         const a = Buffer.from(v);
         const b = Buffer.from(blobSessionCookie);
-        if (a.length === b.length && timingSafeEqual(a, b)) return true;
+        if (a.length === b.length && timingSafeEqual(a, b)) {
+          return true;
+        }
       }
     }
     return false;
   };
-  const DATA = dataFile || path.join(HERE, 'data', 'state.sqlite');
-  const BLOBS_DIR = path.join(path.dirname(DATA), 'blobs');
-  const DIST = path.resolve(distDir || path.join(HERE, '..', 'dist'));
-  const sqliteStore = new SqliteWorkspaceStore(DATA);
-  let store = sqliteStore.read();
-  const subscribers = new Set();
-  const deliveries = new Map();
-  const sweepTimers = new Set();
-  let closing;
-  let activeBackup;
 
+  const DATA = dataFile !== undefined && dataFile !== '' ? dataFile : path.join(HERE, 'data', 'state.sqlite');
+  const BLOBS_DIR = path.join(path.dirname(DATA), 'blobs');
+  const DIST = path.resolve(distDir !== undefined && distDir !== '' ? distDir : path.join(HERE, '..', 'dist'));
+  const sqliteStore = new SqliteWorkspaceStore(DATA);
+  /** @type {StoreSnapshot} */
+  let store = sqliteStore.read();
+  /** @type {Set<ServerResponse>} */
+  const subscribers = new Set();
+  /** @type {Map<string, number>} */
+  const deliveries = new Map();
+  /** @type {Promise<void> | undefined} */
+  let closing;
+  /** @type {ActiveBackup | undefined} */
+  let activeBackup;
+  const blobs = createBlobStore(BLOBS_DIR, { getData: () => store.state?.data, blobLeaseMs, blobDeleteGraceMs });
+
+  /** @param {string} file @returns {Promise<BackupHeaders>} */
   async function prepareBackup(file) {
     const rev = await sqliteStore.backupTo(file);
     const hash = createHash('sha256');
-    for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+    for await (const chunk of fs.createReadStream(file)) {
+      if (Buffer.isBuffer(chunk) || typeof chunk === 'string') {
+        hash.update(chunk);
+      }
+    }
     return {
       'content-type': 'application/vnd.sqlite3',
       'content-length': fs.statSync(file).size,
@@ -244,96 +543,13 @@ export function startServer({
     };
   }
 
-  const readBlobMeta = blobId => {
-    try {
-      const meta = JSON.parse(fs.readFileSync(path.join(BLOBS_DIR, `${blobId}.json`), 'utf8'));
-      meta.mime = safeMime(meta.mime);
-      return meta;
-    } catch {
-      return null;
-    }
-  };
-  const hasBlob = blobId => {
-    if (!/^[0-9a-f]{64}$/.test(String(blobId || '')) || !fs.existsSync(path.join(BLOBS_DIR, blobId))) return false;
-    const meta = readBlobMeta(blobId);
-    if (!meta?.deletedUntil) return true;
-    const now = Date.now();
-    const hasUploadLease = Array.isArray(meta.leases) && meta.leases.some(exp => exp > now);
-    return hasUploadLease || now < meta.deletedUntil;
-  };
-  const hasAttachableBlob = blobId => {
-    if (!hasBlob(blobId)) return false;
-    const meta = readBlobMeta(blobId);
-    if (!meta?.deletedUntil) return true;
-    const now = Date.now();
-    const hasUploadLease = Array.isArray(meta.leases) && meta.leases.some(exp => exp > now);
-    return hasUploadLease || blobRefCounts(store.state?.data).has(blobId);
-  };
-  const writeBlobMeta = (blobId, meta) => {
-    const dest = path.join(BLOBS_DIR, blobId);
-    if (!fs.existsSync(dest)) return;
-    const file = `${dest}.json`;
-    const existing = fs.lstatSync(file, { throwIfNoEntry: false });
-    const permissions = existing?.isFile() ? { finalMode: existing.mode & 0o777, preserveGid: existing.gid } : {};
-    writeFileAtomic(file, JSON.stringify(meta), { mode: 0o600, ...permissions });
-  };
-  const unlinkBlob = blobId => {
-    try {
-      fs.rmSync(path.join(BLOBS_DIR, blobId), { force: true });
-      fs.rmSync(path.join(BLOBS_DIR, `${blobId}.json`), { force: true });
-    } catch {
-      /* best-effort unreferenced blob cleanup */
-    }
-  };
-  const scheduleSweep = delayMs => {
-    const tm = setTimeout(
-      () => {
-        sweepTimers.delete(tm);
-        sweepPendingBlobs();
-      },
-      Math.max(1, delayMs) + 25,
-    );
-    tm.unref?.();
-    sweepTimers.add(tm);
-  };
-  function sweepPendingBlobs(now = Date.now(), { sweepAllUnreferenced = false, armTimers = false } = {}) {
-    if (!fs.existsSync(BLOBS_DIR)) return;
-    const refCounts = blobRefCounts(store.state?.data);
-    for (const file of fs.readdirSync(BLOBS_DIR, { withFileTypes: true })) {
-      if (!file.isFile()) continue;
-      const entry = file.name;
-      if (entry.endsWith('.tmp')) {
-        fs.rmSync(path.join(BLOBS_DIR, entry), { force: true });
-        continue;
-      }
-      if (!/^[0-9a-f]{64}$/.test(entry) || refCounts.has(entry)) continue;
-      const meta = readBlobMeta(entry);
-      let liveLeases = Array.isArray(meta?.leases) ? meta.leases.filter(exp => exp > now) : [];
-      const deletedUntil = typeof meta?.deletedUntil === 'number' && meta.deletedUntil > now ? meta.deletedUntil : 0;
-      let isPending = meta?.pending === true;
-      if (!meta) {
-        try {
-          const exp = fs.statSync(path.join(BLOBS_DIR, entry)).mtimeMs + blobLeaseMs;
-          isPending = true;
-          if (exp > now) liveLeases = [exp];
-        } catch {
-          continue;
-        }
-      }
-      const maxHold = Math.max(0, ...liveLeases, deletedUntil);
-      if (maxHold > now && !(sweepAllUnreferenced && liveLeases.length === 0)) {
-        if (armTimers) scheduleSweep(maxHold - now);
-        continue;
-      }
-      if (sweepAllUnreferenced || isPending) {
-        unlinkBlob(entry);
-      }
-    }
-  }
-  sweepPendingBlobs(Date.now(), { armTimers: true });
-
-  const broadcastRev = rev => {
-    const msg = `event: rev\ndata: ${JSON.stringify({ rev })}\n\n`;
+  /** @param {WorkspaceState} state @param {{ isFullSync?: boolean | undefined }} [opts] @returns {CommittedSnapshot} */
+  const commitState = (state, { isFullSync = false } = {}) => {
+    const prevCounts = blobRefCounts(store.state?.data);
+    const committed = sqliteStore.commit(state, store, { isFullSync });
+    store = committed;
+    blobs.reconcileCommit(prevCounts, state.data, Date.now(), isFullSync);
+    const msg = `event: rev\ndata: ${JSON.stringify({ rev: committed.rev })}\n\n`;
     for (const sub of subscribers) {
       try {
         sub.write(msg);
@@ -341,454 +557,561 @@ export function startServer({
         subscribers.delete(sub);
       }
     }
-  };
-  const commitState = (state, { isFullSync = false } = {}) => {
-    const prevCounts = blobRefCounts(store.state?.data);
-    store = sqliteStore.commit(state, store, { isFullSync });
-    const now = Date.now();
-    const nextCounts = blobRefCounts(state?.data);
-    for (const [bid, nextCount] of nextCounts) {
-      const prevCount = prevCounts.get(bid) || 0;
-      if (nextCount === prevCount) continue;
-      const meta = readBlobMeta(bid);
-      if (meta) {
-        const liveLeases = Array.isArray(meta.leases) ? meta.leases.filter(exp => exp > now) : [];
-        if (nextCount > prevCount) liveLeases.splice(0, nextCount - prevCount);
-        if (meta.pending !== false || meta.deletedUntil || !Array.isArray(meta.leases) || meta.leases.length !== liveLeases.length) {
-          writeBlobMeta(bid, { ...meta, pending: false, deletedUntil: 0, leases: liveLeases });
-        }
-      }
-    }
-    for (const [bid] of prevCounts) {
-      if (!nextCounts.has(bid)) {
-        const meta = readBlobMeta(bid);
-        const liveLeases = Array.isArray(meta?.leases) ? meta.leases.filter(exp => exp > now) : [];
-        if (liveLeases.length > 0 && meta) {
-          writeBlobMeta(bid, { ...meta, pending: true, deletedUntil: 0, leases: liveLeases });
-          scheduleSweep(Math.max(...liveLeases) - now);
-        } else if (blobDeleteGraceMs > 0) {
-          writeBlobMeta(bid, { ...(meta || {}), pending: true, deletedUntil: now + blobDeleteGraceMs, leases: [] });
-          scheduleSweep(blobDeleteGraceMs);
-        } else {
-          unlinkBlob(bid);
-        }
-      }
-    }
-    sweepPendingBlobs(now, { sweepAllUnreferenced: isFullSync });
-    broadcastRev(store.rev);
-    return store;
+    return committed;
   };
 
-  const authorized = req => {
-    const m = /^Bearer (.+)$/.exec(req.headers.authorization || '');
-    return !!m && matchesToken(m[1]);
-  };
+  /** @type {SendFn} */
   const send = (res, code, body, type = 'application/json', extra = {}) => {
     const buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+    let headers = extra;
     if (buf.length >= 1024 && /^(application\/json|text\/)/.test(type)) {
-      const encoding = responseEncoding(res.req.headers['accept-encoding']);
-      extra = { ...extra, vary: [extra.vary, 'Accept-Encoding'].filter(Boolean).join(', ') };
-      if (encoding) {
-        res.writeHead(code, { 'content-type': type, ...extra, 'content-encoding': encoding });
+      const encoding = responseEncoding(headerString(res.req.headers['accept-encoding']));
+      headers = { ...headers, vary: [headers.vary, 'Accept-Encoding'].filter(Boolean).join(', ') };
+      if (encoding !== undefined) {
+        res.writeHead(code, { 'content-type': type, ...headers, 'content-encoding': encoding });
         const compressor = encoding === 'br' ? createBrotliCompress({ params: { [constants.BROTLI_PARAM_QUALITY]: 4 } }) : createGzip();
-        pipeline(Readable.from([buf]), compressor, res, () => {});
+        pipeline(Readable.from([buf]), compressor, res, err => {
+          destroyOnStreamError(res, err);
+        });
         return;
       }
     }
-    res.writeHead(code, { 'content-type': type, 'content-length': buf.length, ...extra });
+    res.writeHead(code, { 'content-type': type, 'content-length': buf.length, ...headers });
     res.end(buf);
   };
+
+  /** @param {IncomingMessage} req @param {number} [limit] @returns {Promise<Buffer>} */
   const readRawBody = (req, limit = MAX_BODY) =>
     new Promise((resolve, reject) => {
       let n = 0;
       let overLimit = false;
       let settled = false;
       const hardCap = limit + 16 * 1024 * 1024;
+      /** @type {Buffer[]} */
       const chunks = [];
-      const failTooLarge = () => {
-        if (settled) return;
-        settled = true;
-        const err = new Error('body too large');
-        err.code = 'PAYLOAD_TOO_LARGE';
-        reject(err);
+      const cleanup = () => {
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
       };
-      req.on('data', c => {
-        n += c.length;
+      const failTooLarge = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        req.pause();
+        reject(Object.assign(new Error('body too large'), { code: 'PAYLOAD_TOO_LARGE' }));
+      };
+      /** @param {Buffer | string} chunk */
+      const onData = chunk => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        n += buf.length;
         if (n > limit) {
           if (!overLimit) {
             overLimit = true;
             chunks.length = 0;
           }
           if (n > hardCap) {
-            req.pause();
             failTooLarge();
           }
           return;
         }
-        chunks.push(c);
-      });
-      req.on('end', () => {
-        if (settled) return;
-        if (overLimit) {
-          failTooLarge();
-          return;
+        chunks.push(buf);
+      };
+      const onEnd = () => {
+        if (!settled) {
+          if (overLimit) {
+            failTooLarge();
+            return;
+          }
+          settled = true;
+          cleanup();
+          resolve(Buffer.concat(chunks));
         }
-        settled = true;
-        resolve(Buffer.concat(chunks));
-      });
-      req.on('error', err => {
-        if (settled) return;
-        settled = true;
-        reject(err);
-      });
+      };
+      /** @param {Error} err */
+      const onError = err => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      };
+      req.on('data', onData);
+      req.on('end', onEnd);
+      req.on('error', onError);
     });
+
+  /** @param {IncomingMessage} req @param {ServerResponse} res @param {string} message @returns {void} */
+  const sendPayloadTooLarge = (req, res, message) => {
+    const teardown = () => {
+      res.off('finish', teardown);
+      res.off('close', teardown);
+      req.removeAllListeners('data');
+      req.removeAllListeners('end');
+      req.removeAllListeners('error');
+      if (!req.complete) {
+        req.destroy();
+      }
+    };
+    res.once('finish', teardown);
+    res.once('close', teardown);
+    send(res, 413, { error: message }, 'application/json', { connection: 'close' });
+  };
+
+  /** @param {IncomingMessage} req @returns {Promise<string>} */
   const readBody = req => readRawBody(req).then(buf => buf.toString('utf8'));
+  /** @param {ServerResponse} res @returns {void} */
   const setBlobCookieHeader = res => {
     res.setHeader('set-cookie', `gr8r_blob=${blobSessionCookie}; Path=/api/blobs; Max-Age=2592000; HttpOnly; SameSite=Strict`);
   };
+  /** @param {IncomingMessage} req @param {ServerResponse} res @returns {Promise<{ ok: true; value: unknown } | { ok: false }>} */
+  const readJson = async (req, res, allowEmpty = false) => {
+    try {
+      const raw = await readBody(req);
+      return { ok: true, value: allowEmpty && raw.trim() === '' ? {} : parseJson(raw) };
+    } catch (err) {
+      if (isPayloadTooLarge(err)) {
+        sendPayloadTooLarge(req, res, `Body exceeds ${formatByteLimit(MAX_BODY)} limit`);
+      } else {
+        send(res, 400, { error: 'invalid body' });
+      }
+      return { ok: false };
+    }
+  };
 
-  async function api(req, res, url) {
-    /* On loopback and private Tailscale Serve routes, /api/config bootstraps
-       GR8R_TOKEN so browsers on the tailnet need no separate login. Public
-       tunnels, Funnel, non-tailnet proxies, or GR8R_TRUST_BOOTSTRAP=none
-       withhold the token until the caller presents GR8R_TOKEN explicitly. */
-    if (url.pathname === '/api/config') {
-      if (req.method !== 'GET') return send(res, 405, { error: 'method not allowed' });
-      const canBootstrap = authorized(req) || trustMode === 'always' || (trustMode === 'tailnet' && isTrustedPrivateRequest(req));
-      if (canBootstrap) setBlobCookieHeader(res);
-      return send(res, 200, { token: canBootstrap ? token : null, authRequired: !canBootstrap }, 'application/json', {
-        'cache-control': 'no-store',
-        vary: 'Authorization, Host, Tailscale-User-Login, X-Forwarded-For',
-      });
-    }
-    if (url.pathname === '/api/auth') {
-      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' });
-      let body;
-      try {
-        const raw = await readBody(req);
-        body = raw.trim() ? JSON.parse(raw) : {};
-      } catch {
-        return send(res, 400, { error: 'invalid body' });
-      }
-      const ok = authorized(req) || matchesToken(body?.token);
-      if (!ok) return send(res, 401, { error: 'unauthorized' }, 'application/json', { 'cache-control': 'no-store' });
-      setBlobCookieHeader(res);
-      return send(res, 200, { ok: true }, 'application/json', { 'cache-control': 'no-store' });
-    }
-    if (url.pathname.startsWith('/api/blobs/') && (req.method === 'GET' || req.method === 'HEAD')) {
-      const canRead = authorized(req) || hasValidBlobCookie(req) || trustMode === 'always' || (trustMode === 'tailnet' && isTrustedPrivateRequest(req));
-      if (!canRead) return send(res, 401, { error: 'unauthorized' });
-      const blobId = url.pathname.slice('/api/blobs/'.length).toLowerCase();
-      if (!/^[0-9a-f]{64}$/.test(blobId)) return send(res, 400, { error: 'invalid blob id' });
-      const blobPath = path.join(BLOBS_DIR, blobId);
-      if (!fs.existsSync(blobPath)) return send(res, 404, { error: 'blob not found' });
-      const meta = readBlobMeta(blobId) || {};
-      if (meta.deletedUntil) {
-        const now = Date.now();
-        const hasUploadLease = Array.isArray(meta.leases) && meta.leases.some(exp => exp > now);
-        if (!hasUploadLease && !blobRefCounts(store.state?.data).has(blobId)) {
-          return send(res, 404, { error: 'blob not found' });
-        }
-      }
-      const effectiveMime = safeMime(url.searchParams.get('mime')) || meta.mime || 'application/octet-stream';
-      const rawMime = String(effectiveMime).split(';')[0].trim().toLowerCase();
-      const forceDownload = url.searchParams.get('download') === '1' || !SAFE_INLINE_BLOB_MIMES.has(rawMime);
-      const effectiveName =
-        String(url.searchParams.get('name') || meta.name || blobId)
-          .replace(/[/\\\r\n]/g, '_')
-          .trim() || blobId;
-      const asciiName =
-        effectiveName
-          .normalize('NFKD')
-          .replace(/[^\x20-\x7e]/g, '_')
-          .replace(/["\\;]/g, '_')
-          .trim() || blobId;
-      const utf8Star = encodeURIComponent(effectiveName).replace(/['()*]/g, ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
-      const disposition =
-        asciiName === effectiveName
-          ? `${forceDownload ? 'attachment' : 'inline'}; filename="${asciiName}"`
-          : `${forceDownload ? 'attachment' : 'inline'}; filename="${asciiName}"; filename*=UTF-8''${utf8Star}`;
-      const headers = {
-        'content-type': effectiveMime,
-        'cache-control': 'private, max-age=31536000, immutable',
-        'x-content-type-options': 'nosniff',
-        'content-security-policy': "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox",
-        'content-disposition': disposition,
-      };
-      headers.etag = `"${blobId}"`;
-      if (matchesETag(req, headers.etag)) return res.writeHead(304, headers).end();
-      res.writeHead(200, { ...headers, 'content-length': fs.statSync(blobPath).size });
-      if (req.method === 'HEAD') return res.end();
-      pipeline(fs.createReadStream(blobPath), res, () => {});
+  /** @param {RequestLike} req @returns {boolean} */
+  const canReadBlob = req => authorized(req) || hasValidBlobCookie(req) || trustMode === 'always' || (trustMode === 'tailnet' && isTrustedPrivateRequest(req));
+  /** @param {IncomingMessage} req @param {ServerResponse} res @param {URL} url @returns {void} */
+  function handleBlobRead(req, res, url) {
+    if (!canReadBlob(req)) {
+      send(res, 401, { error: 'unauthorized' });
       return;
     }
-    if (url.pathname === '/api/webhooks/github') {
-      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' });
-      if (!ghWebhookSecret) return send(res, 503, { error: 'github webhook is not configured' });
-      const rawBuf = await readRawBody(req);
-      if (!verifyGitHubSignature(rawBuf, req.headers['x-hub-signature-256'], ghWebhookSecret)) {
-        return send(res, 401, { error: 'invalid signature' });
+    const blobId = url.pathname.slice('/api/blobs/'.length).toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(blobId)) {
+      send(res, 400, { error: 'invalid blob id' });
+      return;
+    }
+    const blobPath = path.join(BLOBS_DIR, blobId);
+    const meta = fs.existsSync(blobPath) ? blobs.readBlobMeta(blobId) : null;
+    if (!blobs.isReadableBlob(blobId, blobPath, meta)) {
+      send(res, 404, { error: 'blob not found' });
+      return;
+    }
+    const effectiveMime = resolveBlobMime(url, meta);
+    const forceDownload = url.searchParams.get('download') === '1' || !SAFE_INLINE_BLOB_MIMES.has((effectiveMime.split(';')[0] ?? '').trim().toLowerCase());
+    const etag = `"${blobId}"`;
+    const headers = {
+      'content-type': effectiveMime,
+      'cache-control': 'private, max-age=31536000, immutable',
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox",
+      'content-disposition': buildBlobDisposition(blobId, url, meta, forceDownload),
+      etag,
+    };
+    if (matchesETag(req, etag)) {
+      res.writeHead(304, headers).end();
+      return;
+    }
+    res.writeHead(200, { ...headers, 'content-length': fs.statSync(blobPath).size });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    pipeline(fs.createReadStream(blobPath), res, err => destroyOnStreamError(res, err));
+  }
+
+  /** @param {string} delivery @returns {void} */
+  function rememberDelivery(delivery) {
+    if (delivery === '') {
+      return;
+    }
+    deliveries.delete(delivery);
+    deliveries.set(delivery, Date.now() + DELIVERY_TTL_MS);
+    if (deliveries.size > MAX_DELIVERIES) {
+      const oldest = deliveries.keys().next().value;
+      if (oldest !== undefined) {
+        deliveries.delete(oldest);
       }
-      const event = String(req.headers['x-github-event'] || '').trim();
-      if (event === 'ping') return send(res, 200, { ok: true, event: 'ping' });
-      if (event !== 'pull_request') return send(res, 202, { accepted: false, event });
-      const delivery = req.headers['x-github-delivery']?.trim();
-      if (delivery && deliveries.get(delivery) > Date.now()) {
-        return send(res, 200, { ok: true, duplicate: true, changed: false, rev: store.rev, updated: [] });
+    }
+  }
+
+  /** @param {ServerResponse} res @param {Buffer} rawBuf @param {string} delivery @returns {void} */
+  function applyWebhookPr(res, rawBuf, delivery) {
+    /** @type {unknown} */
+    let payload;
+    try {
+      payload = parseJson(rawBuf.toString('utf8'));
+    } catch {
+      send(res, 400, { error: 'invalid body' });
+      return;
+    }
+    if (!store.state) {
+      send(res, 202, { accepted: false, reason: 'uninitialized', rev: store.rev });
+      return;
+    }
+    try {
+      const { state, result } = editWorkspace(store.state, draft => syncGitHubPullRequests(draft.data, [payload]));
+      const rev = result.changed ? commitState(state).rev : store.rev;
+      rememberDelivery(delivery);
+      send(res, 200, { ok: true, changed: result.changed, rev, updated: result.updatedTasks.map(taskFormatter(state.data)) });
+    } catch (err) {
+      if (err instanceof DomainError) {
+        send(res, err.status !== 0 ? err.status : 400, { error: err.message });
+        return;
       }
-      let payload;
+      throw err;
+    }
+  }
+
+  /** @param {IncomingMessage} req @param {ServerResponse} res @returns {Promise<void>} */
+  async function handleGitHubWebhook(req, res) {
+    if (req.method !== 'POST') {
+      send(res, 405, { error: 'method not allowed' });
+      return;
+    }
+    if (ghWebhookSecret === '') {
+      send(res, 503, { error: 'github webhook is not configured' });
+      return;
+    }
+    /** @type {Buffer} */
+    let rawBuf;
+    try {
+      rawBuf = await readRawBody(req);
+    } catch (err) {
+      if (isPayloadTooLarge(err)) {
+        sendPayloadTooLarge(req, res, `Body exceeds ${formatByteLimit(MAX_BODY)} limit`);
+        return;
+      }
+      throw err;
+    }
+    if (!verifyGitHubSignature(rawBuf, req.headers['x-hub-signature-256'], ghWebhookSecret)) {
+      send(res, 401, { error: 'invalid signature' });
+      return;
+    }
+    const event = headerString(req.headers['x-github-event']).trim();
+    if (event === 'ping' || event !== 'pull_request') {
+      send(res, event === 'ping' ? 200 : 202, event === 'ping' ? { ok: true, event: 'ping' } : { accepted: false, event });
+      return;
+    }
+    const delivery = headerString(req.headers['x-github-delivery']).trim();
+    if (delivery !== '' && (deliveries.get(delivery) ?? 0) > Date.now()) {
+      send(res, 200, { ok: true, duplicate: true, changed: false, rev: store.rev, updated: [] });
+      return;
+    }
+    applyWebhookPr(res, rawBuf, delivery);
+  }
+
+  /** @param {IncomingMessage} req @param {ServerResponse} res @param {URL} url @returns {Promise<void>} */
+  async function handleBlobUpload(req, res, url) {
+    /** @type {Buffer} */
+    let buf;
+    try {
+      buf = await readRawBody(req, maxBlobBytes);
+    } catch (err) {
+      if (isPayloadTooLarge(err)) {
+        sendPayloadTooLarge(req, res, `Blob exceeds ${formatByteLimit(maxBlobBytes)} limit`);
+        return;
+      }
+      throw err;
+    }
+    if (buf.length === 0) {
+      send(res, 400, { error: 'Empty blob upload' });
+      return;
+    }
+    const { name, mime } = resolveUploadNameAndMime(headerString(req.headers['x-file-name']), url.searchParams.get('name'), req.headers['content-type']);
+    const blobId = createHash('sha256').update(buf).digest('hex');
+    fs.mkdirSync(BLOBS_DIR, { recursive: true, mode: 0o700 });
+    const dest = path.join(BLOBS_DIR, blobId);
+    if (!fs.existsSync(dest)) {
+      writeFileAtomic(dest, buf, { mode: 0o600 });
+    }
+    const now = Date.now();
+    const prevMeta = blobs.readBlobMeta(blobId);
+    const liveLeases = Array.isArray(prevMeta?.leases) ? prevMeta.leases.filter(exp => exp > now) : [];
+    liveLeases.push(now + blobLeaseMs);
+    const pending = blobRefCounts(store.state?.data).has(blobId) ? false : prevMeta === null || prevMeta.pending !== false;
+    blobs.writeBlobMeta(blobId, {
+      name: prevMeta?.name !== undefined && prevMeta.name !== '' ? prevMeta.name : name,
+      mime: prevMeta !== null && prevMeta.mime !== '' ? prevMeta.mime : mime,
+      sizeBytes: buf.length,
+      pending,
+      deletedUntil: 0,
+      leases: liveLeases,
+    });
+    blobs.scheduleSweep(blobLeaseMs);
+    send(res, 201, { blobId, url: `/api/blobs/${blobId}?${new URLSearchParams({ name, mime }).toString()}`, name, mime, sizeBytes: buf.length });
+  }
+
+  /** @param {IncomingMessage} req @param {ServerResponse} res @returns {void} */
+  function handleEvents(req, res) {
+    if (closing !== undefined) {
+      send(res, 503, { error: 'server shutting down' }, 'application/json', { connection: 'close' });
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+    res.flushHeaders();
+    res.write(`event: rev\ndata: ${JSON.stringify({ rev: store.rev })}\n\n`);
+    subscribers.add(res);
+    const ping = setInterval(() => {
       try {
-        payload = JSON.parse(rawBuf.toString('utf8'));
+        res.write(': ping\n\n');
       } catch {
-        return send(res, 400, { error: 'invalid body' });
-      }
-      if (!store.state) return send(res, 202, { accepted: false, reason: 'uninitialized', rev: store.rev });
-      try {
-        const { state, result } = editWorkspace(store.state, draft => syncGitHubPullRequests(draft.data, [payload]));
-        const { changed, updatedTasks } = result;
-        const rev = changed ? commitState(state).rev : store.rev;
-        // Remember only successfully processed deliveries so GitHub can retry failures.
-        if (delivery) {
-          deliveries.delete(delivery);
-          deliveries.set(delivery, Date.now() + DELIVERY_TTL_MS);
-          if (deliveries.size > MAX_DELIVERIES) deliveries.delete(deliveries.keys().next().value);
-        }
-        return send(res, 200, {
-          ok: true,
-          changed,
-          rev,
-          updated: updatedTasks.map(taskFormatter(state.data)),
-        });
-      } catch (err) {
-        if (err instanceof DomainError) return send(res, err.status || 400, { error: err.message });
-        throw err;
-      }
-    }
-    if (!authorized(req)) return send(res, 401, { error: 'unauthorized' });
-    setBlobCookieHeader(res);
-    if (url.pathname === '/api/blobs' && req.method === 'POST') {
-      let buf;
-      try {
-        buf = await readRawBody(req, maxBlobBytes);
-      } catch (err) {
-        if (err?.code === 'PAYLOAD_TOO_LARGE') {
-          res.once('finish', () => {
-            if (!req.complete) req.destroy();
-          });
-          const limit = maxBlobBytes % (1024 * 1024) === 0 ? `${maxBlobBytes / (1024 * 1024)} MB` : `${maxBlobBytes} bytes`;
-          return send(res, 413, { error: `Blob exceeds ${limit} limit` }, 'application/json', { connection: 'close' });
-        }
-        throw err;
-      }
-      if (!buf.length) return send(res, 400, { error: 'Empty blob upload' });
-      let rawName = '';
-      const hdrName = req.headers['x-file-name'];
-      if (hdrName) {
-        try {
-          rawName = decodeURIComponent(Array.isArray(hdrName) ? hdrName[0] : hdrName);
-        } catch {
-          rawName = String(Array.isArray(hdrName) ? hdrName[0] : hdrName);
-        }
-      }
-      const name = (rawName || url.searchParams.get('name') || 'attachment.bin').replace(/[/\\]/g, '_').trim();
-      const hdrType = safeMime(req.headers['content-type']);
-      const extMime = EXT_BLOB_MIMES[path.extname(name).toLowerCase()];
-      const mime = !hdrType || hdrType === 'application/octet-stream' ? extMime || 'application/octet-stream' : hdrType;
-      const blobId = createHash('sha256').update(buf).digest('hex');
-      fs.mkdirSync(BLOBS_DIR, { recursive: true, mode: 0o700 });
-      const dest = path.join(BLOBS_DIR, blobId);
-      if (!fs.existsSync(dest)) writeFileAtomic(dest, buf, { mode: 0o600 });
-      const now = Date.now();
-      const refCounts = blobRefCounts(store.state?.data);
-      const prevMeta = readBlobMeta(blobId);
-      const liveLeases = Array.isArray(prevMeta?.leases) ? prevMeta.leases.filter(exp => exp > now) : [];
-      liveLeases.push(now + blobLeaseMs);
-      const pending = refCounts.has(blobId) ? false : prevMeta ? prevMeta.pending !== false : true;
-      writeBlobMeta(blobId, {
-        name: prevMeta?.name || name,
-        mime: prevMeta?.mime || mime,
-        sizeBytes: buf.length,
-        pending,
-        deletedUntil: 0,
-        leases: liveLeases,
-      });
-      scheduleSweep(blobLeaseMs);
-      const qp = new URLSearchParams({ name, mime });
-      return send(res, 201, {
-        blobId,
-        url: `/api/blobs/${blobId}?${qp.toString()}`,
-        name,
-        mime,
-        sizeBytes: buf.length,
-      });
-    }
-    if (url.pathname === '/api/events' && req.method === 'GET') {
-      if (closing) return send(res, 503, { error: 'server shutting down' }, 'application/json', { connection: 'close' });
-      res.writeHead(200, {
-        'content-type': 'text/event-stream; charset=utf-8',
-        'cache-control': 'no-cache, no-transform',
-        connection: 'keep-alive',
-        'x-accel-buffering': 'no',
-      });
-      res.flushHeaders?.();
-      res.write(`event: rev\ndata: ${JSON.stringify({ rev: store.rev })}\n\n`);
-      subscribers.add(res);
-      const ping = setInterval(() => {
-        try {
-          res.write(': ping\n\n');
-        } catch {
-          clearInterval(ping);
-          subscribers.delete(res);
-        }
-      }, 25000);
-      ping.unref();
-      req.on('close', () => {
         clearInterval(ping);
         subscribers.delete(res);
+      }
+    }, 25000);
+    ping.unref();
+    req.on('close', () => {
+      clearInterval(ping);
+      subscribers.delete(res);
+    });
+  }
+
+  /** @param {ServerResponse} res @returns {Promise<void>} */
+  async function handleBackup(res) {
+    if (activeBackup?.rev !== store.rev) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-backup-'));
+      const file = path.join(dir, 'state.sqlite');
+      activeBackup = { rev: store.rev, dir, file, headers: prepareBackup(file), readers: 0 };
+    }
+    const snapshot = activeBackup;
+    snapshot.readers++;
+    try {
+      const headers = await snapshot.headers;
+      if (res.destroyed) {
+        return;
+      }
+      res.writeHead(200, headers);
+      await new Promise(resolve => {
+        pipeline(fs.createReadStream(snapshot.file), res, err => {
+          destroyOnStreamError(res, err);
+          resolve(null);
+        });
       });
+    } finally {
+      if (--snapshot.readers === 0) {
+        if (activeBackup === snapshot) {
+          activeBackup = undefined;
+        }
+        await fs.promises.rm(snapshot.dir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  /** @param {IncomingMessage} req @param {ServerResponse} res @returns {Promise<void>} */
+  async function handleSync(req, res) {
+    const parsed = await readJson(req, res);
+    if (!parsed.ok) {
       return;
     }
-    if (url.pathname === '/api/state' && req.method === 'GET') {
+    const body = parsed.value;
+    if (!isRecord(body)) {
+      send(res, 400, { error: 'invalid state' });
+      return;
+    }
+    const { baseRev, state } = body;
+    if (typeof baseRev !== 'number' || !Number.isSafeInteger(baseRev) || baseRev < 0 || !isValidSyncState(state)) {
+      send(res, 400, { error: 'invalid state' });
+      return;
+    }
+    if (baseRev !== store.rev) {
+      send(res, 409, store);
+      return;
+    }
+    const { changed: blobSanitized, droppedFiles } = sanitizeStateBlobs(state.data, blobRefCounts(store.state?.data), blobs.hasBlob);
+    const committed = commitState(state, { isFullSync: true });
+    send(res, 200, {
+      rev: committed.rev,
+      ...(blobSanitized ? { merged: true, state: committed.state } : {}),
+      ...(droppedFiles.length > 0 ? { droppedFiles } : {}),
+    });
+  }
+
+  /** @type {Readonly<Record<string, (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<void> | void>>} */
+  const authRoutes = {
+    'POST /api/blobs': handleBlobUpload,
+    'GET /api/events': handleEvents,
+    'GET /api/state': (req, res, url) => {
       const lite = url.searchParams.get('lite') === '1';
       const etag = `"rev-${store.rev}${lite ? '-lite' : ''}"`;
       const headers = { etag, 'cache-control': 'private, no-cache' };
-      if (matchesETag(req, etag)) return res.writeHead(304, { ...headers, vary: 'Accept-Encoding' }).end();
-      return send(res, 200, lite ? { rev: store.rev, lite: true, state: liteState(store.state) } : store, 'application/json', headers);
-    }
-    if (url.pathname === '/api/changes' && req.method === 'GET') {
+      if (matchesETag(req, etag)) {
+        res.writeHead(304, { ...headers, vary: 'Accept-Encoding' }).end();
+        return;
+      }
+      send(res, 200, lite ? { rev: store.rev, lite: true, state: liteState(store.state) } : store, 'application/json', headers);
+    },
+    'GET /api/changes': (_req, res, url) => {
       const raw = url.searchParams.get('since');
-      const since = raw !== null && /^\d+$/.test(raw) ? Number(raw) : NaN;
-      const rev = store.rev;
-      if (since === rev) return send(res, 200, { rev, noop: true });
-      return send(res, 200, Number.isSafeInteger(since) ? sqliteStore.changes(since, rev) : { rev, reset: true });
-    }
-    if (url.pathname === '/api/status' && req.method === 'GET') {
-      return send(res, 200, {
-        rev: store.rev,
-        initialized: !!store.state,
-        storage: 'sqlite',
-        blobIds: [...blobRefCounts(store.state?.data).keys()].sort(),
-      });
-    }
-    if (url.pathname === '/api/backup/sqlite' && req.method === 'GET') {
-      // Share the snapshot and its digest, but stream independently to each reader.
-      if (activeBackup?.rev !== store.rev) {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-backup-'));
-        const file = path.join(dir, 'state.sqlite');
-        activeBackup = { rev: store.rev, dir, file, headers: prepareBackup(file), readers: 0 };
+      const since = raw !== null && /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+      if (since === store.rev) {
+        send(res, 200, { rev: store.rev, noop: true });
+        return;
       }
-      const snapshot = activeBackup;
-      snapshot.readers++;
-      try {
-        const headers = await snapshot.headers;
-        if (res.destroyed) return;
-        res.writeHead(200, headers);
-        await new Promise(resolve => pipeline(fs.createReadStream(snapshot.file), res, resolve));
-      } finally {
-        if (--snapshot.readers === 0) {
-          if (activeBackup === snapshot) activeBackup = undefined;
-          await fs.promises.rm(snapshot.dir, { recursive: true, force: true });
-        }
-      }
+      send(res, 200, Number.isSafeInteger(since) ? sqliteStore.changes(since, store.rev) : { rev: store.rev, reset: true });
+    },
+    'GET /api/status': (_req, res) => {
+      send(res, 200, { rev: store.rev, initialized: store.state !== null, storage: 'sqlite', blobIds: [...blobRefCounts(store.state?.data).keys()].sort() });
+    },
+    'GET /api/backup/sqlite': (_req, res) => handleBackup(res),
+    'POST /api/sync': handleSync,
+  };
+
+  /** @param {IncomingMessage} req @param {ServerResponse} res @returns {void} */
+  function handleConfig(req, res) {
+    if (req.method !== 'GET') {
+      send(res, 405, { error: 'method not allowed' });
       return;
     }
-    if (url.pathname === '/api/sync' && req.method === 'POST') {
-      let body;
-      try {
-        body = JSON.parse(await readBody(req));
-      } catch {
-        return send(res, 400, { error: 'invalid body' });
-      }
-      const { baseRev, state } = body || {};
-      if (
-        typeof baseRev !== 'number' ||
-        !state ||
-        !state.data ||
-        typeof state.data !== 'object' ||
-        !Array.isArray(state.data.tasks) ||
-        WORKSPACE_TABLES.some(table => {
-          const rows = state.data[table];
-          return rows !== undefined && (!Array.isArray(rows) || !rows.every(validSyncRow));
-        })
-      ) {
-        return send(res, 400, { error: 'invalid state' });
-      }
-      if (baseRev !== store.rev) return send(res, 409, store);
-      const prevCounts = blobRefCounts(store.state?.data);
-      // JSON.parse already gave this request an isolated snapshot.
-      const { changed: blobSanitized, droppedFiles } = sanitizeStateBlobs(state.data, prevCounts, hasBlob);
-      commitState(state, { isFullSync: true });
-      return send(res, 200, {
-        rev: store.rev,
-        ...(blobSanitized ? { merged: true, state: store.state } : {}),
-        ...(droppedFiles.length ? { droppedFiles } : {}),
-      });
+    const canBootstrap = authorized(req) || trustMode === 'always' || (trustMode === 'tailnet' && isTrustedPrivateRequest(req));
+    if (canBootstrap) {
+      setBlobCookieHeader(res);
     }
-    return handleDomainApi({
+    send(res, 200, { token: canBootstrap ? token : null, authRequired: !canBootstrap }, 'application/json', {
+      'cache-control': 'no-store',
+      vary: 'Authorization, Host, Tailscale-User-Login, X-Forwarded-For',
+    });
+  }
+
+  /** @param {IncomingMessage} req @param {ServerResponse} res @returns {Promise<void>} */
+  async function handleAuth(req, res) {
+    if (req.method !== 'POST') {
+      send(res, 405, { error: 'method not allowed' });
+      return;
+    }
+    const parsed = await readJson(req, res, true);
+    if (!parsed.ok) {
+      return;
+    }
+    if (!authorized(req) && !matchesToken(isRecord(parsed.value) ? parsed.value.token : undefined)) {
+      send(res, 401, { error: 'unauthorized' }, 'application/json', { 'cache-control': 'no-store' });
+      return;
+    }
+    setBlobCookieHeader(res);
+    send(res, 200, { ok: true }, 'application/json', { 'cache-control': 'no-store' });
+  }
+
+  /** @param {IncomingMessage} req @param {ServerResponse} res @param {URL} url @returns {Promise<void>} */
+  async function api(req, res, url) {
+    if (url.pathname === '/api/config') {
+      handleConfig(req, res);
+      return;
+    }
+    if (url.pathname === '/api/auth') {
+      await handleAuth(req, res);
+      return;
+    }
+    if (url.pathname.startsWith('/api/blobs/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      handleBlobRead(req, res, url);
+      return;
+    }
+    if (url.pathname === '/api/webhooks/github') {
+      await handleGitHubWebhook(req, res);
+      return;
+    }
+    if (!authorized(req)) {
+      send(res, 401, { error: 'unauthorized' });
+      return;
+    }
+    setBlobCookieHeader(res);
+    const handler = authRoutes[`${req.method ?? ''} ${url.pathname}`];
+    if (handler) {
+      await handler(req, res, url);
+      return;
+    }
+    await handleDomainApi({
       req,
       res,
       url,
       getStore: () => store,
       inboxRev: sqliteStore.inboxRev,
-      changesSince: since => sqliteStore.changes(since, store.rev),
+      changesSince: (/** @type {number} */ since) => sqliteStore.changes(since, store.rev),
       commitState,
       readBody,
       send,
-      hasBlob,
-      hasAttachableBlob,
+      hasBlob: blobs.hasBlob,
+      hasAttachableBlob: blobs.hasAttachableBlob,
     });
   }
 
+  /** @param {ServerResponse} res @param {URL} url @returns {void} */
   function serveStatic(res, url) {
     const p = path.join(DIST, decodeURIComponent(url.pathname));
-    if (p !== DIST && !p.startsWith(DIST + path.sep)) return send(res, 403, { error: 'forbidden' });
+    if (p !== DIST && !p.startsWith(DIST + path.sep)) {
+      send(res, 403, { error: 'forbidden' });
+      return;
+    }
     if (fs.existsSync(p) && fs.statSync(p).isFile()) {
-      return send(res, 200, fs.readFileSync(p), MIME[path.extname(p)] || 'application/octet-stream', {
+      send(res, 200, fs.readFileSync(p), MIME[path.extname(p)] ?? 'application/octet-stream', {
         'cache-control': url.pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-store',
       });
+      return;
     }
-    /* every route is hash-based, so anything unknown falls back to the app */
     const index = path.join(DIST, 'index.html');
-    if (fs.existsSync(index)) return send(res, 200, fs.readFileSync(index), 'text/html; charset=utf-8');
+    if (fs.existsSync(index)) {
+      send(res, 200, fs.readFileSync(index), 'text/html; charset=utf-8');
+      return;
+    }
     send(res, 404, { error: 'no app build' });
   }
 
   const server = createServer((req, res) => {
     res.once('finish', () => {
-      if (closing) server.closeIdleConnections();
+      if (closing !== undefined) {
+        server.closeIdleConnections();
+      }
     });
     try {
-      const url = new URL(req.url, 'http://localhost');
+      const url = new URL(req.url ?? '/', 'http://localhost');
       if (url.pathname.startsWith('/api/')) {
-        api(req, res, url).catch(e => {
-          console.error(e);
-          if (!res.headersSent && !res.destroyed) send(res, 500, { error: 'internal' });
+        api(req, res, url).catch((/** @type {unknown} */ err) => {
+          console.error(err);
+          if (isPayloadTooLarge(err) && !res.headersSent && !res.destroyed) {
+            sendPayloadTooLarge(req, res, `Body exceeds ${formatByteLimit(MAX_BODY)} limit`);
+          } else if (!res.headersSent && !res.destroyed) {
+            send(res, 500, { error: 'internal' });
+          } else if (!res.destroyed) {
+            res.destroy(err instanceof Error ? err : undefined);
+          }
         });
         return;
       }
-      if (req.method !== 'GET') return send(res, 405, { error: 'method not allowed' });
+      if (req.method !== 'GET') {
+        send(res, 405, { error: 'method not allowed' });
+        return;
+      }
       serveStatic(res, url);
     } catch {
-      /* a malformed request target or undecodable path must never take the server down */
-      if (!res.headersSent && !res.destroyed) send(res, 400, { error: 'bad request' });
+      if (!res.headersSent && !res.destroyed) {
+        send(res, 400, { error: 'bad request' });
+      }
     }
   });
 
   function dispose() {
-    for (const tm of sweepTimers) clearTimeout(tm);
-    sweepTimers.clear();
+    blobs.dispose();
     sqliteStore.close();
   }
 
+  /** @returns {Promise<void>} */
   function close() {
     closing ??= new Promise(done => {
-      for (const sub of subscribers) sub.end();
+      for (const sub of subscribers) {
+        sub.end();
+      }
       subscribers.clear();
-      // Leave time for SQLite to close before Docker's default 10-second stop deadline.
       const forceClose = setTimeout(() => server.closeAllConnections(), 5000);
       server.close(() => {
         clearTimeout(forceClose);
-        done();
+        done(null);
       });
     }).then(dispose);
     return closing;
@@ -798,30 +1121,36 @@ export function startServer({
     server.once('error', reject);
     server.listen(port, host, () => {
       server.off('error', reject);
-      resolve({ server, port: server.address().port, dataFile: DATA, distDir: DIST, close });
+      const addr = server.address();
+      resolve({ server, port: typeof addr === 'object' && addr !== null ? addr.port : port, dataFile: DATA, distDir: DIST, close });
     });
-  }).catch(err => {
+  }).catch((/** @type {unknown} */ err) => {
     dispose();
     throw err;
   });
 }
 
 /* CLI entry */
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (!process.env.GR8R_TOKEN) {
+const entryPath = process.argv[1];
+if (entryPath !== undefined && entryPath !== '' && import.meta.url === pathToFileURL(entryPath).href) {
+  const envToken = process.env.GR8R_TOKEN;
+  if (envToken === undefined || envToken === '') {
     console.error('gr8r-server: GR8R_TOKEN is required (the sync bearer token).');
     process.exit(1);
   }
-  // Remember signals during startup and close only once, even if more arrive during the drain.
+  const envHost = process.env.HOST;
+  const envPort = process.env.PORT;
+  const envData = process.env.GR8R_DATA;
+  const envDist = process.env.DIST;
   const { promise: shutdown, resolve: stop } = Promise.withResolvers();
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
   const { port, dataFile, distDir, close } = await startServer({
-    port: +(process.env.PORT || 4180),
-    host: process.env.HOST || '127.0.0.1',
-    token: process.env.GR8R_TOKEN,
-    dataFile: process.env.GR8R_DATA,
-    distDir: process.env.DIST,
+    port: envPort !== undefined && envPort !== '' ? Number(envPort) : 4180,
+    host: envHost !== undefined && envHost !== '' ? envHost : '127.0.0.1',
+    token: envToken,
+    dataFile: envData !== undefined && envData !== '' ? envData : undefined,
+    distDir: envDist !== undefined && envDist !== '' ? envDist : undefined,
   });
   console.log(`gr8r-server: http://localhost:${port} (state in ${dataFile}, app in ${distDir})`);
   await shutdown;

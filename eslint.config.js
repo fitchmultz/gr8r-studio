@@ -2,7 +2,7 @@ import js from '@eslint/js';
 import { createNodeResolver, importX } from 'eslint-plugin-import-x';
 import globals from 'globals';
 
-const SHARED_CORE = ['src/core/constants.js', 'src/core/dates.js', 'src/core/markdown.js', 'src/core/domain.js', 'src/data/**/*.js'];
+const SHARED_CORE = ['src/core/constants.js', 'src/core/dates.js', 'src/core/markdown.js', 'src/core/domain.js', 'src/core/domain/**/*.js', 'src/data/**/*.js'];
 const SHARED_CORE_MESSAGE = 'SHARED_CORE runs in both Node and the browser; keep it pure and DOM-free.';
 
 export default [
@@ -30,7 +30,7 @@ export default [
             {
               target: SHARED_CORE,
               from: './',
-              except: ['src/core/constants.js', 'src/core/dates.js', 'src/core/markdown.js', 'src/core/domain.js', 'src/data'],
+              except: ['src/core/constants.js', 'src/core/dates.js', 'src/core/markdown.js', 'src/core/domain.js', 'src/core/domain', 'src/data'],
               message: SHARED_CORE_MESSAGE,
             },
           ],
