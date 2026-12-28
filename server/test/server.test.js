@@ -2073,3 +2073,104 @@ test('SqliteWorkspaceStore diffs plain-object metadata keys into compact metaPat
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('POST /api/sync validates baseRev, workspace collections, prefs, views, and collapsed strictly', async t => {
+  const { base } = await withServer(t);
+  const postSync = body => fetch(base + '/api/sync', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const seed = createDefaultState();
+  assert.equal((await postSync({ baseRev: 0, state: seed })).status, 200);
+  const before = await (await fetch(base + '/api/state', { headers: auth })).json();
+  for (const baseRev of [-1, 1.5, '1', null]) {
+    assert.equal((await postSync({ baseRev, state: seed })).status, 400);
+  }
+  const invalidStates = [
+    null,
+    [],
+    { ...seed, prefs: [] },
+    { ...seed, prefs: 'bad' },
+    { ...seed, views: [] },
+    { ...seed, views: { v1: 'bad' } },
+    { ...seed, views: JSON.parse('{"__proto__":{}}') },
+    { ...seed, collapsed: 'yes' },
+    { ...seed, data: { ...seed.data, members: [null] } },
+    { ...seed, data: { ...seed.data, labels: [{ id: 123 }] } },
+    { ...seed, data: { ...seed.data, projOrder: [42] } },
+    {
+      ...seed,
+      data: {
+        ...seed.data,
+        tasks: [
+          { id: 'dup', title: 'a' },
+          { id: 'dup', title: 'b' },
+        ],
+      },
+    },
+  ];
+  for (const bad of invalidStates) {
+    assert.equal((await postSync({ baseRev: before.rev, state: bad })).status, 400);
+  }
+  assert.deepEqual(await (await fetch(base + '/api/state', { headers: auth })).json(), before);
+});
+
+test('oversized JSON requests return 413 cleanly on /api/sync, /api/webhooks/github, and /api/auth', async t => {
+  const { base } = await withServer(t, { webhookSecret: 'whsec_test' });
+  const big = Buffer.alloc(10 * 1024 * 1024 + 1, 0x61);
+  for (const endpoint of ['/api/sync', '/api/webhooks/github', '/api/auth']) {
+    const res = await fetch(base + endpoint, {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: big,
+    });
+    assert.equal(res.status, 413, endpoint);
+    const body = await res.json();
+    assert.match(body.error, /10 MB/);
+  }
+});
+
+test('batch POST /api/tasks rejects non-object elements with 400', async t => {
+  const { base } = await withServer(t);
+  await fetch(base + '/api/projects', {
+    method: 'POST',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Batch', key: 'BAT' }),
+  });
+  for (const item of [null, 'bad', 42, []]) {
+    const res = await fetch(base + '/api/tasks', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ project: 'BAT', tasks: [item] }),
+    });
+    assert.equal(res.status, 400);
+  }
+});
+
+test('applyDeltas validates delta arrays, skips malformed upserts, and guards unsafe top-level keys', () => {
+  const baseState = createDefaultState();
+  assert.throws(() => applyDeltas(baseState, 'not-an-array'), TypeError);
+  const next = applyDeltas(baseState, [
+    null,
+    'invalid',
+    {
+      upserts: { tasks: [null, 'bad', {}, { id: 't_ok', title: 'Valid' }] },
+      positions: {
+        tasks: [
+          ['t_ok', -1],
+          ['t_ok', 999],
+          ['missing', 0],
+          ['t_ok', 0],
+          ['t_ok', 1],
+          ['bad_dup', 0],
+        ],
+      },
+      metaChanged: JSON.parse('{"data.__proto__":{"polluted":true},"state.constructor":{"polluted":true},"state.data":null}'),
+      metaPatched: JSON.parse('{"data.prototype":{"set":{"polluted":true}}}'),
+      metaDeleted: ['data.__proto__', 'state.constructor', 'state.data'],
+      liteFeeds: { counts: JSON.parse('{"__proto__":{"polluted":true},"activityTotal":5}') },
+    },
+  ]);
+  assert.equal({}.polluted, undefined);
+  assert.ok(next.data && typeof next.data === 'object');
+  assert.equal(next.data.tasks[0].id, 't_ok');
+  assert.ok(next.data.tasks.every(row => row && typeof row.id === 'string'));
+  assert.equal(Object.hasOwn(next.data, 'activityTotal'), false);
+});

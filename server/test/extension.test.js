@@ -18,7 +18,15 @@ const execFileAsync = promisify(execFile);
 function register(search = {}, appendEntry) {
   const tools = [];
   const commands = new Map();
-  const events = new EventEmitter();
+  const emitter = new EventEmitter();
+  const events = {
+    emit: (channel, data) => emitter.emit(channel, data),
+    on: (channel, handler) => {
+      emitter.on(channel, handler);
+      return () => emitter.off(channel, handler);
+    },
+    listenerCount: channel => emitter.listenerCount(channel),
+  };
   const hooks = new Map();
   const emit = async (name, ...args) => {
     for (const listener of hooks.get(name) ?? []) await listener(...args);
@@ -1049,6 +1057,7 @@ test('bash recovery matches real CLI receipts, nested codemode results and JSON 
   await restarted.emit('session_start', {}, ctx);
   await expect(/AA-202.*\nAA-201/, {}, restarted.events);
   await restarted.emit('session_shutdown');
+  assert.equal(restarted.events.listenerCount('pi-posthorse:recovery-evidence'), 0);
   await cli(['task', 'release', 'AA-201']);
   await cli(['task', 'delete', 'AA-202', '--yes', '--json']);
   assert.equal(evidence(), '');

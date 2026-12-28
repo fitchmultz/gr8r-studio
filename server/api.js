@@ -696,14 +696,17 @@ export async function handleDomainApi({ req, res, url, getStore, inboxRev, chang
           const agent = resolveRequestAgent(req, body);
           if (Array.isArray(body.tasks)) {
             if (!body.tasks.length) throw new DomainError('tasks array cannot be empty');
-            const created = body.tasks.map(item =>
-              createTask(data, mapApiTaskInput({ ...(body.project ? { project: body.project } : {}), ...item }, { mode: 'create' }), {
+            const created = body.tasks.map((item, idx) => {
+              if (!item || typeof item !== 'object' || Array.isArray(item)) {
+                throw new DomainError(`tasks[${idx}] must be an object`, 400);
+              }
+              return createTask(data, mapApiTaskInput({ ...(body.project ? { project: body.project } : {}), ...item }, { mode: 'create' }), {
                 by,
                 agent,
                 needsOwner: !!(item.needsOwner ?? body.needsOwner),
                 sessionId: item.sessionId ?? body.sessionId,
-              }),
-            );
+              });
+            });
             return { tasks: created.map(taskFormatter(data)) };
           }
           const t = createTask(data, mapApiTaskInput(body, { mode: 'create' }), {

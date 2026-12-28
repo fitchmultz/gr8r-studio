@@ -5,6 +5,7 @@ import { seed } from '../data/seed.js';
 import { readCache, writeCache } from './idb.js';
 import {
   DEFAULT_PREFS,
+  UNSAFE_OBJECT_IDS,
   applyWorkspacePatch,
   childrenOfTask,
   diffWorkspacePatch,
@@ -160,7 +161,15 @@ function persist() {
     ...(backfilledFeeds.size ? { backfilledFeeds: [...backfilledFeeds] } : {}),
     ...(pendingSave && syncedBase ? { base: syncedBase } : {}),
     ...(pendingSave && !syncedBase && editBase ? { editBase } : {}),
-  }).catch(() => {});
+  }).then(
+    ok => {
+      S.ui.persistError = ok ? '' : 'Offline cache storage is unavailable.';
+    },
+    err => {
+      S.ui.persistError = err instanceof Error ? err.message : String(err);
+      console.error('Failed to persist workspace cache:', err);
+    },
+  );
 }
 /* Only acknowledge the exact snapshot that was pushed. A newer save remains
    pending, and its contents must not be overwritten by an older response. */
@@ -189,23 +198,63 @@ export function clearSyncedBase() {
   persist();
 }
 
+function isValidDeltaRow(row) {
+  return !!row && typeof row === 'object' && !Array.isArray(row) && typeof row.id === 'string' && row.id.length > 0;
+}
+
+function isValidDeltaPosition(entry) {
+  return Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && typeof entry[1] === 'number' && Number.isInteger(entry[1]);
+}
+
+function isSafeDeltaKey(key) {
+  return typeof key === 'string' && key.length > 0 && !UNSAFE_OBJECT_IDS.has(key);
+}
+
+function resolveDeltaMetaTarget(next, key) {
+  if (typeof key !== 'string') return null;
+  if (key.startsWith('data.')) {
+    const field = key.slice(5);
+    return isSafeDeltaKey(field) ? { target: next.data, field } : null;
+  }
+  if (key.startsWith('state.')) {
+    const field = key.slice(6);
+    return isSafeDeltaKey(field) && field !== 'data' ? { target: next, field } : null;
+  }
+  return null;
+}
+
 // Lite caches use feed-window changes, including backfills from older history.
 export function applyDeltas(state, deltas) {
+  if (!state || typeof state !== 'object' || !state.data || typeof state.data !== 'object') return state;
+  if (!Array.isArray(deltas)) throw new TypeError('Invalid sync deltas: expected an array.');
   const next = { ...state, data: { ...state.data } };
-  const lite = 'activityTotal' in next.data;
+  const lite = Object.hasOwn(next.data, 'activityTotal');
   for (const delta of deltas) {
-    const tables = new Set([...Object.keys(delta.upserts || {}), ...Object.keys(delta.deletes || {}), ...Object.keys(delta.positions || {})]);
+    if (!delta || typeof delta !== 'object' || Array.isArray(delta)) continue;
+    const upserts = delta.upserts && typeof delta.upserts === 'object' && !Array.isArray(delta.upserts) ? delta.upserts : {};
+    const deletes = delta.deletes && typeof delta.deletes === 'object' && !Array.isArray(delta.deletes) ? delta.deletes : {};
+    const positions = delta.positions && typeof delta.positions === 'object' && !Array.isArray(delta.positions) ? delta.positions : {};
+    const tables = new Set([...Object.keys(upserts), ...Object.keys(deletes), ...Object.keys(positions)].filter(isSafeDeltaKey));
     for (const key of tables) {
+      const existing = Object.hasOwn(next.data, key) && Array.isArray(next.data[key]) ? next.data[key] : [];
       const isFeed = key === 'activity' || key === 'notifs';
       const windowLimit = key === 'notifs' ? 400 : 200;
-      const backfilled = isFeed && (backfilledFeeds.has(key) || (next.data[key] || []).length > windowLimit);
+      const backfilled = isFeed && (backfilledFeeds.has(key) || existing.length > windowLimit);
       if (lite && delta.liteFeeds && isFeed && backfilled) {
-        const rows = new Map((next.data[key] || []).map(row => [row.id, row]));
-        const tailAt = (next.data[key] || []).at(-1)?.at ?? Infinity;
-        for (const id of delta.deletes?.[key] || []) rows.delete(id);
-        const inserted = new Map((delta.positions?.[key] || []).map(([id, index]) => [id, index]));
-        const liteInserted = new Set((delta.liteFeeds.positions?.[key] || []).map(([id]) => id));
-        for (const row of delta.upserts?.[key] || []) {
+        const rows = new Map(existing.map(row => [row.id, row]));
+        const tailAt = existing.at(-1)?.at ?? Infinity;
+        const delIds = Object.hasOwn(deletes, key) && Array.isArray(deletes[key]) ? deletes[key] : [];
+        for (const id of delIds) rows.delete(id);
+        const posList = Object.hasOwn(positions, key) && Array.isArray(positions[key]) ? positions[key].filter(isValidDeltaPosition) : [];
+        const inserted = new Map(posList.map(([id, index]) => [id, index]));
+        const litePos =
+          delta.liteFeeds.positions && Object.hasOwn(delta.liteFeeds.positions, key) && Array.isArray(delta.liteFeeds.positions[key])
+            ? delta.liteFeeds.positions[key].filter(isValidDeltaPosition)
+            : [];
+        const liteInserted = new Set(litePos.map(([id]) => id));
+        const upsRows = Object.hasOwn(upserts, key) && Array.isArray(upserts[key]) ? upserts[key] : [];
+        for (const row of upsRows) {
+          if (!isValidDeltaRow(row)) continue;
           if (rows.has(row.id) || liteInserted.has(row.id) || (inserted.has(row.id) && (inserted.get(row.id) <= rows.size || (row.at ?? 0) >= tailAt))) {
             rows.set(row.id, row);
           }
@@ -214,35 +263,66 @@ export function applyDeltas(state, deltas) {
         continue;
       }
       const changes = lite && delta.liteFeeds && isFeed ? delta.liteFeeds : delta;
-      const rows = new Map((next.data[key] || []).map(row => [row.id, row]));
-      for (const id of changes.deletes?.[key] || []) rows.delete(id);
-      for (const row of changes.upserts?.[key] || []) rows.set(row.id, row);
-      const positions = changes.positions?.[key] || [];
-      const placed = new Map(positions.map(([id, index]) => [index, rows.get(id)]));
-      const moving = new Set(positions.map(([id]) => id));
+      const chDel = changes.deletes && Object.hasOwn(changes.deletes, key) && Array.isArray(changes.deletes[key]) ? changes.deletes[key] : [];
+      const chUps = changes.upserts && Object.hasOwn(changes.upserts, key) && Array.isArray(changes.upserts[key]) ? changes.upserts[key] : [];
+      const chPosRaw =
+        changes.positions && Object.hasOwn(changes.positions, key) && Array.isArray(changes.positions[key])
+          ? changes.positions[key].filter(isValidDeltaPosition)
+          : [];
+      const rows = new Map(existing.map(row => [row.id, row]));
+      for (const id of chDel) rows.delete(id);
+      for (const row of chUps) {
+        if (!isValidDeltaRow(row)) continue;
+        rows.set(row.id, row);
+      }
+      const placed = new Map();
+      const moving = new Set();
+      for (const [id, index] of chPosRaw) {
+        if (index < 0 || index >= rows.size || !rows.has(id) || placed.has(index) || moving.has(id)) continue;
+        placed.set(index, rows.get(id));
+        moving.add(id);
+      }
       const unchanged = [...rows.values()].filter(row => !moving.has(row.id));
       let i = 0;
       next.data[key] = Array.from({ length: rows.size }, (_, index) => placed.get(index) ?? unchanged[i++]);
     }
-    for (const [key, value] of Object.entries(delta.metaChanged || {})) {
-      const target = key.startsWith('data.') ? next.data : key.startsWith('state.') ? next : null;
-      if (target) Object.defineProperty(target, key.slice(key.indexOf('.') + 1), { value, writable: true, enumerable: true, configurable: true });
+    if (delta.metaChanged && typeof delta.metaChanged === 'object' && !Array.isArray(delta.metaChanged)) {
+      for (const [key, value] of Object.entries(delta.metaChanged)) {
+        const resolved = resolveDeltaMetaTarget(next, key);
+        if (resolved) Object.defineProperty(resolved.target, resolved.field, { value, writable: true, enumerable: true, configurable: true });
+      }
     }
-    for (const [key, patch] of Object.entries(delta.metaPatched || {})) {
-      const target = key.startsWith('data.') ? next.data : key.startsWith('state.') ? next : null;
-      if (!target) continue;
-      const field = key.slice(key.indexOf('.') + 1);
-      const cur = target[field] && typeof target[field] === 'object' && !Array.isArray(target[field]) ? { ...target[field] } : {};
-      for (const k of patch.unset || []) delete cur[k];
-      for (const [k, v] of Object.entries(patch.set || {})) Object.defineProperty(cur, k, { value: v, writable: true, enumerable: true, configurable: true });
-      Object.defineProperty(target, field, { value: cur, writable: true, enumerable: true, configurable: true });
+    if (delta.metaPatched && typeof delta.metaPatched === 'object' && !Array.isArray(delta.metaPatched)) {
+      for (const [key, patch] of Object.entries(delta.metaPatched)) {
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) continue;
+        const resolved = resolveDeltaMetaTarget(next, key);
+        if (!resolved) continue;
+        const { target, field } = resolved;
+        const prev = Object.hasOwn(target, field) ? target[field] : undefined;
+        const cur = prev && typeof prev === 'object' && !Array.isArray(prev) ? { ...prev } : {};
+        if (Array.isArray(patch.unset)) {
+          for (const k of patch.unset) if (typeof k === 'string' && Object.hasOwn(cur, k)) delete cur[k];
+        }
+        if (patch.set && typeof patch.set === 'object' && !Array.isArray(patch.set)) {
+          for (const [k, v] of Object.entries(patch.set)) {
+            Object.defineProperty(cur, k, { value: v, writable: true, enumerable: true, configurable: true });
+          }
+        }
+        Object.defineProperty(target, field, { value: cur, writable: true, enumerable: true, configurable: true });
+      }
     }
-    for (const key of delta.metaDeleted || []) {
-      if (lite && (key === 'data.notifs' || key === 'data.activity')) continue;
-      if (key.startsWith('data.')) delete next.data[key.slice(5)];
-      if (key.startsWith('state.')) delete next[key.slice(6)];
+    if (Array.isArray(delta.metaDeleted)) {
+      for (const key of delta.metaDeleted) {
+        if (lite && (key === 'data.notifs' || key === 'data.activity')) continue;
+        const resolved = resolveDeltaMetaTarget(next, key);
+        if (resolved && Object.hasOwn(resolved.target, resolved.field)) delete resolved.target[resolved.field];
+      }
     }
-    if (lite && delta.liteFeeds) Object.assign(next.data, delta.liteFeeds.counts);
+    if (lite && delta.liteFeeds?.counts && typeof delta.liteFeeds.counts === 'object' && !Array.isArray(delta.liteFeeds.counts)) {
+      for (const [k, v] of Object.entries(delta.liteFeeds.counts)) {
+        if (isSafeDeltaKey(k)) Object.defineProperty(next.data, k, { value: v, writable: true, enumerable: true, configurable: true });
+      }
+    }
   }
   return next;
 }

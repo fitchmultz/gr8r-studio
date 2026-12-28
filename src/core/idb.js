@@ -1,12 +1,46 @@
 // A single transaction stores the current workspace and its offline edit base together.
 let opening, memorySnapshot;
 function database() {
-  return (opening ??= new Promise((resolve, reject) => {
-    const request = indexedDB.open('gr8r-cache-v1', 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('workspace');
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  }).catch(() => null));
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  if (opening) return opening;
+  const attempt = new Promise((resolve, reject) => {
+    let abandoned = false;
+    let request;
+    try {
+      request = indexedDB.open('gr8r-cache-v1', 1);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains('workspace')) request.result.createObjectStore('workspace');
+    };
+    request.onblocked = () => {
+      abandoned = true;
+      reject(new Error('IndexedDB open blocked'));
+    };
+    request.onerror = () => {
+      abandoned = true;
+      reject(request.error ?? new Error('IndexedDB open failed'));
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      if (abandoned) {
+        db.close();
+        return;
+      }
+      db.onversionchange = () => {
+        db.close();
+        if (opening === attempt) opening = undefined;
+      };
+      resolve(db);
+    };
+  }).catch(() => {
+    if (opening === attempt) opening = undefined;
+    return null;
+  });
+  opening = attempt;
+  return attempt;
 }
 
 export async function readCache() {

@@ -19,22 +19,27 @@ export const TIME_ZONES = [
   ['Asia/Singapore', 'Singapore'],
 ];
 const defaultZone = { id: DEFAULT_TIME_ZONE, formatter: new Intl.DateTimeFormat('en-US', { timeZone: DEFAULT_TIME_ZONE }) };
-let cachedZone;
+const KNOWN_ZONES = new Map();
+for (const [id, label] of TIME_ZONES) {
+  const entry = id === DEFAULT_TIME_ZONE ? defaultZone : { id, formatter: new Intl.DateTimeFormat('en-US', { timeZone: id }) };
+  KNOWN_ZONES.set(id, entry);
+  KNOWN_ZONES.set(label, entry);
+}
 function resolveZone(value) {
-  if (typeof value !== 'string' || value === DEFAULT_TIME_ZONE) return defaultZone;
-  if (value === cachedZone?.value) return cachedZone;
+  if (typeof value !== 'string' || !value || value === DEFAULT_TIME_ZONE) return defaultZone;
+  const known = KNOWN_ZONES.get(value);
+  if (known) return known;
   // Older workspaces saved the display label, sometimes with a fixed GMT offset.
   const name = value.replace(/^\(GMT[+-]\d\d:\d\d\) /, '');
-  const id = TIME_ZONES.find(([, label]) => label === name)?.[0] ?? value;
-  if (!id) return defaultZone;
+  const byLabel = KNOWN_ZONES.get(name);
+  if (byLabel) return byLabel;
+  if (!name) return defaultZone;
   try {
-    const formatter = new Intl.DateTimeFormat('en-US', { timeZone: id });
-    cachedZone = { value, id, formatter };
+    return { id: value, formatter: new Intl.DateTimeFormat('en-US', { timeZone: value }) };
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
-    cachedZone = { value, ...defaultZone };
+    return defaultZone;
   }
-  return cachedZone;
 }
 export const timeZoneId = value => resolveZone(value).id;
 

@@ -4,7 +4,7 @@
 
 This fork extends `gr8rstudio/gr8r-studio` with a self-hosted workspace, task claims, GitHub PR syncing, the `gr8r` CLI and a Pi tool. The browser can run standalone; CLI and Pi operations require a server.
 
-Follow the [agent baseline](https://fitchhub.com/standards/agent-baseline.md) for fork-owned additions. Preserve the upstream architecture and JavaScript toolchain.
+Follow the [agent baseline](https://fitchhub.com/standards/agent-baseline.md) and [Strict Oxlint and Oxfmt standard](https://fitchhub.com/standards/oxlint-oxfmt.md) for fork-owned additions. See [docs/adoption.md](docs/adoption.md) for the pinned versions, three-tier ownership split, and remaining migration work. Preserve the upstream architecture and JavaScript toolchain for upstream and mixed-ownership files.
 
 ## Architecture and code map
 
@@ -32,9 +32,10 @@ From the root on Node 26, run `npm ci` to install dependencies, then:
 ```bash
 npm run format:check
 npm run lint
+npm run typecheck
 npm test
 npm run build
 docker build .
 ```
 
-These match `.github/workflows/ci.yml`. Tests live in `server/test/`; run `node --test server/test/extension.test.js server/test/cli.test.js` for focused agent-interface checks.
+These match `.github/workflows/ci.yml` (which also runs checksum-verified `actionlint` and `shellcheck`). Tests live in `server/test/`; run `node --test server/test/extension.test.js server/test/cli.test.js` for focused agent-interface checks.

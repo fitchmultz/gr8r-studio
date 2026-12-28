@@ -15,6 +15,7 @@ import {
   setOnSave,
   stampRev,
 } from './store.js';
+import { TOKEN_KEY, readSavedToken, workspaceApi, writeSavedToken } from '../features/workspace-api.js';
 import { openModal } from '../overlays/modals.js';
 import { applyHashRoute, render, syncHashToState } from '../shell/render.js';
 import { toast } from '../ui/toast.js';
@@ -24,24 +25,7 @@ import { toast } from '../ui/toast.js';
    GET /api/config bootstraps GR8R_TOKEN automatically; on non-Tailscale routes
    it returns { authRequired: true } and prompts once for GR8R_TOKEN, verified
    against POST /api/auth. */
-const TOKEN_KEY = 'gr8r.token';
-const BASE = import.meta.env.VITE_SYNC_URL;
-
-function readSavedToken() {
-  try {
-    return localStorage.getItem(TOKEN_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-function writeSavedToken(tok) {
-  try {
-    if (tok) localStorage.setItem(TOKEN_KEY, tok);
-    else localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    /* private browsing or storage blocked */
-  }
-}
+const BASE = workspaceApi;
 
 let TOKEN = readSavedToken();
 let auth = TOKEN ? { authorization: 'Bearer ' + TOKEN } : {};
@@ -171,6 +155,19 @@ let eventAbort = null;
 let eventRetryT = 0;
 let retryDelay = 1000;
 let eventRev = 0;
+let activeTeardown = null;
+let syncLifecycle = 0;
+const backgroundTasks = new Set();
+
+function trackTask(promise) {
+  const owned = promise.catch(err => {
+    setSyncError(`Sync failed. ${err instanceof Error ? err.message : String(err)}`);
+  });
+  backgroundTasks.add(owned);
+  owned.finally(() => {
+    backgroundTasks.delete(owned);
+  });
+}
 
 function queuePush() {
   if (!syncOn) return;
@@ -388,9 +385,10 @@ function adopt(rev, state) {
   render();
 }
 
-async function connectEvents() {
+async function connectEvents(lifecycle = syncLifecycle) {
   if (!syncOn || eventAbort) return;
   clearTimeout(eventRetryT);
+  eventRetryT = 0;
   const ctrl = new AbortController();
   eventAbort = ctrl;
   try {
@@ -434,10 +432,13 @@ async function connectEvents() {
   } finally {
     if (eventAbort === ctrl) {
       eventAbort = null;
-      if (!awaitingManualToken) {
+      if (!awaitingManualToken && lifecycle === syncLifecycle) {
         const wait = retryDelay;
         retryDelay = Math.min(5000, retryDelay * 2);
-        eventRetryT = setTimeout(connectEvents, wait);
+        eventRetryT = setTimeout(() => {
+          eventRetryT = 0;
+          if (lifecycle === syncLifecycle) trackTask(connectEvents(lifecycle));
+        }, wait);
       }
     }
   }
@@ -461,32 +462,64 @@ async function retrySync() {
 }
 
 export function initSync() {
-  if (!syncOn) return;
+  if (!syncOn) return () => {};
+  activeTeardown?.();
+  const lifecycle = ++syncLifecycle;
+  let disposed = false;
   setOnSave(queuePush);
-  pull();
-  connectEvents();
-  setInterval(pull, 30000);
-  addEventListener('online', () => {
-    pull();
-    connectEvents();
-  });
-  addEventListener('storage', e => {
+  trackTask(pull());
+  trackTask(connectEvents(lifecycle));
+  const pullInterval = setInterval(() => {
+    if (!disposed) trackTask(pull());
+  }, 30000);
+  const onOnline = () => {
+    if (disposed) return;
+    trackTask(pull());
+    trackTask(connectEvents(lifecycle));
+  };
+  const onStorage = e => {
+    if (disposed) return;
     if (e.key === TOKEN_KEY) {
       setToken(e.newValue || '');
       if (TOKEN) {
         authWarned = false;
         promptShown = false;
-        connectEvents();
+        trackTask(connectEvents(lifecycle));
       }
     }
-    pull();
-  });
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
-      pull();
-      connectEvents();
+    trackTask(pull());
+  };
+  const onVisibility = () => {
+    if (!disposed && !document.hidden) {
+      trackTask(pull());
+      trackTask(connectEvents(lifecycle));
     }
-  });
+  };
+  globalThis.addEventListener('online', onOnline);
+  globalThis.addEventListener('storage', onStorage);
+  document.addEventListener('visibilitychange', onVisibility);
+  const teardown = () => {
+    if (disposed) return;
+    disposed = true;
+    syncLifecycle++;
+    clearTimeout(pushT);
+    pushT = 0;
+    clearInterval(pullInterval);
+    clearTimeout(eventRetryT);
+    eventRetryT = 0;
+    const ctrl = eventAbort;
+    eventAbort = null;
+    ctrl?.abort();
+    globalThis.removeEventListener?.('online', onOnline);
+    globalThis.removeEventListener?.('storage', onStorage);
+    document.removeEventListener?.('visibilitychange', onVisibility);
+    if (activeTeardown === teardown) {
+      activeTeardown = null;
+      setOnSave(null);
+    }
+  };
+  activeTeardown = teardown;
+  return teardown;
 }
 
 export async function markAllInboxReadRemote() {

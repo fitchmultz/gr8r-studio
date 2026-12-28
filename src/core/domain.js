@@ -61,7 +61,7 @@ export function createDefaultState(now = Date.now()) {
   };
 }
 
-const UNSAFE_OBJECT_IDS = new Set(['__proto__', 'constructor', 'prototype']);
+export const UNSAFE_OBJECT_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 const KEYED_IMPORT_COLLECTIONS = [
   'projects',
   'tasks',
@@ -333,11 +333,19 @@ export function projectProgress(data, pid) {
 }
 
 export function ensureTeams(data) {
-  if (!data.teams) data.teams = TEAMS_SEED.map(t => ({ ...t }));
-  return data.teams;
+  return Array.isArray(data.teams) ? data.teams : TEAMS_SEED.map(t => ({ ...t }));
 }
 
 export function ensureLabels(data) {
+  return Array.isArray(data.labels) ? data.labels : LABELS.map(l => ({ ...l }));
+}
+
+function mutableTeams(data) {
+  if (!Array.isArray(data.teams)) data.teams = TEAMS_SEED.map(t => ({ ...t }));
+  return data.teams;
+}
+
+function mutableLabels(data) {
   if (!Array.isArray(data.labels)) data.labels = LABELS.map(l => ({ ...l }));
   return data.labels;
 }
@@ -377,7 +385,7 @@ function requireLabel(data, ref) {
 }
 
 export function createLabel(data, fields = {}) {
-  const list = ensureLabels(data);
+  const list = mutableLabels(data);
   const name = String(fields.name ?? '').trim();
   if (!name) throw new DomainError('Label name is required');
   const rawSlug = slugifyLabelId(fields.id ?? name);
@@ -392,7 +400,7 @@ export function createLabel(data, fields = {}) {
 }
 
 export function updateLabel(data, ref, patch = {}) {
-  const list = ensureLabels(data);
+  const list = mutableLabels(data);
   const lbl = requireLabel(data, ref);
   if (patch.name !== undefined) {
     const name = String(patch.name).trim();
@@ -444,7 +452,7 @@ function scrubViewsLabelFilters(viewsMap, validLabelIds) {
 
 export function deleteLabel(data, ref, opts = {}) {
   const lbl = requireLabel(data, ref);
-  data.labels = ensureLabels(data).filter(l => l.id !== lbl.id);
+  data.labels = mutableLabels(data).filter(l => l.id !== lbl.id);
   const validLabelIds = new Set(data.labels.map(l => l.id));
   for (const t of data.tasks || []) {
     if (Array.isArray(t.labels) && t.labels.includes(lbl.id)) {
@@ -2734,7 +2742,7 @@ const KNOWN_DATA_KEYS = new Set([
   ...KEYED_DATA_LISTS,
 ]);
 
-function isPlainObject(v) {
+export function isPlainObject(v) {
   return !!v && typeof v === 'object' && !Array.isArray(v);
 }
 
@@ -3328,8 +3336,8 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   // 5. Generic keyed lists
   for (const key of KEYED_DATA_LISTS) {
     if (patch[key] === undefined) continue;
-    if (key === 'labels') ensureLabels(d);
-    if (key === 'teams') ensureTeams(d);
+    if (key === 'labels') mutableLabels(d);
+    if (key === 'teams') mutableTeams(d);
     d[key] = applyGenericKeyedList(d[key], patch[key], {
       filterCreated: raw => (!raw.project || projects.has(raw.project)) && (!raw.task || tasks.has(raw.task)),
       onAdjust: () => {

@@ -14,7 +14,7 @@ import path from 'node:path';
 import { pipeline, Readable } from 'node:stream';
 import { constants, createGzip, createBrotliCompress } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { DomainError, taskFormatter, syncGitHubPullRequests } from '../src/core/domain.js';
+import { DomainError, UNSAFE_OBJECT_IDS, isPlainObject, taskFormatter, syncGitHubPullRequests } from '../src/core/domain.js';
 import { handleDomainApi } from './api.js';
 import { writeFileAtomic } from './atomic-file.js';
 import { blobRefCounts, sanitizeStateBlobs } from './blobs.js';
@@ -175,8 +175,69 @@ function safeMime(value) {
   return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;[ \t]*charset=[a-z0-9._-]+)?$/i.test(mime) ? mime : '';
 }
 
+function hasUnsafeOwnKey(obj) {
+  for (const key of Object.keys(obj)) {
+    if (UNSAFE_OBJECT_IDS.has(key)) return true;
+  }
+  return false;
+}
+
+function isStrictPlainObject(value) {
+  return isPlainObject(value) && Object.getPrototypeOf(value) === Object.prototype && !hasUnsafeOwnKey(value);
+}
+
 function validSyncRow(row) {
-  return row !== null && Object.getPrototypeOf(row) === Object.prototype && typeof row.id === 'string' && row.id.trim() !== '';
+  return (
+    isPlainObject(row) &&
+    Object.getPrototypeOf(row) === Object.prototype &&
+    typeof row.id === 'string' &&
+    row.id.trim() !== '' &&
+    !UNSAFE_OBJECT_IDS.has(row.id)
+  );
+}
+
+const SYNC_ROW_COLLECTIONS = [...WORKSPACE_TABLES, 'members', 'teams', 'labels', 'events', 'savedViews', 'workspaces'];
+const SYNC_DATA_OBJECTS = ['ws', 'prWatermarks'];
+
+function isValidSyncState(state) {
+  if (!isStrictPlainObject(state)) return false;
+  if (!isStrictPlainObject(state.data) || !Array.isArray(state.data.tasks)) return false;
+  for (const table of SYNC_ROW_COLLECTIONS) {
+    const rows = state.data[table];
+    if (rows === undefined) continue;
+    if (!Array.isArray(rows)) return false;
+    const seen = new Set();
+    for (const row of rows) {
+      if (!validSyncRow(row) || seen.has(row.id)) return false;
+      seen.add(row.id);
+    }
+  }
+  if (state.data.projOrder !== undefined) {
+    if (!Array.isArray(state.data.projOrder)) return false;
+    for (const id of state.data.projOrder) {
+      if (typeof id !== 'string' || id.trim() === '' || UNSAFE_OBJECT_IDS.has(id)) return false;
+    }
+  }
+  for (const field of SYNC_DATA_OBJECTS) {
+    if (state.data[field] !== undefined && !isPlainObject(state.data[field])) return false;
+  }
+  if (state.prefs !== undefined && !isStrictPlainObject(state.prefs)) return false;
+  if (state.views !== undefined) {
+    if (!isStrictPlainObject(state.views)) return false;
+    for (const value of Object.values(state.views)) {
+      if (!isStrictPlainObject(value)) return false;
+    }
+  }
+  if (state.collapsed !== undefined && typeof state.collapsed !== 'boolean') return false;
+  return true;
+}
+
+function formatByteLimit(bytes) {
+  return bytes % (1024 * 1024) === 0 ? `${bytes / (1024 * 1024)} MB` : `${bytes} bytes`;
+}
+
+function isPayloadTooLarge(err) {
+  return !!err && typeof err === 'object' && 'code' in err && err.code === 'PAYLOAD_TOO_LARGE';
 }
 
 function verifyGitHubSignature(rawBuf, sigHeader, secret) {
@@ -405,43 +466,65 @@ export function startServer({
       let settled = false;
       const hardCap = limit + 16 * 1024 * 1024;
       const chunks = [];
+      const cleanup = () => {
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
+      };
       const failTooLarge = () => {
         if (settled) return;
         settled = true;
+        cleanup();
+        req.pause();
         const err = new Error('body too large');
         err.code = 'PAYLOAD_TOO_LARGE';
         reject(err);
       };
-      req.on('data', c => {
+      const onData = c => {
         n += c.length;
         if (n > limit) {
           if (!overLimit) {
             overLimit = true;
             chunks.length = 0;
           }
-          if (n > hardCap) {
-            req.pause();
-            failTooLarge();
-          }
+          if (n > hardCap) failTooLarge();
           return;
         }
         chunks.push(c);
-      });
-      req.on('end', () => {
+      };
+      const onEnd = () => {
         if (settled) return;
         if (overLimit) {
           failTooLarge();
           return;
         }
         settled = true;
+        cleanup();
         resolve(Buffer.concat(chunks));
-      });
-      req.on('error', err => {
+      };
+      const onError = err => {
         if (settled) return;
         settled = true;
+        cleanup();
         reject(err);
-      });
+      };
+      req.on('data', onData);
+      req.on('end', onEnd);
+      req.on('error', onError);
     });
+  const sendPayloadTooLarge = (req, res, message) => {
+    const teardown = () => {
+      res.off('finish', teardown);
+      res.off('close', teardown);
+      req.removeAllListeners('data');
+      req.removeAllListeners('end');
+      req.removeAllListeners('error');
+      if (!req.complete) req.destroy();
+    };
+    res.once('finish', teardown);
+    res.once('close', teardown);
+    return send(res, 413, { error: message }, 'application/json', { connection: 'close' });
+  };
   const readBody = req => readRawBody(req).then(buf => buf.toString('utf8'));
   const setBlobCookieHeader = res => {
     res.setHeader('set-cookie', `gr8r_blob=${blobSessionCookie}; Path=/api/blobs; Max-Age=2592000; HttpOnly; SameSite=Strict`);
@@ -467,7 +550,8 @@ export function startServer({
       try {
         const raw = await readBody(req);
         body = raw.trim() ? JSON.parse(raw) : {};
-      } catch {
+      } catch (err) {
+        if (isPayloadTooLarge(err)) return sendPayloadTooLarge(req, res, `Body exceeds ${formatByteLimit(MAX_BODY)} limit`);
         return send(res, 400, { error: 'invalid body' });
       }
       const ok = authorized(req) || matchesToken(body?.token);
@@ -525,7 +609,13 @@ export function startServer({
     if (url.pathname === '/api/webhooks/github') {
       if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' });
       if (!ghWebhookSecret) return send(res, 503, { error: 'github webhook is not configured' });
-      const rawBuf = await readRawBody(req);
+      let rawBuf;
+      try {
+        rawBuf = await readRawBody(req);
+      } catch (err) {
+        if (isPayloadTooLarge(err)) return sendPayloadTooLarge(req, res, `Body exceeds ${formatByteLimit(MAX_BODY)} limit`);
+        throw err;
+      }
       if (!verifyGitHubSignature(rawBuf, req.headers['x-hub-signature-256'], ghWebhookSecret)) {
         return send(res, 401, { error: 'invalid signature' });
       }
@@ -571,12 +661,8 @@ export function startServer({
       try {
         buf = await readRawBody(req, maxBlobBytes);
       } catch (err) {
-        if (err?.code === 'PAYLOAD_TOO_LARGE') {
-          res.once('finish', () => {
-            if (!req.complete) req.destroy();
-          });
-          const limit = maxBlobBytes % (1024 * 1024) === 0 ? `${maxBlobBytes / (1024 * 1024)} MB` : `${maxBlobBytes} bytes`;
-          return send(res, 413, { error: `Blob exceeds ${limit} limit` }, 'application/json', { connection: 'close' });
+        if (isPayloadTooLarge(err)) {
+          return sendPayloadTooLarge(req, res, `Blob exceeds ${formatByteLimit(maxBlobBytes)} limit`);
         }
         throw err;
       }
@@ -696,21 +782,13 @@ export function startServer({
       let body;
       try {
         body = JSON.parse(await readBody(req));
-      } catch {
+      } catch (err) {
+        if (isPayloadTooLarge(err)) return sendPayloadTooLarge(req, res, `Body exceeds ${formatByteLimit(MAX_BODY)} limit`);
         return send(res, 400, { error: 'invalid body' });
       }
-      const { baseRev, state } = body || {};
-      if (
-        typeof baseRev !== 'number' ||
-        !state ||
-        !state.data ||
-        typeof state.data !== 'object' ||
-        !Array.isArray(state.data.tasks) ||
-        WORKSPACE_TABLES.some(table => {
-          const rows = state.data[table];
-          return rows !== undefined && (!Array.isArray(rows) || !rows.every(validSyncRow));
-        })
-      ) {
+      if (!isPlainObject(body)) return send(res, 400, { error: 'invalid state' });
+      const { baseRev, state } = body;
+      if (typeof baseRev !== 'number' || !Number.isSafeInteger(baseRev) || baseRev < 0 || !isValidSyncState(state)) {
         return send(res, 400, { error: 'invalid state' });
       }
       if (baseRev !== store.rev) return send(res, 409, store);
@@ -762,7 +840,12 @@ export function startServer({
       if (url.pathname.startsWith('/api/')) {
         api(req, res, url).catch(e => {
           console.error(e);
+          if (isPayloadTooLarge(e) && !res.headersSent && !res.destroyed) {
+            sendPayloadTooLarge(req, res, `Body exceeds ${formatByteLimit(MAX_BODY)} limit`);
+            return;
+          }
           if (!res.headersSent && !res.destroyed) send(res, 500, { error: 'internal' });
+          else if (!res.destroyed) res.destroy(e instanceof Error ? e : undefined);
         });
         return;
       }

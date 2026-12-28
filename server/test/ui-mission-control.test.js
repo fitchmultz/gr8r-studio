@@ -447,9 +447,13 @@ test('height-only and visual viewport resize keep the picker open and inside the
   };
   const anchor = { x: 120, y: 520, top: 488 };
   let closed = false;
-  const place = () => positionPopover(pop, anchor, viewport);
+  let placements = 0;
+  const place = () => {
+    placements++;
+    positionPopover(pop, anchor, viewport);
+  };
   viewport.visualViewport = new EventTarget();
-  watchPopoverViewport(viewport, {
+  const stopWatching = watchPopoverViewport(viewport, {
     place,
     close: () => {
       closed = true;
@@ -471,6 +475,17 @@ test('height-only and visual viewport resize keep the picker open and inside the
   viewport.innerWidth = 450;
   viewport.dispatchEvent(new Event('resize'));
   assert.equal(closed, true);
+
+  const placementsBeforeStop = placements;
+  closed = false;
+  stopWatching();
+  stopWatching();
+  viewport.innerWidth = 800;
+  viewport.dispatchEvent(new Event('resize'));
+  viewport.visualViewport.dispatchEvent(new Event('resize'));
+  viewport.visualViewport.dispatchEvent(new Event('scroll'));
+  assert.equal(placements, placementsBeforeStop);
+  assert.equal(closed, false);
 });
 
 test('only touch activation skips picker search focus', () => {

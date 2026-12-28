@@ -21,12 +21,23 @@ export function positionPopover(el, anchor, viewport) {
 
 export function watchPopoverViewport(viewport, { place, close }) {
   let lastWidth = viewport.innerWidth;
-  viewport.addEventListener('resize', () => {
+  let disposed = false;
+  const visual = viewport.visualViewport;
+  const onResize = () => {
+    if (disposed) return;
     const widthChanged = Math.abs(viewport.innerWidth - lastWidth) > 1;
     lastWidth = viewport.innerWidth;
     if (widthChanged) close();
     else place();
-  });
-  viewport.visualViewport?.addEventListener('resize', place);
-  viewport.visualViewport?.addEventListener('scroll', place);
+  };
+  viewport.addEventListener('resize', onResize);
+  visual?.addEventListener('resize', place);
+  visual?.addEventListener('scroll', place);
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    viewport.removeEventListener?.('resize', onResize);
+    visual?.removeEventListener?.('resize', place);
+    visual?.removeEventListener?.('scroll', place);
+  };
 }

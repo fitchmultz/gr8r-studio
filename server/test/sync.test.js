@@ -31,6 +31,8 @@ const hooks = registerHooks({
 const { A } = await import('../../src/actions/actions.js');
 const { renderShell } = await import('../../src/shell/layout.js');
 const { initSync } = await import('../../src/core/sync.js');
+const { workspaceHeaders } = await import('../../src/features/workspace-api.js');
+const { readCache, writeCache } = await import('../../src/core/idb.js');
 const { mutate } = await import('../../src/ui/toast.js');
 hooks.deregister();
 
@@ -126,7 +128,8 @@ function startOverlappingSync(t, syncError = '') {
     if (path === '/api/state?lite=1') return Response.json({ rev: 9, state: { ...state, data: S.data } });
     return Response.json({ rev: 9, noop: true });
   });
-  initSync();
+  const stop = initSync();
+  t.after(stop);
   S.data.tasks[0].title = 'Edited during pull';
   save();
   t.mock.timers.tick(300);
@@ -162,7 +165,8 @@ test('healthy background save does not trigger an extra pull request', async t =
     if (path.startsWith('/api/changes')) return Response.json({ rev: getRev(), noop: true });
     return Response.json({ rev: getRev(), state });
   });
-  initSync();
+  const stop = initSync();
+  t.after(stop);
   await new Promise(resolve => setImmediate(resolve));
   requests.length = 0;
   S.data.tasks[0].title = 'Healthy background save';
@@ -192,7 +196,8 @@ test('successful background save after a sync error triggers a follow-up pull an
     if (path.startsWith('/api/changes')) return Response.json({ rev: getRev(), noop: true });
     return Response.json({ rev: getRev(), state });
   });
-  initSync();
+  const stop = initSync();
+  t.after(stop);
   await new Promise(resolve => setImmediate(resolve));
   requests.length = 0;
   S.ui.syncError = 'Upload failed';
@@ -242,4 +247,142 @@ test('new task guards an empty project choice and preserves an explicit complete
   S.data.projects = [];
   A.newTask();
   assert.equal(S.ui.modals.length, 0);
+});
+
+test('initSync returns an idempotent teardown clearing intervals, listeners, retry timers, and SSE abort', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const winTarget = new EventTarget();
+  const docTarget = new EventTarget();
+  const origAdd = globalThis.addEventListener;
+  const origRemove = globalThis.removeEventListener;
+  const origDocAdd = document.addEventListener;
+  const origDocRemove = document.removeEventListener;
+  const origHidden = document.hidden;
+  globalThis.addEventListener = winTarget.addEventListener.bind(winTarget);
+  globalThis.removeEventListener = winTarget.removeEventListener.bind(winTarget);
+  document.addEventListener = docTarget.addEventListener.bind(docTarget);
+  document.removeEventListener = docTarget.removeEventListener.bind(docTarget);
+  document.hidden = false;
+  t.after(() => {
+    setOnSave(null);
+    globalThis.addEventListener = origAdd;
+    globalThis.removeEventListener = origRemove;
+    document.addEventListener = origDocAdd;
+    document.removeEventListener = origDocRemove;
+    document.hidden = origHidden;
+  });
+  let fetches = 0;
+  let aborted = false;
+  t.mock.method(globalThis, 'fetch', async (path, opts) => {
+    fetches++;
+    if (path === '/api/events') {
+      opts.signal.addEventListener('abort', () => {
+        aborted = true;
+      });
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ rev: 1, state: createDefaultState() });
+  });
+  const stop = initSync();
+  await new Promise(resolve => setImmediate(resolve));
+  const afterInit = fetches;
+  stop();
+  stop();
+  assert.equal(aborted, false);
+  t.mock.timers.tick(60000);
+  winTarget.dispatchEvent(new Event('online'));
+  docTarget.dispatchEvent(new Event('visibilitychange'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fetches, afterInit);
+
+  const stopSecond = initSync();
+  await new Promise(resolve => setImmediate(resolve));
+  const beforeAbort = fetches;
+  stopSecond();
+  t.mock.timers.tick(60000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fetches, beforeAbort);
+});
+
+test('workspaceHeaders tolerates throwing localStorage and falls back to /config', async t => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem() {
+      throw new Error('storage disabled');
+    },
+  };
+  t.after(() => {
+    globalThis.localStorage = prevStorage;
+  });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ token: 'bootstrapped-token' }));
+  assert.deepEqual(await workspaceHeaders(), { authorization: 'Bearer bootstrapped-token' });
+});
+
+test('idb retries after transient open failure or block and closes abandoned late connections', async t => {
+  const prevIdb = globalThis.indexedDB;
+  t.after(() => {
+    globalThis.indexedDB = prevIdb;
+    S.ui.persistError = '';
+  });
+  let calls = 0;
+  let lateClosed = false;
+  let lateReq;
+  globalThis.indexedDB = {
+    open() {
+      calls++;
+      const req = { onupgradeneeded: null, onblocked: null, onerror: null, onsuccess: null, error: null, result: null };
+      if (calls === 1) {
+        queueMicrotask(() => {
+          req.error = new Error('transient');
+          req.onerror?.();
+        });
+      } else if (calls === 2) {
+        lateReq = req;
+        queueMicrotask(() => req.onblocked?.());
+      } else {
+        const storeMap = new Map();
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          onversionchange: null,
+          close() {},
+          transaction() {
+            const tx = {
+              oncomplete: null,
+              onabort: null,
+              error: null,
+              objectStore: () => ({
+                get: k => {
+                  const g = { result: storeMap.get(k), onsuccess: null, onerror: null };
+                  queueMicrotask(() => g.onsuccess?.());
+                  return g;
+                },
+                put: (v, k) => {
+                  storeMap.set(k, v);
+                  queueMicrotask(() => tx.oncomplete?.());
+                },
+              }),
+            };
+            return tx;
+          },
+        };
+        queueMicrotask(() => req.onsuccess?.());
+      }
+      return req;
+    },
+  };
+  assert.equal(await writeCache({ rev: 1 }), false);
+  save();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(S.ui.persistError, /unavailable/i);
+  assert.equal(await readCache().then(() => 'ok'), 'ok');
+  lateReq.result = {
+    close() {
+      lateClosed = true;
+    },
+  };
+  lateReq.onsuccess?.();
+  assert.equal(lateClosed, true);
+  assert.equal(await writeCache({ rev: 2 }), true);
+  assert.deepEqual(await readCache(), { rev: 2 });
+  assert.equal(calls, 3);
 });

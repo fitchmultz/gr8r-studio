@@ -170,6 +170,15 @@ export function registerRecovery(pi, transports) {
   // newest three. An earlier task can re-enter the window without a new write.
   const active = new Map();
   let candidates = new Map();
+  const inflightRefreshes = new Set();
+  let unsubscribeRecovery;
+
+  function launchRefresh(key, item, signal) {
+    const task = refresh(key, item, signal).finally(() => {
+      inflightRefreshes.delete(task);
+    });
+    inflightRefreshes.add(task);
+  }
 
   async function refresh(key, item, signal) {
     item.loading = true;
@@ -193,7 +202,7 @@ export function registerRecovery(pi, transports) {
     } finally {
       item.loading = false;
       // Coalesce mutations received during a read into one follow-up check.
-      if (item.changed && !signal.aborted && candidates.get(key) === item) void refresh(key, item, signal);
+      if (item.changed && !signal.aborted && candidates.get(key) === item) launchRefresh(key, item, signal);
     }
   }
 
@@ -208,7 +217,7 @@ export function registerRecovery(pi, transports) {
     for (const key of [...active.keys()].slice(-3)) {
       const item = previous.get(key) ?? {};
       candidates.set(key, item);
-      if (!item.loading && (!promotionsOnly || !previous.has(key))) void refresh(key, item, controller.signal);
+      if (!item.loading && (!promotionsOnly || !previous.has(key))) launchRefresh(key, item, controller.signal);
     }
   }
 
@@ -271,6 +280,8 @@ export function registerRecovery(pi, transports) {
   for (const event of ['session_start', 'session_switch', 'session_tree']) pi.on(event, reset);
   pi.on('session_shutdown', () => {
     controller?.abort();
+    unsubscribeRecovery?.();
+    unsubscribeRecovery = undefined;
     sessionId = undefined;
     sessionManager = undefined;
     active.clear();
@@ -304,7 +315,7 @@ export function registerRecovery(pi, transports) {
     sessionManager = ctx.sessionManager;
     schedule();
   });
-  pi.events.on('pi-posthorse:recovery-evidence', request => {
+  unsubscribeRecovery = pi.events.on('pi-posthorse:recovery-evidence', request => {
     if (request?.version !== 1 || !sessionId || request.sessionId !== sessionId || !active.size) return;
     // Posthorse can run first at turn_end. Catch up from Pi's in-memory branch
     // without starting or awaiting a workspace refresh on the event bus.

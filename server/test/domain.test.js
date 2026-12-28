@@ -28,6 +28,7 @@ import {
   duplicateProject,
   duplicateTask,
   ensureLabels,
+  ensureTeams,
   extractPullRequestTaskRefs,
   fileTypeFromName,
   formatDocForApi,
@@ -2206,4 +2207,22 @@ test('indexed task responses match single-task formatting, including archived li
     data.tasks.map(indexed),
     data.tasks.map(task => formatTaskForApi(data, task)),
   );
+});
+
+test('ensureTeams and ensureLabels do not mutate data on read, and timezone resolution stays pure', () => {
+  const data = {};
+  const teams = ensureTeams(data);
+  const labels = ensureLabels(data);
+  assert.ok(Array.isArray(teams));
+  assert.ok(Array.isArray(labels));
+  assert.equal(Object.hasOwn(data, 'teams'), false);
+  assert.equal(Object.hasOwn(data, 'labels'), false);
+  createLabel(data, { name: 'Custom', color: 'teal' });
+  assert.equal(Array.isArray(data.labels), true);
+
+  assert.equal(timeZoneId('Pacific Time'), DEFAULT_TIME_ZONE);
+  assert.equal(timeZoneId('(GMT+01:00) Berlin'), 'Europe/Berlin');
+  assert.equal(timeZoneId('Asia/Tokyo'), 'Asia/Tokyo');
+  assert.equal(timeZoneId('Invalid/Zone'), DEFAULT_TIME_ZONE);
+  assert.match(iso(todayDate(Date.UTC(2026, 0, 1, 2, 0, 0), 'Asia/Tokyo')), /^2026-01-01$/);
 });
