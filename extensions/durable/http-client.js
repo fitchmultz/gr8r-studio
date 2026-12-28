@@ -108,21 +108,26 @@ export class FetchGr8rClient {
     const env = options.env ?? readGlobalProcessEnv();
     const url = first(options.url, env.GR8R_URL);
     const token = first(options.token, env.GR8R_TOKEN);
-    const config = url === undefined ? await resolveRemoteConfig(executionEnv, context) : {};
-    return new FetchGr8rClient({ ...options, env, url: url ?? first(optStr(config, 'url')), token: token ?? first(optStr(config, 'token')) });
+    const config = url === undefined && token === undefined ? await resolveRemoteConfig(executionEnv, context) : {};
+    return new FetchGr8rClient({ ...options, env, url: url ?? optStr(config, 'url'), token: token ?? optStr(config, 'token') });
   }
 
   /** @param {FetchOptions} [options] */
   constructor(options = {}) {
     const env = options.env ?? readGlobalProcessEnv();
-    this.apiBase = fetchApiBase(first(options.url, env.GR8R_URL, options.defaultUrl) ?? DEFAULT_URL);
+    const explicitUrl = first(options.url, env.GR8R_URL, options.defaultUrl);
+    const explicitToken = first(options.token, env.GR8R_TOKEN);
+    if (explicitUrl === undefined && explicitToken !== undefined) {
+      throw new Error('GR8R_TOKEN is set without GR8R_URL. Set GR8R_URL explicitly so the bearer token is never sent to the fallback server.');
+    }
+    this.apiBase = fetchApiBase(explicitUrl ?? DEFAULT_URL);
     this.sessionId = options.sessionId;
     const name = options.sessionName ?? env.PI_SESSION_NAME;
     this.agent = first(options.agent, env.GR8R_AGENT) ?? resolveSessionAgentIdentity({ name, id: options.sessionId }) ?? null;
     this.signal = options.signal;
     this.fetch = options.fetch ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.#token = first(options.token, env.GR8R_TOKEN);
+    this.#token = explicitToken;
   }
 
   /**

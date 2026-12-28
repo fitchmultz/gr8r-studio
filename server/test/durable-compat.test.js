@@ -796,7 +796,7 @@ await test('fetch rejects an HTML write response even with HTTP 200, distinguish
   await assert.rejects(client.request('POST', '/tasks', {}, AbortSignal.abort()), error => !isOutcomeUnknown(error));
 });
 
-await test('worker config reads saved URL when GR8R_URL is unset, even with explicit GR8R_TOKEN', async t => {
+await test('worker config keeps URL/token pairs isolated and fails closed on token-only worker env', async t => {
   const fixture = await workspace(t);
   /** @type {string[]} */
   const calls = [];
@@ -808,45 +808,40 @@ await test('worker config reads saved URL when GR8R_URL is unset, even with expl
   const { root } = await fixture.open(createGr8rDurableExtension({ env: {}, defaultUrl: 'https://example.invalid' }), executionEnv);
   assert.match((await fixture.call(root, { action: 'projects' })).text, /Project AA/u);
 
-  // Explicit GR8R_TOKEN without GR8R_URL must still resolve the saved config URL instead of falling back to defaultUrl.
-  /** @type {Array<{ url: string; auth: string | null }>} */
-  const tokenOnlyRequests = [];
-  const tokenOnly = await FetchGr8rClient.create(
-    {
-      env: { GR8R_TOKEN: 'env-override-token' },
-      defaultUrl: 'https://wrong-default.invalid',
-      fetch: (input, init) => {
-        let url;
-        if (typeof input === 'string') {
-          url = input;
-        } else {
-          url = input instanceof URL ? input.href : input.url;
-        }
-        tokenOnlyRequests.push({ url, auth: new Headers(init?.headers).get('authorization') });
-        return Promise.resolve(Response.json({ rev: 1, projects: [] }));
+  // Worker-side GR8R_TOKEN without GR8R_URL fails closed: never sends the worker token to DEFAULT_URL or conversation config.
+  let fetchCalls = 0;
+  await assert.rejects(
+    FetchGr8rClient.create(
+      {
+        env: { GR8R_TOKEN: 'worker-secret-token' },
+        fetch: () => {
+          fetchCalls += 1;
+          return Promise.resolve(Response.json({ rev: 1, projects: [] }));
+        },
       },
-    },
-    executionEnv,
-    context,
+      executionEnv,
+      context,
+    ),
+    /GR8R_TOKEN is set without GR8R_URL/u,
   );
-  assert.equal(tokenOnly.apiBase, `${fixture.options.url}/api`);
-  await tokenOnly.request('GET', '/projects');
-  assert.deepEqual(tokenOnlyRequests, [{ url: `${fixture.options.url}/api/projects`, auth: 'Bearer env-override-token' }]);
+  assert.throws(() => new FetchGr8rClient({ token: 'worker-secret-token', env: {} }), /GR8R_TOKEN is set without GR8R_URL/u);
+  assert.equal(fetchCalls, 0);
 
-  // Empty saved config URL falls back cleanly to defaultUrl when GR8R_TOKEN is explicit.
+  // Saved conversation config with a token but empty URL also fails closed unless a trusted worker defaultUrl is supplied.
+  const tokenOnlyConfigEnv = new NodeExecutionEnv({ cwd: fixture.directory });
+  tokenOnlyConfigEnv.readTextFile = () => Promise.resolve({ ok: true, value: JSON.stringify({ url: '', token: 'saved-config-token' }) });
+  await assert.rejects(FetchGr8rClient.create({ env: {} }, tokenOnlyConfigEnv, context), /GR8R_TOKEN is set without GR8R_URL/u);
+
+  // Explicit trusted defaultUrl still permits constructor fallback when saved config has an empty URL.
   const emptyUrlEnv = new NodeExecutionEnv({ cwd: fixture.directory });
-  emptyUrlEnv.readTextFile = () => Promise.resolve({ ok: true, value: JSON.stringify({ url: '', token: 'saved-config-token' }) });
-  const emptySavedUrl = await FetchGr8rClient.create(
-    { env: { GR8R_TOKEN: 'env-override-token' }, defaultUrl: 'https://fallback.invalid' },
-    emptyUrlEnv,
-    context,
-  );
+  emptyUrlEnv.readTextFile = () => Promise.resolve({ ok: true, value: JSON.stringify({ url: '' }) });
+  const emptySavedUrl = await FetchGr8rClient.create({ env: {}, defaultUrl: 'https://fallback.invalid' }, emptyUrlEnv, context);
   assert.equal(emptySavedUrl.apiBase, 'https://fallback.invalid/api');
 
   // Explicit GR8R_URL without GR8R_TOKEN skips saved config so a saved token is never leaked to another host.
   const override = await FetchGr8rClient.create({ env: { GR8R_URL: 'https://override.invalid' } }, executionEnv, context);
   assert.equal(override.apiBase, 'https://override.invalid/api');
-  assert.deepEqual(calls, ['~/.config/gr8r/config.json', '~/.config/gr8r/config.json']);
+  assert.deepEqual(calls, ['~/.config/gr8r/config.json']);
 });
 
 await test('failed token refresh retains the explicit token and original authorization response', async () => {
