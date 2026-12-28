@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -659,4 +660,55 @@ await test('bootstrap never resends a rejected token when config returns the sam
     await assert.rejects(client.request('POST', '/tasks', {}), { status, payload: { error: 'Access denied' } });
     assert.equal(requests, 1);
   }
+});
+
+await test('fetch rejects 307/308 redirects on both discovery and writes before contacting the redirect target', async t => {
+  let targetHits = 0;
+  const target = createServer((_req, res) => {
+    targetHits += 1;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ idempotencyKeys: true, rev: 1, task: { key: 'BB-1' } }));
+  });
+  await new Promise(resolve => {
+    target.listen(0, '127.0.0.1', () => {
+      resolve(undefined);
+    });
+  });
+  t.after(
+    () =>
+      new Promise(resolve => {
+        target.close(() => {
+          resolve(undefined);
+        });
+      }),
+  );
+  const targetAddr = target.address();
+  assert.ok(targetAddr !== null && typeof targetAddr !== 'string');
+  const targetBase = `http://127.0.0.1:${targetAddr.port}`;
+
+  const redirector = createServer((req, res) => {
+    const status = req.method === 'GET' ? 307 : 308;
+    res.writeHead(status, { location: `${targetBase}${req.url ?? ''}` });
+    res.end();
+  });
+  await new Promise(resolve => {
+    redirector.listen(0, '127.0.0.1', () => {
+      resolve(undefined);
+    });
+  });
+  t.after(
+    () =>
+      new Promise(resolve => {
+        redirector.close(() => {
+          resolve(undefined);
+        });
+      }),
+  );
+  const redirectAddr = redirector.address();
+  assert.ok(redirectAddr !== null && typeof redirectAddr !== 'string');
+
+  const client = new FetchGr8rClient({ url: `http://127.0.0.1:${redirectAddr.port}`, token: 'secret', env: {} });
+  await assert.rejects(client.supportsIdempotencyKeys());
+  await assert.rejects(client.request('POST', '/tasks', { project: 'AA', title: 'Redirected write' }), error => isOutcomeUnknown(error));
+  assert.equal(targetHits, 0);
 });

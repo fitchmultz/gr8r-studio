@@ -132,6 +132,7 @@ export class FetchGr8rClient {
     const init = {
       method,
       headers: { accept: 'application/json', ...headers },
+      redirect: /** @type {const} */ ('error'),
       signal: combined,
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     };
