@@ -10,7 +10,6 @@ import { S } from '../core/store.js';
 
 export function enhanceSelects(root = document) {
   for (const sel of root.querySelectorAll('select.select:not([data-enhanced])')) {
-    if (sel.options.length > 50) continue;
     sel.dataset.enhanced = '1';
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -78,10 +77,14 @@ export const selectMenu = {
     document.body.appendChild(menu);
     const r = btn.getBoundingClientRect();
     menu.style.minWidth = Math.max(r.width, 160) + 'px';
+    const below = Math.max(0, innerHeight - r.bottom - 12);
+    const above = Math.max(0, r.top - 12);
+    const openAbove = below < menu.offsetHeight && above > below;
+    menu.style.setProperty('--pop-available-height', Math.max(80, openAbove ? above : below) + 'px');
     const h = menu.offsetHeight,
       w = menu.offsetWidth;
     menu.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + 'px';
-    menu.style.top = (r.bottom + 4 + h > innerHeight - 8 ? Math.max(8, r.top - 4 - h) : r.bottom + 4) + 'px';
+    menu.style.top = (openAbove ? Math.max(8, r.top - 4 - h) : Math.min(r.bottom + 4, Math.max(8, innerHeight - h - 8))) + 'px';
     menu.addEventListener('mousedown', e => e.preventDefault());
     menu.addEventListener('click', e => {
       const it = e.target.closest('.mi');
@@ -92,23 +95,47 @@ export const selectMenu = {
     menu.addEventListener('keydown', e => {
       const items = [...menu.querySelectorAll('.mi')];
       const i = items.indexOf(document.activeElement);
+      const focusItem = el => {
+        el?.scrollIntoView({ block: 'nearest' });
+        el?.focus({ preventScroll: true });
+      };
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         e.stopPropagation();
-        items[Math.min(items.length - 1, i + 1)]?.focus();
+        focusItem(items[Math.min(items.length - 1, i + 1)]);
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         e.stopPropagation();
-        items[Math.max(0, i - 1)]?.focus();
+        focusItem(items[Math.max(0, i - 1)]);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        e.stopPropagation();
+        focusItem(items[0]);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        e.stopPropagation();
+        focusItem(items[items.length - 1]);
       } else if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         this.close(true);
       } else if (e.key === 'Tab') {
         this.close(true);
+      } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        const now = Date.now();
+        this.typed = now - (this.typedAt || 0) > 700 ? e.key.toLowerCase() : (this.typed || '') + e.key.toLowerCase();
+        this.typedAt = now;
+        const start = this.typed.length === 1 ? (i + 1) % items.length : Math.max(0, i);
+        const ordered = [...items.slice(start), ...items.slice(0, start)];
+        const hit =
+          ordered.find(el => el.textContent.trim().toLowerCase().startsWith(this.typed)) ||
+          ordered.find(el => el.textContent.trim().toLowerCase().includes(this.typed));
+        focusItem(hit);
       }
     });
-    Object.assign(this, { el: menu, sel, btn });
+    Object.assign(this, { el: menu, sel, btn, typed: '', typedAt: 0 });
     btn.setAttribute('aria-expanded', 'true');
     const active = menu.querySelector('[aria-selected="true"]') || menu.querySelector('.mi');
     active?.scrollIntoView({ block: 'nearest' });
@@ -132,6 +159,8 @@ export const selectMenu = {
     this.btn?.setAttribute('aria-expanded', 'false');
     if (refocus && this.btn?.isConnected) this.btn.focus({ preventScroll: true });
     this.el = this.sel = this.btn = null;
+    this.typed = '';
+    this.typedAt = 0;
   },
 };
 document.addEventListener(
