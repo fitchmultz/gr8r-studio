@@ -32,6 +32,7 @@ export function renderShell() {
     <main class="main" id="main">
       ${renderTopbar()}
       ${u.syncError ? `<div class="offline-bar" role="alert">${ic('wifi-off', 15)}<span><b>Sync paused.</b> ${esc(u.syncError)}</span><span class="sp"></span><button class="btn btn-sm btn-secondary${u.retryingSync ? ' is-loading' : ''}" data-a="retryOnline"${u.retryingSync ? ' disabled aria-busy="true"' : ''}>Try again</button></div>` : ''}
+      ${u.persistError ? `<div class="offline-bar" role="alert">${ic('circle-alert', 15)}<span><b>Changes not saved locally.</b> ${esc(u.persistError)} Reloading may lose unsaved edits.</span></div>` : ''}
       <div class="content ${u.fx.route ? 'fx-route' : ''}" id="main-content" tabindex="-1" data-keep="c:${u.route}:${u.params.id || ''}:${u.params.tab || ''}:${u.params.sec || ''}">${u.loading ? skeleton() : renderPage()}</div>
     </main>
     ${renderBottomNav()}

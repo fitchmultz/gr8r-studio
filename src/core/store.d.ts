@@ -39,6 +39,7 @@ export declare function appendFeedPage(
 ): boolean;
 export declare function rebasePendingSave(newRev: number, serverState: WorkspaceState, ackedBlob: WorkspaceState): void;
 export declare function setOnSave(fn: (() => void) | null): (() => void) | null;
+export declare function setOnPersistError(fn: ((message: string) => void) | null): ((message: string) => void) | null;
 export declare function save(): void;
 export declare function captureUndo(
   select: Record<string, (row: Record<string, unknown>) => boolean | ReadonlyArray<string>>,

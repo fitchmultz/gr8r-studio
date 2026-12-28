@@ -74,6 +74,7 @@ export const S = {
     palette: null,
     loading: false,
     syncError: '',
+    persistError: '',
     retryingSync: false,
     sel: new Set(),
     composer: null,
@@ -153,6 +154,13 @@ export function setColdWorkspace() {
 export function blobNow(r) {
   return { rev: r, data: S.data, prefs: S.prefs, views: syncedBase?.views ?? {}, collapsed: syncedBase?.collapsed ?? false };
 }
+let onPersistError = null;
+export const setOnPersistError = fn => (onPersistError = fn);
+function setPersistError(message) {
+  if (S.ui.persistError === message) return;
+  S.ui.persistError = message;
+  onPersistError?.(message);
+}
 function persist() {
   writeCache({
     ...(pendingSave || syncedBase || blobNow(rev)),
@@ -163,10 +171,10 @@ function persist() {
     ...(pendingSave && !syncedBase && editBase ? { editBase } : {}),
   }).then(
     ok => {
-      S.ui.persistError = ok ? '' : 'Offline cache storage is unavailable.';
+      setPersistError(ok ? '' : 'Offline cache storage is unavailable.');
     },
     err => {
-      S.ui.persistError = err instanceof Error ? err.message : String(err);
+      setPersistError(err instanceof Error ? err.message : String(err));
       console.error('Failed to persist workspace cache:', err);
     },
   );

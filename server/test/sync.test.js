@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 import { createDefaultState } from '../../src/core/domain.js';
-import { S, adoptSyncedState, getPendingSave, getRev, save, setOnSave } from '../../src/core/store.js';
+import { S, adoptSyncedState, getPendingSave, getRev, save, setOnPersistError, setOnSave } from '../../src/core/store.js';
 
 /** @returns {string} */
 function requestUrl(/** @type {string | URL | Request} */ input) {
@@ -518,8 +518,17 @@ await test('idb retries after transient open failure or block and closes abandon
   const prevIdbDesc = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
   t.after(() => {
     restoreProp(globalThis, 'indexedDB', prevIdbDesc);
+    setOnPersistError(null);
     S.ui.persistError = '';
   });
+  await flushImmediate();
+  S.ui.persistError = '';
+  /** @type {string[]} */
+  const rendered = [];
+  setOnPersistError(() => {
+    rendered.push(renderShell());
+  });
+  assert.doesNotMatch(renderShell(), /Changes not saved locally/);
   /** @typedef {{ close: () => void; objectStoreNames?: { contains: () => boolean }; onversionchange?: (() => void) | null; transaction?: () => FakeTx }} FakeDb */
   /** @typedef {{ oncomplete: (() => void) | null; onabort: (() => void) | null; error: Error | null; objectStore: () => { get: (k: string) => FakeGetRequest; put: (v: unknown, k: string) => void } }} FakeTx */
   /** @typedef {{ result: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null }} FakeGetRequest */
@@ -587,6 +596,9 @@ await test('idb retries after transient open failure or block and closes abandon
   save();
   await flushImmediate();
   assert.match(S.ui.persistError ?? '', /unavailable/i);
+  assert.equal(rendered.length, 1);
+  assert.match(rendered[0] ?? '', /class="offline-bar"[^>]*role="alert"[\s\S]*Changes not saved locally\.[\s\S]*unavailable/i);
+  assert.match(renderShell(), /Changes not saved locally\.[\s\S]*Reloading may lose unsaved edits\./);
   assert.equal(await readCache().then(() => 'ok'), 'ok');
   assert.ok(lateReq);
   lateReq.result = {
@@ -599,6 +611,12 @@ await test('idb retries after transient open failure or block and closes abandon
   assert.equal(await writeCache({ rev: 2 }), true);
   assert.deepEqual(await readCache(), { rev: 2 });
   assert.equal(calls, 3);
+  save();
+  await flushImmediate();
+  assert.equal(S.ui.persistError, '');
+  assert.equal(rendered.length, 2);
+  assert.doesNotMatch(rendered[1] ?? '', /Changes not saved locally/);
+  assert.doesNotMatch(renderShell(), /Changes not saved locally/);
 });
 
 await test('initSync teardown aborts in-flight pulls and ignores late-resolving responses', async t => {
