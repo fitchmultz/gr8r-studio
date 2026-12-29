@@ -5,8 +5,8 @@ import { test } from 'node:test';
 import { Gr8rProxy, Gr8rSettingsKind } from '../../roam/settings.ts';
 import { stageRoamPlugin } from './roam-fixture.js';
 
-const { BACKGROUND_CONTEXT: context, until, withTicks } = await import('@earendil-works/pi-roam/v1');
-const { OneThing, Things } = await import('@earendil-works/pi-roam/v1/server');
+const { BACKGROUND_CONTEXT: context, PolicyValuesView, until, withTicks } = await import('@earendil-works/pi-roam/v1');
+const { OneThing, ThingKinds, Things } = await import('@earendil-works/pi-roam/v1/server');
 const { PolicySnapshots, TEST_MODEL_PROVIDER, owner, testHarness, testServer, within } = await import('@earendil-works/pi-roam/v1/testing');
 const { fauxAssistantMessage, fauxText, fauxToolCall } = await import('@earendil-works/pi-roam/v1/worker');
 const { HarnessPlugins } = await import('@earendil-works/pi-roam/v1/worker/harness');
@@ -21,6 +21,97 @@ async function settingsSeed(server) {
     return { workspace, thing };
   }, context);
 }
+
+await test('the vault follows a pi.json URL change before the native settings push reaches storage', async t => {
+  const { directory: plugin, close } = await stageRoamPlugin();
+  t.after(close);
+  const server = await testServer({ plugins: [plugin, TEST_MODEL_PROVIDER] }, context);
+  t.after(() => server.close(context));
+  const harness = await testHarness(server, { plugins: [plugin] }, context);
+  t.after(() => harness.close(context));
+  const seed = await settingsSeed(server);
+  const principal = await owner(server, context);
+  const before = 'https://stored.gr8r.test';
+  const after = 'https://policy.gr8r.test';
+  const originalFetch = globalThis.fetch;
+  /** @type {Array<{ url: string; token: string | null }>} */
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ input, /** @type {RequestInit} */ init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (!url.hostname.endsWith('.gr8r.test')) {
+      return originalFetch(input, init);
+    }
+    calls.push({ url: url.href, token: new Headers(init.headers).get('authorization') });
+    return Response.json({ projects: [] });
+  });
+  await server.host.root(
+    async ctx => {
+      const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
+      assert.ok(edit);
+      await edit.setToken({ token: 'displaced-policy-test-credential', url: before }, ctx);
+    },
+    context,
+    { principal },
+  );
+  await harness.held(seed.thing, held => held.granted.has('read'), within('Gr8r policy test settings', context));
+
+  // The real restore gate pauses native policy pushes while the new file is installed.
+  const { restore } = await server.host.root(async ctx => (await ctx.get(Things, {})).beginRestore({ kind: Gr8rSettingsKind.name }, ctx), context);
+  try {
+    const kind = (await server.host.registry(ThingKinds, context)).value.get(Gr8rSettingsKind.name)?.value.policy;
+    assert.ok(kind);
+    await writeFile(join(server.dataDir, 'pi.json'), JSON.stringify({ kinds: { [Gr8rSettingsKind.name]: { value: { url: after } } } }), { mode: 0o600 });
+    const snapshots = await server.host.registry(PolicySnapshots, context);
+    await until(snapshots, snapshot => snapshot?.compiled.of(kind)?.values.get('url')?.value === after, within('Gr8r URL policy installed', context));
+    await harness.host.root(async ctx => {
+      const proxy = await ctx.get(Gr8rProxy, { session: harness.session, thing: seed.thing });
+      await assert.rejects(proxy.endpoint({}, ctx), /Gr8r server changed/u);
+      await assert.rejects(proxy.request({ apiBase: `${before}/api`, method: 'GET', path: '/projects' }, ctx), /Gr8r server changed/u);
+    }, context);
+    assert.deepEqual(calls, [], 'do not dispatch with the displaced token');
+    await server.host.root(
+      async ctx => {
+        const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
+        assert.ok(edit);
+        await until(edit.url, url => url === after, within('effective policy URL', ctx));
+        await assert.rejects(edit.setToken({ token: 'stale-policy-test-credential', expectedOrigin: before }, ctx), /Gr8r server changed/u);
+      },
+      context,
+      { principal },
+    );
+  } finally {
+    await server.host.root(async ctx => (await ctx.get(Things, {})).endRestore({ restore }, ctx), context);
+  }
+
+  await server.host.root(
+    async ctx => {
+      const policy = await ctx.get(PolicyValuesView, {});
+      await until(
+        policy.values,
+        value =>
+          value?.entries.some(
+            entry => entry.key === Gr8rSettingsKind.name && entry.fields.some(field => field.field === 'url' && field.state.kind === 'pushed'),
+          ) === true,
+        within('Gr8r URL policy pushed', ctx),
+      );
+      const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
+      assert.ok(edit);
+      await until(edit.tokenConfigured, configured => !configured, within('displaced token removed', ctx));
+      await edit.setToken({ token: 'current-policy-test-credential', expectedOrigin: after }, ctx);
+      await edit.configure({ url: `${after}/custom` }, ctx);
+      await until(edit.url, url => url === `${after}/custom`, within('unlocked Gr8r URL changed', ctx));
+    },
+    context,
+    { principal },
+  );
+  await harness.host.root(async ctx => {
+    const proxy = await ctx.get(Gr8rProxy, { session: harness.session, thing: seed.thing });
+    const apiBase = await proxy.endpoint({}, ctx);
+    assert.equal(apiBase, `${after}/custom/api`);
+    await proxy.request({ apiBase, method: 'GET', path: '/projects' }, ctx);
+  }, context);
+  assert.deepEqual(calls, [{ url: `${after}/custom/api/projects`, token: 'Bearer current-policy-test-credential' }]);
+});
 
 await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin, and never return them to a worker', async t => {
   const { directory: plugin, close } = await stageRoamPlugin();

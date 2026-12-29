@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import {
   allow,
   BACKGROUND_CONTEXT,
+  bool,
   constant,
   defineFacet,
   deny,
@@ -12,13 +13,27 @@ import {
   method,
   nul,
   obj,
+  opt,
   str,
   ThingId,
   union,
   type Context,
+  type JsonValue,
+  type PiRoamPrincipal,
+  type Self,
   type Static,
 } from '@earendil-works/pi-roam/v1';
-import { callerKey, checkLocks, Gives, policySnapshot, ServerRuntime, thingServer, type Applied } from '@earendil-works/pi-roam/v1/server';
+import {
+  callerKey,
+  checkLocks,
+  Gives,
+  OneThing,
+  policySnapshot,
+  ServerRuntime,
+  ThingKinds,
+  thingServer,
+  type Applied,
+} from '@earendil-works/pi-roam/v1/server';
 import { Secrets, MAX_SECRET_VALUE_BYTES, valueUnavailable, withSecret } from '@earendil-works/pi-roam/v1/server/secrets';
 import { parseApiBase, DEFAULT_TIMEOUT_MS } from '../cli/client-helpers.js';
 import { asRecord, errorCode, isRecord, optStr, parseJson } from '../cli/json.js';
@@ -28,13 +43,16 @@ import { changes, configurable, defaults, fields, Gr8rProxy, Gr8rSettingsKind, s
 
 // The vault lookup ID lives in this server-only document, never in the thing contract or policy values.
 const vaultedToken = obj({ secretId: str(), tokenOrigin: str() });
-const stored = obj({ value: settings, token: union([vaultedToken, nul()]) });
+const stored = obj({ value: settings, token: union([vaultedToken, nul()]), pushed: opt(changes) });
+type Stored = Static<typeof stored>;
+type SettingsPatch = { [K in keyof Gr8rSettings]?: Gr8rSettings[K] | undefined };
+const initial: Stored = { value: defaults, token: null };
 const Configurations = gr8rPlugin.document('configuration', {
   version: 1,
   schema: stored,
   keyed: true,
   persist: true,
-  initial: () => ({ value: defaults, token: null }),
+  initial: () => ({ ...initial }),
   checkpointWhen: () => true,
 });
 const SettingsStore = gr8rPlugin.local('configuration', {
@@ -42,7 +60,7 @@ const SettingsStore = gr8rPlugin.local('configuration', {
   params: {},
   members: {
     configurations: keyed(stored),
-    configure: method(obj({ thing: ThingId, patch: changes })),
+    configure: method(obj({ thing: ThingId, patch: changes, fromFile: opt(bool()) })),
     fallbackTokenOrigin: method(nul(), union([str(), nul()])),
     setToken: method(obj({ thing: ThingId, update: tokenChange })),
     clearToken: method(obj({ thing: ThingId })),
@@ -50,6 +68,64 @@ const SettingsStore = gr8rPlugin.local('configuration', {
   },
 });
 const written: Applied = { kind: 'written' };
+
+function filePatch(values: ReadonlyMap<string, { readonly value: JsonValue }> | undefined): SettingsPatch {
+  const read = (key: keyof Gr8rSettings) => values?.get(key)?.value;
+  const enabled = read('enabled');
+  const url = read('url');
+  const agent = read('agent');
+  const timeoutMs = read('timeoutMs');
+  return {
+    ...(typeof enabled === 'boolean' ? { enabled } : {}),
+    ...(typeof url === 'string' || url === null ? { url } : {}),
+    ...(typeof agent === 'string' || agent === null ? { agent } : {}),
+    ...(typeof timeoutMs === 'number' || timeoutMs === null ? { timeoutMs } : {}),
+  };
+}
+
+function settingsFile(self: Pick<Self<PiRoamPrincipal>, 'registry' | 'get' | 'derive'>) {
+  const policy = policySnapshot(self);
+  const kinds = self.registry(ThingKinds);
+  const seed = self.get(OneThing, { kind: Gr8rSettingsKind.name }).thing;
+  const file = self.derive([policy, kinds, seed], ([now, registered, thing]) => {
+    const facts = registered.get(Gr8rSettingsKind.name)?.value.policy;
+    const values = facts === undefined ? undefined : now?.compiled.of(facts)?.values;
+    return { thing, patch: filePatch(values) };
+  });
+  return {
+    policy,
+    file,
+    forThing: (thing: ThingId) => (file.value.thing === thing ? file.value.patch : {}),
+  };
+}
+
+function effectiveSettings(saved: Stored, file: SettingsPatch): Gr8rSettings {
+  // Apply a new file value immediately, but keep a later edit once Roam has pushed that default.
+  const effective = <K extends keyof Gr8rSettings>(field: K): Gr8rSettings[K] => {
+    const configured = file[field];
+    return configured === undefined || configured === saved.pushed?.[field] ? saved.value[field] : configured;
+  };
+  return { enabled: effective('enabled'), url: effective('url'), agent: effective('agent'), timeoutMs: effective('timeoutMs') };
+}
+
+function patchedSettings(saved: Stored, patch: SettingsPatch, file: SettingsPatch, fromFile = false): Stored {
+  const pushed: SettingsPatch = { ...saved.pushed };
+  function markPushed<K extends keyof Gr8rSettings>(field: K, changed: Gr8rSettings[K] | undefined): void {
+    if (changed === undefined) {
+      return;
+    }
+    if (fromFile) {
+      pushed[field] = changed;
+    } else if (saved.value[field] === file[field]) {
+      // Roam can mark a matching locked field as pushed without calling our write hook.
+      pushed[field] = saved.value[field];
+    }
+  }
+  for (const field of configurable) {
+    markPushed(field, patch[field]);
+  }
+  return { value: { ...saved.value, ...patch }, token: saved.token, pushed };
+}
 
 function configuredApiBase(url: string | null, home: string): string | undefined {
   let target = url ?? process.env.GR8R_URL;
@@ -104,7 +180,7 @@ export default defineFacet((host, facet) => {
   contributeSkills(facet);
   host.serve(SettingsStore, (_params, self) => {
     const configurations = self.document(Configurations);
-    const policy = policySnapshot(self);
+    const { policy, forThing } = settingsFile(self);
     const secrets = self.get(Secrets, {});
     const runtime = self.registry(ServerRuntime);
     const pending = new Map<ThingId, Promise<null>>();
@@ -135,27 +211,28 @@ export default defineFacet((host, facet) => {
     const editsOf = (from: Gr8rSettings, to: Gr8rSettings) => configurable.map(field => ({ field, from: from[field], to: to[field] }));
     return {
       configurations,
-      configure: ({ thing, patch }, ctx) =>
+      configure: ({ thing, patch, fromFile }, ctx) =>
         editSettings(thing, ctx, async () => {
           checkConnection(patch);
-          const current = (await configurations.get(thing, ctx))?.token ?? null;
-          const apiBase = patch.url === undefined || current === null ? undefined : configuredApiBase(patch.url, runtime.value.home);
-          const origin = apiBase === undefined ? undefined : new URL(apiBase).origin;
-          const displaced = await self.tx(async tx => {
+          const displacedToken = await self.tx(async tx => {
             const draft = await tx.draft(configurations, thing);
-            const next = { ...draft.value, ...patch };
-            const edits = editsOf(draft.value, next);
+            const file = forThing(thing);
+            const next = patchedSettings(draft, patch, file, fromFile);
+            const edits = editsOf(draft.value, next.value);
             tx.check(() => checkLocks(policy, Gr8rSettingsKind.name, thing, edits, ctx));
-            draft.value = next;
-            if (draft.token !== null && patch.url !== undefined && draft.token.tokenOrigin !== origin) {
-              const { secretId } = draft.token;
+            const apiBase =
+              patch.url === undefined || next.token === null ? undefined : configuredApiBase(effectiveSettings(next, file).url, runtime.value.home);
+            const origin = apiBase === undefined ? undefined : new URL(apiBase).origin;
+            const displaced = patch.url !== undefined && next.token?.tokenOrigin !== origin ? (next.token?.secretId ?? null) : null;
+            draft.value = next.value;
+            draft.pushed = next.pushed;
+            if (displaced !== null) {
               draft.token = null;
-              return secretId;
             }
-            return null;
+            return displaced;
           }, ctx);
-          if (displaced !== null) {
-            await secrets.remove({ thing, token: displaced }, BACKGROUND_CONTEXT);
+          if (displacedToken !== null) {
+            await secrets.remove({ thing, token: displacedToken }, BACKGROUND_CONTEXT);
           }
           return null;
         }),
@@ -176,32 +253,36 @@ export default defineFacet((host, facet) => {
           if (input.length > MAX_SECRET_VALUE_BYTES) {
             throw invalid('args', 'The Gr8r API token is too long.');
           }
-          const current = await configurations.get(thing, BACKGROUND_CONTEXT);
-          const next = { ...(current?.value ?? defaults), ...patch };
-          const tokenOrigin = new URL(vaultEndpoint(next.url, runtime.value.home)).origin;
+          const current = (await configurations.get(thing, BACKGROUND_CONTEXT)) ?? initial;
+          const originFor = (saved: Stored, file: SettingsPatch) => new URL(vaultEndpoint(effectiveSettings(saved, file).url, runtime.value.home)).origin;
+          const file = forThing(thing);
+          const tokenOrigin = originFor(patchedSettings(current, patch, file), file);
           if (expectedOrigin !== undefined && expectedOrigin !== tokenOrigin) {
             throw invalid('args', 'The Gr8r server changed. Check the Server URL before saving the token.');
           }
           const value = new TextEncoder().encode(input);
           try {
-            if (Object.keys(patch).length === 0 && current?.token?.tokenOrigin === tokenOrigin) {
-              await secrets.replace({ thing, token: current.token.secretId, value }, BACKGROUND_CONTEXT);
-            } else {
-              const secretId = await secrets.put({ thing, value }, BACKGROUND_CONTEXT);
-              try {
-                await self.tx(async tx => {
-                  const draft = await tx.draft(configurations, thing);
-                  const edits = editsOf(draft.value, next);
-                  tx.check(() => checkLocks(policy, Gr8rSettingsKind.name, thing, edits, ctx));
-                  draft.value = next;
-                  draft.token = { secretId, tokenOrigin };
-                }, BACKGROUND_CONTEXT);
-              } catch (error) {
-                await secrets.remove({ thing, token: secretId }, BACKGROUND_CONTEXT);
-                throw error;
-              }
-              await secrets.keepOnly({ thing, tokens: [secretId] }, BACKGROUND_CONTEXT);
+            const secretId = await secrets.put({ thing, value }, BACKGROUND_CONTEXT);
+            try {
+              await self.tx(async tx => {
+                const draft = await tx.draft(configurations, thing);
+                const next = patchedSettings(draft, patch, forThing(thing));
+                const edits = editsOf(draft.value, next.value);
+                tx.check(() => {
+                  checkLocks(policy, Gr8rSettingsKind.name, thing, edits, ctx);
+                  if (tokenOrigin !== originFor(next, forThing(thing))) {
+                    throw invalid('args', 'The Gr8r server changed. Check the Server URL before saving the token.');
+                  }
+                });
+                draft.value = next.value;
+                draft.pushed = next.pushed;
+                draft.token = { secretId, tokenOrigin };
+              }, BACKGROUND_CONTEXT);
+            } catch (error) {
+              await secrets.remove({ thing, token: secretId }, BACKGROUND_CONTEXT);
+              throw error;
             }
+            await secrets.keepOnly({ thing, tokens: [secretId] }, BACKGROUND_CONTEXT);
             return null;
           } catch {
             throw new Error('Could not save the Gr8r API token.');
@@ -232,7 +313,9 @@ export default defineFacet((host, facet) => {
     implement: ({ thing, self }) => {
       const store = self.get(SettingsStore, {});
       const state = store.configurations.at(thing);
-      const field = <K extends keyof Gr8rSettings>(key: K) => self.derive([state], ([{ value }]) => value[key]);
+      const { file } = settingsFile(self);
+      const value = self.derive([state, file], ([saved, policy]) => effectiveSettings(saved, policy.thing === thing ? policy.patch : {}));
+      const field = <K extends keyof Gr8rSettings>(key: K) => self.derive([value], ([effective]) => effective[key]);
       return {
         enabled: () => field('enabled'),
         url: () => field('url'),
@@ -256,7 +339,7 @@ export default defineFacet((host, facet) => {
         fields,
         read: async (thing, ctx) => (await (await ctx.get(SettingsStore, {})).configurations.get(thing, ctx))?.value ?? defaults,
         apply: async (thing, patch, ctx) => {
-          await (await ctx.get(SettingsStore, {})).configure({ thing, patch }, ctx);
+          await (await ctx.get(SettingsStore, {})).configure({ thing, patch, fromFile: true }, ctx);
           return Object.fromEntries(Object.keys(patch).map(field => [field, written]));
         },
       },
@@ -269,6 +352,7 @@ export default defineFacet((host, facet) => {
     ({ session, thing }, principal, _admitted, self) => {
       const grants = self.get(Gives, { workspace: session, callerKey: callerKey(principal) }).answers;
       const state = self.get(SettingsStore, {}).configurations.at(thing);
+      const { forThing } = settingsFile(self);
       const secrets = self.get(Secrets, {});
       const runtime = self.registry(ServerRuntime);
       function connection() {
@@ -280,7 +364,9 @@ export default defineFacet((host, facet) => {
         ) {
           throw forbidden('These Gr8r Studio settings are not in effect for this session.');
         }
-        const { value, token } = state.value;
+        const saved = state.value;
+        const { token } = saved;
+        const value = effectiveSettings(saved, forThing(thing));
         if (!value.enabled || token === null) {
           throw forbidden('The Gr8r tool or its Roam token is no longer enabled.');
         }
@@ -306,10 +392,15 @@ export default defineFacet((host, facet) => {
           const timeout = AbortSignal.timeout(current.timeoutMs);
           const signal = ctx.abortSignal === undefined ? timeout : AbortSignal.any([ctx.abortSignal, timeout]);
           try {
-            return await withSecret(
+            const result = await withSecret(
               secrets,
               { thing, token: current.secretId },
               async bytes => {
+                // Reading the vault can yield while a policy or settings change takes effect.
+                const live = connection();
+                if (live.apiBase !== apiBase || live.secretId !== current.secretId) {
+                  return null;
+                }
                 const token = new TextDecoder().decode(bytes);
                 const response = await fetch(target, {
                   method: verb,
@@ -333,6 +424,9 @@ export default defineFacet((host, facet) => {
               },
               ctx,
             );
+            if (result !== null) {
+              return result;
+            }
           } catch (error) {
             ctx.abortSignal?.throwIfAborted();
             if (timeout.aborted) {
@@ -344,6 +438,7 @@ export default defineFacet((host, facet) => {
             // oxlint-disable-next-line eslint/preserve-caught-error -- The original error may include credentials.
             throw new Error(reason);
           }
+          throw forbidden('The Gr8r server URL or token changed. Start a new request.');
         },
       };
     },
