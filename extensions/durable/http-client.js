@@ -95,11 +95,8 @@ function first(...values) {
 
 /** @param {string | undefined} url @param {string | undefined} savedUrl */
 function matchesTokenOrigin(url, savedUrl) {
-  if (url === undefined || savedUrl === undefined) {
-    return true;
-  }
-  const origin = URL.parse(url)?.origin;
-  return origin !== undefined && origin === URL.parse(savedUrl)?.origin;
+  const origin = url === undefined ? undefined : URL.parse(url)?.origin;
+  return origin !== undefined && savedUrl !== undefined && origin === URL.parse(savedUrl)?.origin;
 }
 
 /** @param {FetchOptions} options @param {Record<string, string | undefined>} env */
@@ -107,8 +104,16 @@ function explicitToken(options, env) {
   if (options.authorizedRequest !== undefined) {
     return;
   }
-  const useEnvToken = matchesTokenOrigin(first(options.url), first(env.GR8R_URL));
+  const envUrl = first(env.GR8R_URL);
+  const useEnvToken = matchesTokenOrigin(first(options.url, envUrl), envUrl);
   return first(options.token, useEnvToken ? env.GR8R_TOKEN : undefined);
+}
+
+/** @param {string | undefined} url @param {string | undefined} token */
+function requireTokenUrl(url, token) {
+  if (url === undefined && token !== undefined) {
+    throw new Error('Gr8r token has no server URL. Set url alongside token in ~/.config/gr8r/config.json or supply GR8R_URL and GR8R_TOKEN together.');
+  }
 }
 
 export class FetchGr8rClient {
@@ -143,9 +148,12 @@ export class FetchGr8rClient {
           })
         : {};
     const savedUrl = first(optStr(config, 'url'));
+    const targetUrl = url ?? savedUrl;
+    const fileToken = useLocalToken ? first(optStr(config, 'token')) : undefined;
+    requireTokenUrl(first(targetUrl, options.defaultUrl), fileToken);
     // A saved token belongs to its saved origin, even when a setting or GR8R_URL overrides the URL.
-    const savedToken = useLocalToken && matchesTokenOrigin(url, savedUrl) ? optStr(config, 'token') : undefined;
-    return new FetchGr8rClient({ ...options, env, url: url ?? savedUrl, token: token ?? savedToken });
+    const savedToken = matchesTokenOrigin(targetUrl, savedUrl) ? fileToken : undefined;
+    return new FetchGr8rClient({ ...options, env, url: targetUrl, token: token ?? savedToken });
   }
 
   /** @param {FetchOptions} [options] */
@@ -153,8 +161,8 @@ export class FetchGr8rClient {
     const env = options.env ?? readGlobalProcessEnv();
     const explicitUrl = first(options.url, env.GR8R_URL, options.defaultUrl);
     const token = explicitToken(options, env);
-    if (explicitUrl === undefined && token !== undefined) {
-      throw new Error('Gr8r token has no server URL. Set url alongside token in ~/.config/gr8r/config.json or supply GR8R_URL and GR8R_TOKEN together.');
+    if (options.authorizedRequest === undefined) {
+      requireTokenUrl(explicitUrl, first(options.token, env.GR8R_TOKEN));
     }
     this.apiBase = normalizeApiBase(explicitUrl ?? DEFAULT_URL);
     this.sessionId = options.sessionId;
@@ -195,7 +203,8 @@ export class FetchGr8rClient {
       const text = await response.text();
       return { status: response.status, headers: response.headers, text, json: parseBody(text) };
     } catch (error) {
-      if (method === 'GET') {
+      const refusal = this.authorizedRequest === undefined ? undefined : errorCode(error);
+      if (method === 'GET' || refusal === 'forbidden' || refusal === 'invalid') {
         throw error;
       }
       throw annotateError(new Error(errorMessage(error), { cause: error }), { outcomeUnknown: true });

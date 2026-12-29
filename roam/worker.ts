@@ -17,12 +17,12 @@ import { contributeSkills } from './own.ts';
 import { gr8rPlugin } from './plugin.ts';
 import { Gr8rProxy, Gr8rSettingsKind } from './settings.ts';
 
-function vaultedClient(session: SessionId, thing: ThingId): typeof FetchGr8rClient.create {
+export function vaultedClient(session: SessionId, thing: ThingId): typeof FetchGr8rClient.create {
   return async (options, env, context = BACKGROUND_CONTEXT) => {
     const params = { session, thing };
-    const apiBase = await chord(async ctx => (await ctx.get(Gr8rProxy, params)).endpoint({}, ctx), context);
+    const { apiBase, url } = await chord(async ctx => (await ctx.get(Gr8rProxy, params)).endpoint({}, ctx), context);
     if (apiBase === null) {
-      return FetchGr8rClient.create(options, env, context);
+      return FetchGr8rClient.create({ ...options, url: url ?? undefined }, env, context);
     }
     return FetchGr8rClient.create(
       {

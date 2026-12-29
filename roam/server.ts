@@ -1,5 +1,5 @@
 import { readFileSync, unwatchFile, watchFile } from 'node:fs';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import {
   allow,
   BACKGROUND_CONTEXT,
@@ -9,6 +9,7 @@ import {
   deny,
   forbidden,
   invalid,
+  isChordError,
   keyed,
   method,
   nul,
@@ -20,6 +21,7 @@ import {
   union,
   type Context,
   type JsonValue,
+  type MessageData,
   type PiRoamPrincipal,
   type Self,
   type Static,
@@ -34,13 +36,27 @@ import {
   ThingKinds,
   thingServer,
   type Applied,
+  type Converted,
+  type FieldInput,
 } from '@earendil-works/pi-roam/v1/server';
 import { Secrets, MAX_SECRET_VALUE_BYTES, valueUnavailable, withSecret } from '@earendil-works/pi-roam/v1/server/secrets';
 import { parseApiBase, DEFAULT_TIMEOUT_MS } from '../cli/client-helpers.js';
 import { asRecord, errorCode, isRecord, optStr, parseJson } from '../cli/json.js';
+import { settingsMessages } from './messages.ts';
 import { contributeSkills } from './own.ts';
 import { gr8rPlugin } from './plugin.ts';
-import { changes, configurable, defaults, fields, Gr8rProxy, Gr8rSettingsKind, settings, tokenChange, type Gr8rSettings } from './settings.ts';
+import {
+  changes,
+  configurable,
+  defaults,
+  fields,
+  Gr8rProxy,
+  Gr8rSettingsKind,
+  settings,
+  tokenChange,
+  tokenOriginChanged,
+  type Gr8rSettings,
+} from './settings.ts';
 
 // The vault lookup ID lives in this server-only document, never in the thing contract or policy values.
 const vaultedToken = obj({ secretId: str(), tokenOrigin: str() });
@@ -70,17 +86,58 @@ const SettingsStore = gr8rPlugin.local('configuration', {
 });
 const written: Applied = { kind: 'written' };
 
-function filePatch(values: ReadonlyMap<string, { readonly value: JsonValue }> | undefined): SettingsPatch {
-  const read = (key: keyof Gr8rSettings) => values?.get(key)?.value;
+function policyUrl(value: JsonValue | undefined): string | null | undefined {
+  return value === null || (typeof value === 'string' && parseApiBase(value) !== undefined) ? value : undefined;
+}
+
+function policyAgent(value: JsonValue | undefined): string | null | undefined {
+  if (value === null) {
+    return null;
+  }
+  const agent = typeof value === 'string' ? value.trim() : '';
+  return agent === '' ? undefined : agent;
+}
+
+function filePatch(read: (key: keyof Gr8rSettings) => JsonValue | undefined): SettingsPatch {
   const enabled = read('enabled');
-  const url = read('url');
-  const agent = read('agent');
+  const url = policyUrl(read('url'));
+  const agent = policyAgent(read('agent'));
   const timeoutMs = read('timeoutMs');
   return {
     ...(typeof enabled === 'boolean' ? { enabled } : {}),
-    ...(url === null || (typeof url === 'string' && parseApiBase(url) !== undefined) ? { url } : {}),
-    ...(typeof agent === 'string' || agent === null ? { agent } : {}),
+    ...(url === undefined ? {} : { url }),
+    ...(agent === undefined ? {} : { agent }),
     ...(typeof timeoutMs === 'number' || timeoutMs === null ? { timeoutMs } : {}),
+  };
+}
+
+function convertField<T extends JsonValue>(input: FieldInput | undefined, value: T | undefined, reason?: MessageData): Converted<T> | undefined {
+  if (input?.kind === 'invalid') {
+    return { kind: 'leftOut', why: input.why };
+  }
+  if (input === undefined) {
+    return undefined;
+  }
+  if (value !== undefined) {
+    return { kind: 'converted', value };
+  }
+  return reason === undefined ? undefined : { kind: 'leftOut', why: reason };
+}
+
+function convertPolicy(inputs: Partial<Record<keyof Gr8rSettings, FieldInput>>) {
+  const patch = filePatch(field => {
+    const input = inputs[field];
+    return input?.kind === 'given' ? input.value : undefined;
+  });
+  const enabled = convertField(inputs.enabled, patch.enabled);
+  const url = convertField(inputs.url, patch.url, settingsMessages.message('urlError'));
+  const agent = convertField(inputs.agent, patch.agent, settingsMessages.message('agentError'));
+  const timeoutMs = convertField(inputs.timeoutMs, patch.timeoutMs);
+  return {
+    ...(enabled === undefined ? {} : { enabled }),
+    ...(url === undefined ? {} : { url }),
+    ...(agent === undefined ? {} : { agent }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
   };
 }
 
@@ -91,7 +148,7 @@ function settingsFile(self: Pick<Self<PiRoamPrincipal>, 'registry' | 'get' | 'de
   const file = self.derive([policy, kinds, seed], ([now, registered, thing]) => {
     const facts = registered.get(Gr8rSettingsKind.name)?.value.policy;
     const values = facts === undefined ? undefined : now?.compiled.of(facts)?.values;
-    return { thing, patch: filePatch(values) };
+    return { thing, patch: filePatch(field => values?.get(field)?.value) };
   });
   return {
     policy,
@@ -165,11 +222,11 @@ function vaultTarget(url: string | null, home: string) {
   }
 }
 
-async function cleanUpSupersededTokens(cleanup: () => Promise<null>): Promise<void> {
+async function cleanUpSupersededTokens(cleanup: () => Promise<unknown>): Promise<void> {
   try {
     await cleanup();
   } catch {
-    reportWarning('Gr8r Studio: could not remove superseded vault tokens after saving settings.', BACKGROUND_CONTEXT);
+    reportWarning('Gr8r Studio: could not remove superseded vault tokens.', BACKGROUND_CONTEXT);
   }
 }
 
@@ -189,11 +246,29 @@ function safeResponse(text: string, token: string, config: boolean): string {
 }
 
 function checkConnection(patch: Partial<Gr8rSettings>): void {
-  if (typeof patch.url === 'string' && parseApiBase(patch.url) === undefined) {
+  if (patch.url !== undefined && policyUrl(patch.url) === undefined) {
     throw invalid('args', 'Enter an absolute HTTP or HTTPS URL without credentials or a query string.');
   }
-  if (typeof patch.agent === 'string' && patch.agent.trim() === '') {
+  if (patch.agent !== undefined && policyAgent(patch.agent) === undefined) {
     throw invalid('args', 'Enter an agent name, or leave it blank.');
+  }
+}
+
+function changedTokenOrigin() {
+  return invalid('args', 'The Gr8r server changed. Check the Server URL before saving the token.', { code: tokenOriginChanged });
+}
+
+function requestTarget(apiBase: string, path: string) {
+  const base = new URL(apiBase);
+  const target = new URL(apiBase + path);
+  if (!path.startsWith('/') || target.origin !== base.origin || !target.pathname.startsWith(`${base.pathname}/`) || target.hash !== '') {
+    throw invalid('args', 'Invalid Gr8r API path.');
+  }
+  try {
+    const route = posix.normalize(decodeURIComponent(target.pathname.slice(base.pathname.length)));
+    return { target, config: route === '/config' || route === '/config/' };
+  } catch {
+    throw invalid('args', 'Invalid Gr8r API path.');
   }
 }
 
@@ -207,6 +282,18 @@ export default defineFacet((host, facet) => {
     const fallbackTokenOrigin = self.writable<string | null>(null);
     self.open(
       async ctx => {
+        await cleanUpSupersededTokens(async () => {
+          // A stored token can be inactive without being superseded.
+          for await (const key of configurations.keys(ctx)) {
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Every write keys this document by a ThingId.
+            const thing = key as ThingId;
+            const saved = await configurations.get(thing, ctx);
+            if (saved !== undefined) {
+              const tokens = saved.token === null ? [] : [saved.token.secretId];
+              await cleanUpSupersededTokens(() => secrets.keepOnly({ thing, tokens }, ctx));
+            }
+          }
+        });
         const refresh = () => {
           if (ctx.abortSignal?.aborted !== true) {
             fallbackTokenOrigin.set(vaultTarget(null, runtime.value.home)?.origin ?? null);
@@ -291,16 +378,15 @@ export default defineFacet((host, facet) => {
           if (input.length > MAX_SECRET_VALUE_BYTES) {
             throw invalid('args', 'The Gr8r API token is too long.');
           }
+          const urlOf = (saved: Stored) => (patch.url === undefined ? effectiveSettings(saved, forThing(thing)).url : patch.url);
           const current = (await configurations.get(thing, BACKGROUND_CONTEXT)) ?? initial;
-          const originOf = (url: string | null) => new URL(vaultEndpoint(url, runtime.value.home)).origin;
-          const file = forThing(thing);
-          const url = effectiveSettings(patchedSettings(current, patch, file), file).url;
-          const tokenOrigin = originOf(url);
+          const url = urlOf(current);
+          const tokenOrigin = new URL(vaultEndpoint(url, runtime.value.home)).origin;
           if (url === null) {
             fallbackTokenOrigin.set(tokenOrigin);
           }
-          if (expectedOrigin !== undefined && expectedOrigin !== tokenOrigin) {
-            throw invalid('args', 'The Gr8r server changed. Check the Server URL before saving the token.');
+          if (expectedOrigin !== tokenOrigin) {
+            throw changedTokenOrigin();
           }
           const value = new TextEncoder().encode(input);
           try {
@@ -312,8 +398,8 @@ export default defineFacet((host, facet) => {
                 const edits = editsOf(draft.value, next.value);
                 tx.check(() => {
                   checkLocks(policy, Gr8rSettingsKind.name, thing, edits, ctx);
-                  if (tokenOrigin !== originOf(effectiveSettings(next, forThing(thing)).url)) {
-                    throw invalid('args', 'The Gr8r server changed. Check the Server URL before saving the token.');
+                  if (vaultTarget(urlOf(next), runtime.value.home)?.origin !== tokenOrigin) {
+                    throw changedTokenOrigin();
                   }
                 });
                 draft.value = next.value;
@@ -321,12 +407,16 @@ export default defineFacet((host, facet) => {
                 draft.token = { secretId, tokenOrigin };
               }, BACKGROUND_CONTEXT);
             } catch (error) {
-              await secrets.remove({ thing, token: secretId }, BACKGROUND_CONTEXT);
+              await cleanUpSupersededTokens(() => secrets.remove({ thing, token: secretId }, BACKGROUND_CONTEXT));
               throw error;
             }
             await cleanUpSupersededTokens(() => secrets.keepOnly({ thing, tokens: [secretId] }, BACKGROUND_CONTEXT));
             return null;
-          } catch {
+          } catch (error) {
+            if (isChordError(error, 'forbidden') || isChordError(error, 'invalid') || isChordError(error, 'unavailable')) {
+              throw error;
+            }
+            // oxlint-disable-next-line eslint/preserve-caught-error -- The original vault error may include credentials.
             throw new Error('Could not save the Gr8r API token.');
           } finally {
             value.fill(0);
@@ -389,6 +479,8 @@ export default defineFacet((host, facet) => {
     policy: {
       value: {
         fields,
+        messages: settingsMessages,
+        convert: async (_thing, inputs) => convertPolicy(inputs),
         read: async (thing, ctx) => (await (await ctx.get(SettingsStore, {})).configurations.get(thing, ctx))?.value ?? defaults,
         apply: async (thing, patch, ctx) => {
           await (await ctx.get(SettingsStore, {})).configure({ thing, patch, fromFile: true }, ctx);
@@ -423,29 +515,27 @@ export default defineFacet((host, facet) => {
           throw forbidden('The Gr8r tool is no longer enabled in this session.');
         }
         if (token === null) {
-          return null;
+          return { url: value.url, vault: null };
         }
         const target = vaultTarget(value.url, runtime.value.home);
-        return target?.origin === token.tokenOrigin
-          ? { apiBase: target.apiBase, secretId: token.secretId, timeoutMs: value.timeoutMs ?? DEFAULT_TIMEOUT_MS }
-          : null;
+        const vault =
+          target?.origin === token.tokenOrigin ? { apiBase: target.apiBase, secretId: token.secretId, timeoutMs: value.timeoutMs ?? DEFAULT_TIMEOUT_MS } : null;
+        return { url: value.url, vault };
       }
       return {
-        endpoint: async () => connection()?.apiBase ?? null,
+        endpoint: async () => {
+          const { url, vault } = connection();
+          return { apiBase: vault?.apiBase ?? null, url };
+        },
         request: async ({ apiBase, method: verb, path, agent, idempotencyKey, body }, ctx) => {
-          const current = connection();
+          const { vault: current } = connection();
           if (current === null) {
             throw forbidden('The Gr8r server changed or its Roam token is no longer enabled. Start a new request.');
           }
           if (apiBase !== current.apiBase) {
             throw forbidden('The Gr8r server URL changed. Start a new request.');
           }
-          const base = new URL(apiBase);
-          const target = new URL(apiBase + path);
-          if (!path.startsWith('/') || target.origin !== base.origin || !target.pathname.startsWith(`${base.pathname}/`) || target.hash !== '') {
-            throw invalid('args', 'Invalid Gr8r API path.');
-          }
-          const config = target.pathname.replace(/\/+$/u, '') === `${base.pathname}/config`;
+          const { target, config } = requestTarget(apiBase, path);
           const timeout = AbortSignal.timeout(current.timeoutMs);
           const signal = ctx.abortSignal === undefined ? timeout : AbortSignal.any([ctx.abortSignal, timeout]);
           try {
@@ -454,7 +544,7 @@ export default defineFacet((host, facet) => {
               { thing, token: current.secretId },
               async bytes => {
                 // Reading the vault can yield while a policy or settings change takes effect.
-                const live = connection();
+                const { vault: live } = connection();
                 if (live?.apiBase !== apiBase || live.secretId !== current.secretId) {
                   return null;
                 }
@@ -486,6 +576,9 @@ export default defineFacet((host, facet) => {
             }
           } catch (error) {
             ctx.abortSignal?.throwIfAborted();
+            if (isChordError(error, 'forbidden')) {
+              throw error;
+            }
             if (timeout.aborted) {
               throw new DOMException('The Gr8r server request timed out.', 'TimeoutError');
             }

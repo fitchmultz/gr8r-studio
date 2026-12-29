@@ -20,7 +20,8 @@ const connectionChanges = {
   timeoutMs: opt(fields.timeoutMs),
 };
 export const changes = obj({ enabled: opt(fields.enabled), ...connectionChanges });
-export const tokenChange = obj({ token: str(), expectedOrigin: opt(str()), ...connectionChanges });
+export const tokenChange = obj({ token: str(), expectedOrigin: str({ min: 1 }), ...connectionChanges });
+export const tokenOriginChanged = 'token-origin-changed';
 export const configurable = ['enabled', 'url', 'agent', 'timeoutMs'] as const;
 export const settingsRead = [...configurable, 'tokenConfigured'] as const;
 
@@ -61,7 +62,7 @@ export const Gr8rProxy = gr8rPlugin.remote('proxy', {
   hostAddress: () => Server(),
   admission: obj({}),
   methods: {
-    endpoint: method(obj({}), fields.url),
+    endpoint: method(obj({}), obj({ apiBase: fields.url, url: fields.url })),
     request: method(
       obj({
         apiBase: str(),

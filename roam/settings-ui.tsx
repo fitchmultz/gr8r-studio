@@ -1,5 +1,5 @@
 import { Button, Field, Input, Stack } from '@earendil-works/elanor-react';
-import { checkValue, type InputOf, type ThingId } from '@earendil-works/pi-roam/v1';
+import { checkValue, isChordError, type InputOf, type ThingId } from '@earendil-works/pi-roam/v1';
 import {
   CheckRow,
   ErrorLine,
@@ -18,8 +18,9 @@ import {
 } from '@earendil-works/pi-roam/v1/web';
 import { useState, type ReactElement, type SubmitEvent } from 'react';
 import { parseApiBase } from '../cli/client-helpers.js';
+import { asRecord } from '../cli/json.js';
 import { settingsMessages } from './messages.ts';
-import { defaults, fields, Gr8rSettingsKind, settingsRead, type Gr8rSettings } from './settings.ts';
+import { defaults, fields, Gr8rSettingsKind, settingsRead, tokenOriginChanged, type Gr8rSettings } from './settings.ts';
 
 const connectionFields = ['url', 'agent', 'timeoutMs'] as const;
 type ConnectionField = (typeof connectionFields)[number];
@@ -104,7 +105,6 @@ function AuthStatus({ configured, saved = false }: { readonly configured: boolea
   const inactiveStatus = saved ? 'savedInactive' : 'notConfigured';
   return (
     <>
-      <RowHeading>{t('token')}</RowHeading>
       <RowNote>{t(configured ? 'configured' : inactiveStatus)}</RowNote>
       <RowNote>{t(configured ? 'vaultAuth' : 'workerAuth')}</RowNote>
     </>
@@ -146,10 +146,12 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
     if (token === '' ? !dirty : tokenOrigin === undefined) {
       return;
     }
-    if (input instanceof HTMLInputElement) {
-      input.value = '';
+    function clearTokenDraft() {
+      if (input instanceof HTMLInputElement) {
+        input.value = '';
+      }
+      setTypedFor(undefined);
     }
-    setTypedFor(undefined);
     const { value } = parsed;
     const patch = {
       ...(draft.url !== saved.url ? { url: value.url } : {}),
@@ -157,11 +159,22 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
       ...(draft.timeoutMs !== saved.timeoutMs ? { timeoutMs: value.timeoutMs } : {}),
     };
     action
-      .run(ctx =>
-        token !== '' && tokenOrigin !== undefined ? edit.setToken({ ...patch, token, expectedOrigin: tokenOrigin }, ctx) : edit.configure(patch, ctx),
-      )
+      .run(async ctx => {
+        if (token === '' || tokenOrigin === undefined) {
+          return edit.configure(patch, ctx);
+        }
+        try {
+          return await edit.setToken({ ...patch, token, expectedOrigin: tokenOrigin }, ctx);
+        } catch (error) {
+          if (isChordError(error, 'invalid') && asRecord(error.details).code === tokenOriginChanged) {
+            clearTokenDraft();
+          }
+          throw error;
+        }
+      })
       .then(result => {
         if (result.kind === 'done') {
+          clearTokenDraft();
           setOverrides({});
         }
       })
@@ -182,9 +195,9 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
       <form onSubmit={save}>
         <Stack align="stretch" gap="small">
           <ConnectionFields pending={action.pending} values={draft} change={(key, value) => setOverrides(state => ({ ...state, [key]: value }))} />
-          <AuthStatus configured={tokenConfigured} saved={tokenSaved} />
           <Field.Root>
             <Field.Label>{t('token')}</Field.Label>
+            <AuthStatus configured={tokenConfigured} saved={tokenSaved} />
             <Input
               key={tokenOrigin}
               type="password"
@@ -231,6 +244,7 @@ export function Gr8rSettingsPage({ held, readOnly }: ThingSettingsProps<typeof G
         <SwitchRow label={t('enable')} checked={held.data.enabled} />
       </RowList>
       <ConnectionFields pending={false} values={toDraft(held.data)} />
+      <RowHeading>{t('token')}</RowHeading>
       <AuthStatus configured={held.data.tokenConfigured} />
     </Stack>
   );

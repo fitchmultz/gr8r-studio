@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict';
 import { unwatchFile } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import files, { mkdir, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { Gr8rProxy, Gr8rSettingsKind } from '../../roam/settings.ts';
+import { isOutcomeUnknown } from '../../cli/json.js';
+import { Gr8rProxy, Gr8rSettingsKind, tokenChange } from '../../roam/settings.ts';
+import { vaultedClient } from '../../roam/worker.ts';
 import { stageRoamPlugin } from './roam-fixture.js';
 
-const { BACKGROUND_CONTEXT: context, PolicyValuesView, until, withTicks } = await import('@earendil-works/pi-roam/v1');
+const { BACKGROUND_CONTEXT: context, checkValue, PolicyValuesView, until, withTicks } = await import('@earendil-works/pi-roam/v1');
 const { Machine, ThisDevice } = await import('@earendil-works/pi-roam/v1/environments');
 const { FileVaultKind } = await import('@earendil-works/pi-roam/v1/secrets');
 const { OneThing, ThingKinds, Things } = await import('@earendil-works/pi-roam/v1/server');
+const { Secrets, withSecret } = await import('@earendil-works/pi-roam/v1/server/secrets');
 const { builtInPlugin, ids, PolicySnapshots, TEST_MODEL_PROVIDER, owner, testHarness, testServer, within } = await import('@earendil-works/pi-roam/v1/testing');
-const { fauxAssistantMessage, fauxText, fauxToolCall } = await import('@earendil-works/pi-roam/v1/worker');
+const { fauxAssistantMessage, fauxText, fauxToolCall, withChordHost } = await import('@earendil-works/pi-roam/v1/worker');
 const { HarnessPlugins } = await import('@earendil-works/pi-roam/v1/worker/harness');
 
 /** @param {import('@earendil-works/pi-roam/v1/testing').TestServer} server */
@@ -40,7 +44,7 @@ await test('committed Gr8r settings saves stay successful when vault cleanup fai
     async ctx => {
       const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
       assert.ok(edit);
-      await edit.setToken({ token: 'first-cleanup-test-token', url: 'https://before.gr8r.test' }, ctx);
+      await edit.setToken({ token: 'first-cleanup-test-token', url: 'https://before.gr8r.test', expectedOrigin: 'https://before.gr8r.test' }, ctx);
 
       // Fail pruning in the real vault without preventing the new secret or settings from being written.
       const database = new DatabaseSync(join(server.dataDir, 'server', 'store.sqlite'));
@@ -51,7 +55,7 @@ await test('committed Gr8r settings saves stay successful when vault cleanup fai
         database.close();
       }
 
-      await edit.setToken({ token: 'new-cleanup-test-token', url: 'https://after.gr8r.test' }, ctx);
+      await edit.setToken({ token: 'new-cleanup-test-token', url: 'https://after.gr8r.test', expectedOrigin: 'https://after.gr8r.test' }, ctx);
       await until(edit.url, url => url === 'https://after.gr8r.test', within('rotated Gr8r URL saved', ctx));
       assert.equal(edit.tokenConfigured.value, true);
       await edit.configure({ url: 'http://worker.gr8r.test' }, ctx);
@@ -64,6 +68,54 @@ await test('committed Gr8r settings saves stay successful when vault cleanup fai
   const warning = warnings.mock.calls.map(call => call.arguments.join(' ')).join('\n');
   assert.equal(warning.match(/could not remove superseded vault tokens/gu)?.length, 2);
   assert.doesNotMatch(warning, /private vault failure details/u);
+});
+
+await test('Roam startup prunes superseded vault entries and keeps the selected Gr8r token', async t => {
+  const { directory: plugin, close } = await stageRoamPlugin();
+  t.after(close);
+  let server = await testServer({ plugins: [plugin] }, context);
+  t.after(() => server.close(context));
+  const seed = await settingsSeed(server);
+  const url = 'https://startup.gr8r.test';
+  const token = 'selected-startup-test-token';
+  await server.host.root(
+    async ctx => {
+      const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
+      assert.ok(edit);
+      await edit.setToken({ token, url, expectedOrigin: url }, ctx);
+    },
+    context,
+    { principal: await owner(server, context) },
+  );
+  function vaultTokens() {
+    const database = new DatabaseSync(join(server.dataDir, 'server', 'store.sqlite'), { readOnly: true });
+    try {
+      return database.prepare('SELECT token FROM "pi.secrets.encrypted-value-store:pi.secrets.encrypted-values" WHERE thing = ?').all(seed.thing);
+    } finally {
+      database.close();
+    }
+  }
+  const selected = vaultTokens()[0]?.token;
+  assert.ok(typeof selected === 'string');
+  await server.host.root(async ctx => {
+    const secrets = await ctx.get(Secrets, {});
+    await secrets.put({ thing: seed.thing, value: new TextEncoder().encode('superseded-startup-test-token') }, ctx);
+  }, context);
+  assert.equal(vaultTokens().length, 2);
+
+  server = await server.restart(context);
+  await server.host.root(async ctx => {
+    const read = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'read');
+    assert.ok(read);
+    await until(read.tokenConfigured, Boolean, within('selected Gr8r token ready on startup', ctx));
+    const secrets = await ctx.get(Secrets, {});
+    const usable = await withSecret(secrets, { thing: seed.thing, token: selected }, value => new TextDecoder().decode(value) === token, ctx);
+    assert.ok(usable);
+  }, context);
+  assert.deepEqual(
+    vaultTokens().map(row => row.token),
+    [selected],
+  );
 });
 
 await test('an invalid fallback file does not block clearing a Gr8r URL and detaching its token', async t => {
@@ -83,9 +135,9 @@ await test('an invalid fallback file does not block clearing a Gr8r URL and deta
     async ctx => {
       const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
       assert.ok(edit);
-      await edit.setToken({ url, token: 'explicit-vault-test-token' }, ctx);
+      await edit.setToken({ url, token: 'explicit-vault-test-token', expectedOrigin: url }, ctx);
       await until(edit.tokenConfigured, Boolean, within('explicit Gr8r token saved', ctx));
-      await assert.rejects(edit.setToken({ url: null, token: 'invalid-fallback-test-token' }, ctx), /Could not read the Gr8r server URL/u);
+      await assert.rejects(edit.setToken({ url: null, token: 'invalid-fallback-test-token', expectedOrigin: url }, ctx), /Could not read the Gr8r server URL/u);
       assert.equal(edit.url.value, url);
       assert.equal(edit.tokenConfigured.value, true);
 
@@ -213,7 +265,7 @@ await test('the vault follows a pi.json URL change before the native settings pu
     async ctx => {
       const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
       assert.ok(edit);
-      await edit.setToken({ token: 'displaced-policy-test-credential', url: before }, ctx);
+      await edit.setToken({ token: 'displaced-policy-test-credential', url: before, expectedOrigin: before }, ctx);
     },
     context,
     { principal },
@@ -245,7 +297,7 @@ await test('the vault follows a pi.json URL change before the native settings pu
     );
     await harness.host.root(async ctx => {
       const proxy = await ctx.get(Gr8rProxy, { session: harness.session, thing: seed.thing });
-      const apiBase = await proxy.endpoint({}, ctx);
+      const { apiBase } = await proxy.endpoint({}, ctx);
       assert.equal(apiBase, `${before}/api`);
       await proxy.request({ apiBase, method: 'GET', path: '/projects' }, ctx);
     }, context);
@@ -254,7 +306,7 @@ await test('the vault follows a pi.json URL change before the native settings pu
     await installPolicyUrl(after);
     await harness.host.root(async ctx => {
       const proxy = await ctx.get(Gr8rProxy, { session: harness.session, thing: seed.thing });
-      assert.equal(await proxy.endpoint({}, ctx), null);
+      assert.deepEqual(await proxy.endpoint({}, ctx), { apiBase: null, url: after });
       await assert.rejects(proxy.request({ apiBase: `${before}/api`, method: 'GET', path: '/projects' }, ctx), /Gr8r server changed/u);
     }, context);
     assert.deepEqual(calls, [], 'do not dispatch with the displaced token');
@@ -265,20 +317,37 @@ await test('the vault follows a pi.json URL change before the native settings pu
         await until(edit.url, url => url === after, within('effective policy URL', ctx));
         assert.equal(edit.tokenConfigured.value, false, 'a token for the displaced origin is not active while the native push waits');
         await assert.rejects(edit.setToken({ token: 'stale-policy-test-credential', expectedOrigin: before }, ctx), /Gr8r server changed/u);
+        await assert.rejects(edit.setToken({ token: 'wrong-target-test-token', url: before, expectedOrigin: after }, ctx), {
+          code: 'invalid',
+          message: /Gr8r server changed/u,
+        });
+        await assert.rejects(edit.setToken({ token: 'restore-test-token', url: before, expectedOrigin: before }, ctx), {
+          code: 'unavailable',
+          message: /restore is under way/u,
+        });
       },
       context,
       { principal },
     );
+    const staleClient = await vaultedClient(harness.session, seed.thing)(
+      { url: before, env: { GR8R_URL: before, GR8R_TOKEN: 'old-origin-worker-test-credential' } },
+      undefined,
+      withChordHost(harness.host, context),
+    );
+    assert.equal(staleClient.apiBase, `${after}/api`);
+    await staleClient.request('GET', '/projects');
+    const workerCalls = [
+      { url: `${after}/api/config`, token: null },
+      { url: `${after}/api/projects`, token: 'Bearer new-origin-worker-test-credential' },
+    ];
+    assert.deepEqual(calls.splice(0), workerCalls);
     harness.respond([
       fauxAssistantMessage([fauxToolCall('gr8r', { action: 'projects' })], { stopReason: 'toolUse' }),
       fauxAssistantMessage([fauxText('Done')]),
     ]);
     assert.equal((await harness.ask('List projects at the policy URL', within('Gr8r policy URL tool call', context))).status, 'done');
     assert.equal(harness.results()[0]?.isError, false);
-    assert.deepEqual(calls.splice(0), [
-      { url: `${after}/api/config`, token: null },
-      { url: `${after}/api/projects`, token: 'Bearer new-origin-worker-test-credential' },
-    ]);
+    assert.deepEqual(calls.splice(0), workerCalls);
   } finally {
     await server.host.root(async ctx => (await ctx.get(Things, {})).endRestore({ restore }, ctx), context);
   }
@@ -306,11 +375,70 @@ await test('the vault follows a pi.json URL change before the native settings pu
   );
   await harness.host.root(async ctx => {
     const proxy = await ctx.get(Gr8rProxy, { session: harness.session, thing: seed.thing });
-    const apiBase = await proxy.endpoint({}, ctx);
+    const { apiBase } = await proxy.endpoint({}, ctx);
     assert.equal(apiBase, `${after}/custom/api`);
     await proxy.request({ apiBase, method: 'GET', path: '/projects' }, ctx);
   }, context);
   assert.deepEqual(calls, [{ url: `${after}/custom/api/projects`, token: 'Bearer current-policy-test-credential' }]);
+});
+
+await test('policy leaves invalid Gr8r fields out, pushes valid siblings, and trims agent names', async t => {
+  const { directory: plugin, close } = await stageRoamPlugin();
+  t.after(close);
+  const server = await testServer({ plugins: [plugin] }, context);
+  t.after(() => server.close(context));
+  const seed = await settingsSeed(server);
+  const url = 'https://stored-gr8r.gr8r.test';
+  await server.host.root(
+    async ctx => {
+      const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
+      assert.ok(edit);
+      const policy = await ctx.get(PolicyValuesView, {});
+      await edit.configure({ url, agent: 'saved agent' }, ctx);
+      await writeFile(
+        join(server.dataDir, 'pi.json'),
+        JSON.stringify({ kinds: { [Gr8rSettingsKind.name]: { value: { url: `${url}?typo`, agent: '   ', timeoutMs: 2345 } } } }),
+        { mode: 0o600 },
+      );
+      const report = await until(
+        policy.values,
+        value =>
+          value?.entries.some(
+            entry =>
+              entry.key === Gr8rSettingsKind.name &&
+              entry.fields.length === 3 &&
+              entry.fields.every(field => field.state.kind === 'leftOut' || field.state.kind === 'pushed' || field.state.kind === 'failed'),
+          ) === true,
+        within('invalid Gr8r policy fields reported', ctx),
+      );
+      const fields = report?.entries.find(entry => entry.key === Gr8rSettingsKind.name)?.fields ?? [];
+      assert.deepEqual(Object.fromEntries(fields.map(field => [field.field, field.state.kind])), {
+        url: 'leftOut',
+        agent: 'leftOut',
+        timeoutMs: 'pushed',
+      });
+      assert.equal(edit.url.value, url);
+      assert.equal(edit.agent.value, 'saved agent');
+      assert.equal(edit.timeoutMs.value, 2345);
+
+      await writeFile(join(server.dataDir, 'pi.json'), JSON.stringify({ kinds: { [Gr8rSettingsKind.name]: { value: { agent: '  policy agent  ' } } } }), {
+        mode: 0o600,
+      });
+      await until(
+        policy.values,
+        value =>
+          value?.entries.some(
+            entry =>
+              entry.key === Gr8rSettingsKind.name &&
+              entry.fields.some(field => field.field === 'agent' && field.state.kind === 'pushed' && field.effective === 'policy agent'),
+          ) === true,
+        within('trimmed Gr8r agent pushed', ctx),
+      );
+      assert.equal(edit.agent.value, 'policy agent');
+    },
+    context,
+    { principal: await owner(server, context) },
+  );
 });
 
 await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin, and never return them to a worker', async t => {
@@ -336,7 +464,7 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
     const authorization = headers.get('authorization');
     assert.equal(init.redirect, 'error');
     calls.push({ url: url.href, token: authorization, agent: headers.get('x-gr8r-agent'), viaProxy: input instanceof URL });
-    if (url.pathname.endsWith('/config')) {
+    if (decodeURIComponent(url.pathname).endsWith('/config')) {
       return Response.json({ token: 'bootstrap-secret', idempotencyKeys: true, idempotencyReplayOnly: true });
     }
     if (url.pathname.endsWith('/echo')) {
@@ -354,16 +482,23 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
       assert.equal(edit.enabled.value, true);
       assert.equal(edit.tokenConfigured.value, false);
       assert.equal(edit.url.value, null);
+      assert.match(checkValue(tokenChange, { token }) ?? '', /expectedOrigin/u);
       await edit.configure({ url: 'http://first.gr8r.test' }, ctx);
-      await assert.rejects(edit.setToken({ token }, ctx), /requires an HTTPS Gr8r server URL/u);
+      await assert.rejects(edit.setToken({ token, expectedOrigin: 'http://first.gr8r.test' }, ctx), /requires an HTTPS Gr8r server URL/u);
       assert.equal(edit.tokenConfigured.value, false);
-      await assert.rejects(edit.setToken({ token, url: 'http://first.gr8r.test/another-path' }, ctx), /requires an HTTPS Gr8r server URL/u);
+      await assert.rejects(
+        edit.setToken({ token, url: 'http://first.gr8r.test/another-path', expectedOrigin: 'http://first.gr8r.test' }, ctx),
+        /requires an HTTPS Gr8r server URL/u,
+      );
       assert.equal(edit.url.value, 'http://first.gr8r.test', 'a failed token save leaves the URL unchanged');
       await edit.setToken({ token, url: 'https://first.gr8r.test', expectedOrigin: 'https://first.gr8r.test', agent: 'roam admin', timeoutMs: 1_500 }, ctx);
       await until(edit.tokenConfigured, Boolean, within('vault token configured', ctx));
       assert.equal(edit.url.value, 'https://first.gr8r.test', 'URL and token become visible together');
       await assert.rejects(edit.setToken({ token: 'stale-tab-token', expectedOrigin: 'https://other.gr8r.test' }, ctx), /Gr8r server changed/u);
-      await assert.rejects(edit.setToken({ token: 'http-token-must-not-save', url: 'http://localhost:3000' }, ctx), /requires an HTTPS Gr8r server URL/u);
+      await assert.rejects(
+        edit.setToken({ token: 'http-token-must-not-save', url: 'http://localhost:3000', expectedOrigin: 'http://localhost:3000' }, ctx),
+        /requires an HTTPS Gr8r server URL/u,
+      );
       assert.equal(edit.url.value, 'https://first.gr8r.test');
       await edit.configure({ url: 'https://first.gr8r.test/workspace' }, ctx);
       assert.equal(edit.tokenConfigured.value, true, 'the same origin retains its token');
@@ -384,10 +519,12 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
       ['tokenConfigured'],
     );
     const proxy = await ctx.get(Gr8rProxy, { session, thing: seed.thing });
-    const apiBase = await proxy.endpoint({}, ctx);
+    const { apiBase } = await proxy.endpoint({}, ctx);
     assert.equal(apiBase, 'https://first.gr8r.test/workspace/api');
-    const config = await proxy.request({ apiBase, method: 'GET', path: '/config' }, ctx);
-    assert.deepEqual(JSON.parse(config.text), { idempotencyKeys: true, idempotencyReplayOnly: true });
+    for (const path of ['/config', '//config', '/%63onfig']) {
+      const config = await proxy.request({ apiBase, method: 'GET', path }, ctx);
+      assert.deepEqual(JSON.parse(config.text), { idempotencyKeys: true, idempotencyReplayOnly: true });
+    }
     const unauthorized = await proxy.request({ apiBase, method: 'GET', path: '/echo' }, ctx);
     assert.equal(unauthorized.status, 403);
     assert.doesNotMatch(unauthorized.text, /roam-vault-test-credential/u);
@@ -402,6 +539,46 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
     agent: 'roam%20admin',
     viaProxy: true,
   });
+  const client = await vaultedClient(session, seed.thing)({ env: {} }, undefined, withChordHost(harness.host, context));
+  const readingVault = Promise.withResolvers();
+  const resumeRead = Promise.withResolvers();
+  const keyDirectory = join(dirname(server.dataDir), `.${basename(server.dataDir)}.secrets-key-`);
+  const open = files.open;
+  const pause = t.mock.method(files, 'open', async (/** @type {Parameters<typeof open>} */ ...args) => {
+    const [path] = args;
+    if (typeof path === 'string' && path.startsWith(keyDirectory) && path.endsWith('/key')) {
+      readingVault.resolve(undefined);
+      await resumeRead.promise;
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  const dispatched = calls.length;
+  const write = client.request('POST', '/tasks', {}).then(
+    () => ({ kind: /** @type {const} */ ('sent') }),
+    (/** @type {unknown} */ error) => ({ kind: /** @type {const} */ ('refused'), error }),
+  );
+  try {
+    await Promise.race([readingVault.promise, write.then(() => assert.fail('the request settled before reading the vault'))]);
+    await server.host.root(
+      async ctx => {
+        const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
+        assert.ok(edit);
+        await edit.configure({ enabled: false }, ctx);
+      },
+      context,
+      { principal },
+    );
+  } finally {
+    resumeRead.resolve(undefined);
+    pause.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const refusal = await write;
+  assert.equal(refusal.kind, 'refused');
+  assert.match(String(refusal.error), /Gr8r tool is no longer enabled/u);
+  assert.equal(isOutcomeUnknown(refusal.error), false);
+  assert.equal(calls.length, dispatched);
 
   const previous = { GR8R_TOKEN: process.env.GR8R_TOKEN, GR8R_URL: process.env.GR8R_URL };
   process.env.GR8R_TOKEN = 'worker-fallback-token';
@@ -419,6 +596,7 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
     async ctx => {
       const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
       assert.ok(edit);
+      await edit.configure({ enabled: true }, ctx);
       await edit.setToken({ token: 'second-vault-test-credential', url: 'https://other.gr8r.test', expectedOrigin: 'https://other.gr8r.test' }, ctx);
       await until(edit.url, url => url === 'https://other.gr8r.test', within('combined URL and token save', ctx));
       assert.equal(edit.tokenConfigured.value, true, 'the new server is never activated without its replacement token');
@@ -429,7 +607,7 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
   );
   await harness.host.root(async ctx => {
     const proxy = await ctx.get(Gr8rProxy, { session, thing: seed.thing });
-    const apiBase = await proxy.endpoint({}, ctx);
+    const { apiBase } = await proxy.endpoint({}, ctx);
     assert.ok(apiBase !== null);
     await proxy.request({ apiBase, method: 'GET', path: '/projects' }, ctx);
     assert.equal(calls.at(-1)?.token, 'Bearer second-vault-test-credential');

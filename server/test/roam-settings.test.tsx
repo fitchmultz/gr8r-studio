@@ -46,12 +46,20 @@ for (const viewport of [DESKTOP, PHONE]) {
     await user.click(save);
     await screen.findByText('Configured', { exact: true });
     assert.equal(input.type, 'password');
-    assert.equal(input.value, '');
+    await waitFor(() => assert.equal(input.value, ''));
     assert.doesNotMatch(document.body.innerHTML, /original-vault-token/u);
+    await user.type(input, 'replacement vault token');
+    await user.click(screen.getByRole('button', { name: 'Replace token' }));
+    await screen.findByText('Enter a Gr8r API token without spaces.');
+    assert.equal(input.value, 'replacement vault token');
+    assert.equal(screen.getAllByText('API token', { exact: true }).length, 1);
+    await user.clear(input);
     await user.type(input, 'replacement-vault-token');
     await user.click(screen.getByRole('button', { name: 'Replace token' }));
-    await waitFor(() => assert.ok(!input.disabled));
-    assert.equal(input.value, '');
+    await waitFor(() => {
+      assert.equal(input.disabled, false);
+      assert.equal(input.value, '');
+    });
     assert.doesNotMatch(document.body.innerHTML, /replacement-vault-token/u);
     await user.click(screen.getByRole('button', { name: 'Remove token' }));
     await screen.findByText('Not configured', { exact: true });
@@ -101,5 +109,5 @@ await it('clears the draft and lets an admin remove an inactive token after the 
   await user.type(input, 'confirmed-fallback-vault-token');
   await user.click(retry);
   await screen.findByText('Configured', { exact: true });
-  assert.equal(input.value, '');
+  await waitFor(() => assert.equal(input.value, ''));
 });
