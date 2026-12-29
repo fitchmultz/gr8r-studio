@@ -363,6 +363,7 @@ export default defineFacet((host, facet) => {
         return {
           ...connection,
           tokenConfigured: saved.token !== null && saved.token.tokenOrigin === origin,
+          tokenSaved: saved.token !== null,
         };
       });
       const field = <K extends keyof typeof value.value>(key: K) => self.derive([value], ([effective]) => effective[key]);
@@ -372,6 +373,7 @@ export default defineFacet((host, facet) => {
         agent: () => field('agent'),
         timeoutMs: () => field('timeoutMs'),
         tokenConfigured: () => field('tokenConfigured'),
+        tokenSaved: () => field('tokenSaved'),
         configure: (patch, ctx) => store.configure({ thing, patch }, ctx),
         fallbackTokenOrigin: () => store.fallbackTokenOrigin,
         setToken: (update, ctx) => store.setToken({ thing, update }, ctx),

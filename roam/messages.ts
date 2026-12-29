@@ -99,7 +99,7 @@ export const settingsMessages = gr8rPlugin.messages(
     en: {
       title: 'Gr8r Studio',
       read: 'View Gr8r Studio settings',
-      readTokenDestination: 'View the Gr8r Studio token destination',
+      readTokenDestination: 'View the Gr8r Studio token status and destination',
       edit: 'Edit Gr8r Studio settings and API token',
       hidden: 'The gr8r tool is unavailable here.',
       enable: 'Enable gr8r tool',
@@ -116,6 +116,7 @@ export const settingsMessages = gr8rPlugin.messages(
       saveWithToken: 'Save settings and token',
       token: 'API token',
       configured: 'Configured',
+      savedInactive: 'Saved (inactive)',
       notConfigured: 'Not configured',
       set: 'Set token',
       replace: 'Replace token',
@@ -129,7 +130,7 @@ export const settingsMessages = gr8rPlugin.messages(
     de: {
       title: 'Gr8r Studio',
       read: 'Gr8r-Studio-Einstellungen ansehen',
-      readTokenDestination: 'Ziel des Gr8r Studio API-Tokens ansehen',
+      readTokenDestination: 'Status und Ziel des Gr8r Studio API-Tokens ansehen',
       edit: 'Gr8r-Studio-Einstellungen und API-Token bearbeiten',
       hidden: 'Das gr8r-Werkzeug ist hier nicht verfügbar.',
       enable: 'gr8r-Werkzeug aktivieren',
@@ -146,6 +147,7 @@ export const settingsMessages = gr8rPlugin.messages(
       saveWithToken: 'Einstellungen und Token speichern',
       token: 'API-Token',
       configured: 'Eingerichtet',
+      savedInactive: 'Gespeichert (inaktiv)',
       notConfigured: 'Nicht eingerichtet',
       set: 'Token hinterlegen',
       replace: 'Token ersetzen',

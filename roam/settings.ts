@@ -30,7 +30,7 @@ export const Gr8rSettingsKind = gr8rPlugin.thing('settings', {
   make: { atLeast: admin },
   placeAtLeast: admin,
   override: true,
-  state: { ...fields, tokenConfigured: bool(), fallbackTokenOrigin: fields.url },
+  state: { ...fields, tokenConfigured: bool(), tokenSaved: bool(), fallbackTokenOrigin: fields.url },
   methods: {
     configure: method(changes),
     setToken: method(tokenChange),
@@ -40,7 +40,7 @@ export const Gr8rSettingsKind = gr8rPlugin.thing('settings', {
     read: { label: settingsMessages.message('read'), gives: settingsRead, atLeast: viewer },
     readTokenDestination: {
       label: settingsMessages.message('readTokenDestination'),
-      gives: ['fallbackTokenOrigin'],
+      gives: ['fallbackTokenOrigin', 'tokenSaved'],
       for: 'people',
       atLeast: admin,
     },

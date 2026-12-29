@@ -33,9 +33,16 @@ function toDraft(values: Gr8rSettings): Draft {
   return { url: values.url ?? '', agent: values.agent ?? '', timeoutMs: values.timeoutMs?.toString() ?? '' };
 }
 
-function parseConnection(draft: Draft) {
-  const url = draft.url.trim();
-  if (url !== '' && parseApiBase(url) === undefined) {
+function parseConnectionUrl(input: string): string | null | undefined {
+  const url = input.trim();
+  if (url === '') {
+    return null;
+  }
+  return parseApiBase(url) === undefined ? undefined : url;
+}
+
+function parseConnection(draft: Draft, url: string | null | undefined) {
+  if (url === undefined) {
     return { error: 'urlError' } as const;
   }
   const timeoutMs = draft.timeoutMs.trim() === '' ? null : Number(draft.timeoutMs);
@@ -43,7 +50,7 @@ function parseConnection(draft: Draft) {
     return { error: 'timeoutError' } as const;
   }
   const agent = draft.agent.trim();
-  return { value: { url: url === '' ? null : url, agent: agent === '' ? null : agent, timeoutMs } };
+  return { value: { url, agent: agent === '' ? null : agent, timeoutMs } };
 }
 
 function ConnectionFields({
@@ -92,12 +99,13 @@ function useTokenOrigin(edit: Editable, url: string | null | undefined): string 
   return origin?.startsWith('https://') === true ? origin : undefined;
 }
 
-function AuthStatus({ configured }: { readonly configured: boolean }): ReactElement {
+function AuthStatus({ configured, saved = false }: { readonly configured: boolean; readonly saved?: boolean }): ReactElement {
   const { t } = useMessages(settingsMessages);
+  const inactiveStatus = saved ? 'savedInactive' : 'notConfigured';
   return (
     <>
       <RowHeading>{t('token')}</RowHeading>
-      <RowNote>{t(configured ? 'configured' : 'notConfigured')}</RowNote>
+      <RowNote>{t(configured ? 'configured' : inactiveStatus)}</RowNote>
       <RowNote>{t(configured ? 'vaultAuth' : 'workerAuth')}</RowNote>
     </>
   );
@@ -113,14 +121,16 @@ function saveLabel(dirty: boolean, hasToken: boolean, configured: boolean) {
 function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly edit: Editable }): ReactElement {
   const { t } = useMessages(settingsMessages);
   const { enabled, tokenConfigured } = held.data;
+  const tokenSaved = useWatch(edit.tokenSaved) === true;
   const action = useAction(held);
   const [overrides, setOverrides] = useState<Partial<Draft>>({});
   const [typedFor, setTypedFor] = useState<string>();
   const saved = toDraft(held.data);
   const draft = { ...saved, ...overrides };
   const dirty = connectionFields.some(field => draft[field] !== saved[field]);
-  const parsed = parseConnection(draft);
-  const tokenOrigin = useTokenOrigin(edit, parsed.value?.url);
+  const url = parseConnectionUrl(draft.url);
+  const parsed = parseConnection(draft, url);
+  const tokenOrigin = useTokenOrigin(edit, url);
   if (typedFor !== undefined && typedFor !== tokenOrigin) {
     setTypedFor(undefined);
   }
@@ -172,7 +182,7 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
       <form onSubmit={save}>
         <Stack align="stretch" gap="small">
           <ConnectionFields pending={action.pending} values={draft} change={(key, value) => setOverrides(state => ({ ...state, [key]: value }))} />
-          <AuthStatus configured={tokenConfigured} />
+          <AuthStatus configured={tokenConfigured} saved={tokenSaved} />
           <Field.Root>
             <Field.Label>{t('token')}</Field.Label>
             <Input
@@ -190,7 +200,7 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
             <Button type="submit" disabled={(!dirty && !hasToken) || parsed.error !== undefined} pending={action.pending}>
               {t(saveLabel(dirty, hasToken, tokenConfigured))}
             </Button>
-            {tokenConfigured ? (
+            {tokenSaved ? (
               <Button
                 type="button"
                 hierarchy="secondary"
@@ -230,7 +240,7 @@ function MakeSettings({ start, prefill, blocked, onState }: SettingsMakeProps & 
   const { t } = useMessages(settingsMessages);
   const [enabled, setEnabled] = useState(prefill?.enabled ?? start.enabled);
   const [draft, setDraft] = useState(() => toDraft({ ...start, ...prefill }));
-  const parsed = parseConnection(draft);
+  const parsed = parseConnection(draft, parseConnectionUrl(draft.url));
   useMakeState(
     onState,
     () => (parsed.value === undefined ? { kind: 'missing', line: t(parsed.error) } : { kind: 'ready', input: { ...parsed.value, enabled } }),

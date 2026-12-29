@@ -169,6 +169,9 @@ await test('a worker uses its own auth after the server fallback origin changes,
       await assert.rejects(edit.setToken({ token: 'stale-fallback-test-token', expectedOrigin: before }, ctx), /Gr8r server changed/u);
       await until(edit.fallbackTokenOrigin, origin => origin === after, within('updated fallback origin', ctx));
       assert.equal(edit.tokenConfigured.value, false);
+      assert.equal(edit.tokenSaved.value, true);
+      await edit.clearToken(ctx);
+      await until(edit.tokenSaved, saved => !saved, within('inactive token removed', ctx));
     },
     context,
     { principal },

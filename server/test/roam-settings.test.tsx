@@ -33,7 +33,17 @@ for (const viewport of [DESKTOP, PHONE]) {
     const input = screen.getByLabelText('API token');
     assert.ok(input instanceof HTMLInputElement);
     await user.type(input, 'original-vault-token');
-    await user.click(screen.getByRole('button', { name: 'Save settings and token' }));
+    await user.clear(timeout);
+    await user.type(timeout, '0');
+    await screen.findByText('Enter a positive whole number of milliseconds (up to 2,147,483,647).');
+    assert.ok(screen.getByLabelText('API token') === input, 'invalid timeout does not remount the password field');
+    assert.equal(input.value, 'original-vault-token');
+    assert.equal(input.disabled, false);
+    const save = screen.getByRole('button', { name: 'Save settings and token' });
+    assert.ok(save instanceof HTMLButtonElement && save.disabled);
+    await user.clear(timeout);
+    await user.type(timeout, '2500');
+    await user.click(save);
     await screen.findByText('Configured', { exact: true });
     assert.equal(input.type, 'password');
     assert.equal(input.value, '');
@@ -57,7 +67,7 @@ for (const viewport of [DESKTOP, PHONE]) {
   });
 }
 
-await it('updates the token status and clears a draft when the fallback server changes', async () => {
+await it('clears the draft and lets an admin remove an inactive token after the fallback server changes', async () => {
   const page = await componentPage({ as: 'owner', facets: [{ name: 'fitchmultz.gr8r', facet: gr8rWeb }] });
   const thing = (await page.things.placesIn(page.pi)).map(place => idOf(Gr8rSettingsKind, place)).find(id => id !== undefined);
   assert.ok(thing);
@@ -74,13 +84,19 @@ await it('updates the token status and clears a draft when the fallback server c
   await user.type(screen.getByLabelText('API token'), 'stale-fallback-vault-token');
   await setGr8rFallbackUrl(updated);
   await screen.findByText(`This token will only be sent to ${updated}.`);
-  await screen.findByText('Not configured', { exact: true });
+  await waitFor(() => assert.ok(screen.queryByText('Configured', { exact: true }) === null));
+  screen.getByText('Saved (inactive)', { exact: true });
   const input = screen.getByLabelText('API token');
   const retry = screen.getByRole('button', { name: 'Set token' });
   assert.ok(input instanceof HTMLInputElement && !input.disabled);
   assert.equal(input.value, '');
   assert.ok(retry instanceof HTMLButtonElement && retry.disabled, 'the admin must reenter the token for the new host');
   assert.equal(page.calls.log.filter(call => call.method === 'setToken').length, 1, 'the old draft is not submitted automatically');
+
+  await user.click(screen.getByRole('button', { name: 'Remove token' }));
+  await screen.findByText('Not configured', { exact: true });
+  assert.ok(screen.queryByRole('button', { name: 'Remove token' }) === null);
+  screen.getByText(`This token will only be sent to ${updated}.`);
 
   await user.type(input, 'confirmed-fallback-vault-token');
   await user.click(retry);
