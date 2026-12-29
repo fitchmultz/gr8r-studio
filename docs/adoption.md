@@ -213,7 +213,7 @@ Added for Pi 6-cell compatibility (Durable export, Roam plugin, idempotency, and
 - `npm run typecheck`: `tsc -p tsconfig.fork-types.json --noEmit && tsc -p tsconfig.fork-node.json --noEmit && tsc -p tsconfig.fork-browser.json --noEmit && tsc -p roam/tsconfig.json --noEmit`
 - `actionlint -shellcheck "$(command -v shellcheck)" .github/workflows/ci.yml`
 - `npm test`: `node --test 'server/test/*.test.js'`
-- `npm run test:roam`: `node --import @earendil-works/pi-roam/v1/testing/register --test server/test/roam-card.test.tsx`
+- `npm run test:roam`: `node --import @earendil-works/pi-roam/v1/testing/register --test server/test/roam-*.test.tsx`
 - `node scripts/verify-6cell-matrix.mjs`: 6-cell compatibility harness across Official and Fitch Pi coding-agent, Durable, and Roam hosts
 - `npm run build`: `vite build`
 - Tier 1 check: `git diff --quiet upstream/main HEAD -- <all 24 Tier 1 paths>`

@@ -29,7 +29,9 @@ import { FetchGr8rClient } from './http-client.js';
  *   sectionKey?: string;
  *   direct?: boolean;
  *   deferred?: boolean;
+ *   createClient?: typeof FetchGr8rClient.create;
  * }} DurableOptions
+ * @typedef {DurableOptions & { createClient: typeof FetchGr8rClient.create }} ClientOptions
  * @typedef {ReturnType<typeof parseToolArgs>} ActionArgs
  * @typedef {Awaited<ReturnType<typeof executeGr8rAction>>} ActionResult
  * @typedef {{ key: string; status: string; title: string; rev: number; apiBase: string; checkedAt: string }} ActiveTask
@@ -359,7 +361,7 @@ async function runAction(call, details, intent, recovering = false) {
  * @param {ExecutionApi} api
  * @param {CallContext} context
  * @param {ReturnType<typeof defineIdentity>} resolveSessionId
- * @param {DurableOptions} options
+ * @param {ClientOptions} options
  * @param {SessionDoc} sessionDoc
  */
 async function execute(rawArgs, api, context, resolveSessionId, options, sessionDoc) {
@@ -382,7 +384,7 @@ async function execute(rawArgs, api, context, resolveSessionId, options, session
       intent = await api.memo('gr8r.intent', context);
     }
     const sessionId = await resolveSessionId(api, context);
-    client = await FetchGr8rClient.create(
+    client = await options.createClient(
       {
         ...options,
         agent: args.agent ?? options.agent,
@@ -413,7 +415,7 @@ async function execute(rawArgs, api, context, resolveSessionId, options, session
   }
 }
 
-/** @param {DurablePrimitives} primitives @param {SessionDoc} sessionDoc @param {DurableOptions} options */
+/** @param {DurablePrimitives} primitives @param {SessionDoc} sessionDoc @param {ClientOptions} options */
 function promptSection(primitives, sessionDoc, options) {
   const guidance = [GR8R_PROMPT_SNIPPET, ...GR8R_PROMPT_GUIDELINES].join('\n');
   return primitives.section(
@@ -424,7 +426,7 @@ function promptSection(primitives, sessionDoc, options) {
         if (!session || session.active.length === 0) {
           return guidance;
         }
-        const client = await FetchGr8rClient.create(options, input.env, context);
+        const client = await options.createClient(options, input.env, context);
         const recent = session.active.filter(task => task.apiBase === client.apiBase).slice(0, 3);
         if (recent.length > 0) {
           const lines = recent.map(task => `${task.key}${task.status === '' ? '' : ` [${task.status}]`} ${task.title}`.trim());
@@ -456,6 +458,8 @@ export function createGr8rDurableExtensionWithPrimitives(primitives, options = {
   }
   const sessionDoc = defineSession(primitives);
   const resolveSessionId = defineIdentity(primitives);
+  /** @type {ClientOptions} */
+  const clientOptions = { ...options, createClient: options.createClient ?? ((...args) => FetchGr8rClient.create(...args)) };
   const durable = options.deferred === true ? { deferred: /** @type {const} */ (true) } : {};
   const placement = options.host === 'roam' ? { direct: options.direct ?? true } : durable;
   const tool = primitives.defineTool({
@@ -466,12 +470,12 @@ export function createGr8rDurableExtensionWithPrimitives(primitives, options = {
     subject: gr8rToolSubject,
     replay: 'safe',
     ...placement,
-    execute: (rawArgs, api, context) => execute(rawArgs, api, context, resolveSessionId, options, sessionDoc),
+    execute: (rawArgs, api, context) => execute(rawArgs, api, context, resolveSessionId, clientOptions, sessionDoc),
   });
   return primitives.defineExtension({
     name: options.extensionName ?? GR8R_DURABLE_EXTENSION_NAME,
     namespace: { name: 'fitchmultz__gr8r', description: GR8R_PROMPT_SNIPPET },
     tools: [tool],
-    sections: [promptSection(primitives, sessionDoc, options)],
+    sections: [promptSection(primitives, sessionDoc, clientOptions)],
   });
 }

@@ -26,6 +26,13 @@ import { asRecord, errorCode, errorMessage, optStr, parseJson } from '../../cli/
  *   sessionName?: string | undefined;
  *   env?: Record<string, string | undefined> | undefined;
  *   fetch?: typeof globalThis.fetch | undefined;
+ *   authorizedRequest?: ((request: {
+ *     method: string;
+ *     path: string;
+ *     headers: Readonly<Record<string, string>>;
+ *     body: string | undefined;
+ *     signal: AbortSignal;
+ *   }) => Promise<{ status: number; text: string; contentType: string | null }>) | undefined;
  *   timeoutMs?: number | undefined;
  *   signal?: AbortSignal | undefined;
  *   defaultUrl?: string | undefined;
@@ -86,6 +93,29 @@ function first(...values) {
   return values.find(value => value !== undefined && value !== '');
 }
 
+/** @param {string | undefined} url @param {string | undefined} savedUrl */
+function matchesTokenOrigin(url, savedUrl) {
+  const origin = url === undefined ? undefined : URL.parse(url)?.origin;
+  return origin !== undefined && savedUrl !== undefined && origin === URL.parse(savedUrl)?.origin;
+}
+
+/** @param {FetchOptions} options @param {Record<string, string | undefined>} env */
+function explicitToken(options, env) {
+  if (options.authorizedRequest !== undefined) {
+    return;
+  }
+  const envUrl = first(env.GR8R_URL);
+  const useEnvToken = matchesTokenOrigin(first(options.url, envUrl), envUrl);
+  return first(options.token, useEnvToken ? env.GR8R_TOKEN : undefined);
+}
+
+/** @param {string | undefined} url @param {string | undefined} token */
+function requireTokenUrl(url, token) {
+  if (url === undefined && token !== undefined) {
+    throw new Error('Gr8r token has no server URL. Set url alongside token in ~/.config/gr8r/config.json or supply GR8R_URL and GR8R_TOKEN together.');
+  }
+}
+
 export class FetchGr8rClient {
   /** @type {boolean | undefined} */
   #idempotent;
@@ -105,27 +135,44 @@ export class FetchGr8rClient {
   static async create(options = {}, executionEnv, context) {
     const env = options.env ?? readGlobalProcessEnv();
     const url = first(options.url, env.GR8R_URL);
-    const token = first(options.token, env.GR8R_TOKEN);
-    const config = url === undefined && token === undefined ? await resolveRemoteConfig(executionEnv, env, context) : {};
-    return new FetchGr8rClient({ ...options, env, url: url ?? optStr(config, 'url'), token: token ?? optStr(config, 'token') });
+    const useLocalToken = options.authorizedRequest === undefined;
+    const token = explicitToken(options, env);
+    const config =
+      url === undefined || (useLocalToken && token === undefined)
+        ? await resolveRemoteConfig(executionEnv, env, context).catch((/** @type {unknown} */ error) => {
+            context?.abortSignal?.throwIfAborted();
+            if (url === undefined || (error instanceof Error && error.name === 'AbortError')) {
+              throw error;
+            }
+            return {};
+          })
+        : {};
+    const savedUrl = first(optStr(config, 'url'));
+    const targetUrl = url ?? savedUrl;
+    const fileToken = useLocalToken ? first(optStr(config, 'token')) : undefined;
+    requireTokenUrl(first(targetUrl, options.defaultUrl), fileToken);
+    // A saved token belongs to its saved origin, even when a setting or GR8R_URL overrides the URL.
+    const savedToken = matchesTokenOrigin(targetUrl, savedUrl) ? fileToken : undefined;
+    return new FetchGr8rClient({ ...options, env, url: targetUrl, token: token ?? savedToken });
   }
 
   /** @param {FetchOptions} [options] */
   constructor(options = {}) {
     const env = options.env ?? readGlobalProcessEnv();
     const explicitUrl = first(options.url, env.GR8R_URL, options.defaultUrl);
-    const explicitToken = first(options.token, env.GR8R_TOKEN);
-    if (explicitUrl === undefined && explicitToken !== undefined) {
-      throw new Error('Gr8r token has no server URL. Set url alongside token in ~/.config/gr8r/config.json or supply GR8R_URL and GR8R_TOKEN together.');
+    const token = explicitToken(options, env);
+    if (options.authorizedRequest === undefined) {
+      requireTokenUrl(explicitUrl, first(options.token, env.GR8R_TOKEN));
     }
     this.apiBase = normalizeApiBase(explicitUrl ?? DEFAULT_URL);
     this.sessionId = options.sessionId;
     const name = options.sessionName ?? env.PI_SESSION_NAME;
     this.agent = first(options.agent, env.GR8R_AGENT) ?? resolveSessionAgentIdentity({ name, id: options.sessionId }) ?? null;
     this.signal = options.signal;
+    this.authorizedRequest = options.authorizedRequest;
     this.fetch = options.fetch ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.#token = explicitToken;
+    this.#token = token;
   }
 
   /**
@@ -138,20 +185,26 @@ export class FetchGr8rClient {
   async #send(method, path, headers, body, signal) {
     const timeout = AbortSignal.timeout(this.timeoutMs);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const payload = body !== undefined ? JSON.stringify(body) : undefined;
     const init = {
       method,
       headers: { accept: 'application/json', ...headers },
       redirect: /** @type {const} */ ('error'),
       signal: combined,
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      ...(payload !== undefined ? { body: payload } : {}),
     };
     combined.throwIfAborted();
     try {
+      if (this.authorizedRequest !== undefined) {
+        const { status, text, contentType } = await this.authorizedRequest({ method, path, headers, body: payload, signal: combined });
+        return { status, text, headers: contentType === null ? undefined : { 'content-type': contentType }, json: parseBody(text) };
+      }
       const response = await this.fetch(this.apiBase + path, init);
       const text = await response.text();
       return { status: response.status, headers: response.headers, text, json: parseBody(text) };
     } catch (error) {
-      if (method === 'GET') {
+      const refusal = this.authorizedRequest === undefined ? undefined : errorCode(error);
+      if (method === 'GET' || refusal === 'forbidden' || refusal === 'invalid') {
         throw error;
       }
       throw annotateError(new Error(errorMessage(error), { cause: error }), { outcomeUnknown: true });
@@ -179,7 +232,7 @@ export class FetchGr8rClient {
     if (this.#idempotent === undefined) {
       const { status, config } = await this.#config(signal);
       const token = optStr(config, 'token');
-      if (status === 200 && token !== undefined && token !== '') {
+      if (this.authorizedRequest === undefined && status === 200 && token !== undefined && token !== '') {
         this.#token ??= token;
       }
     }
@@ -239,10 +292,15 @@ export class FetchGr8rClient {
     }
   }
 
-  /** @param {string} token @param {unknown} body @param {RequestWriteOptions} options */
+  /** @param {AbortSignal | undefined} signal */
+  async #requestToken(signal) {
+    return this.authorizedRequest === undefined ? (this.#token ?? (await this.#refresh(signal))) : undefined;
+  }
+
+  /** @param {string | undefined} token @param {unknown} body @param {RequestWriteOptions} options */
   #headers(token, body, options) {
     return {
-      authorization: `Bearer ${token}`,
+      ...(token !== undefined ? { authorization: `Bearer ${token}` } : {}),
       ...(this.agent !== null && this.agent !== '' ? { 'x-gr8r-agent': encodeURIComponent(this.agent) } : {}),
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
       ...(options.idempotencyKey !== undefined && options.idempotencyKey !== '' ? { 'idempotency-key': options.idempotencyKey } : {}),
@@ -272,11 +330,11 @@ export class FetchGr8rClient {
    */
   async request(method, apiPath, body, signal = this.signal, options = {}) {
     signal?.throwIfAborted();
-    const token = this.#token ?? (await this.#refresh(signal));
+    const token = await this.#requestToken(signal);
     const prepared = this.#prepareRequest(method, apiPath, body, options);
     const headers = this.#headers(token, prepared.body, options);
     let res = await this.#send(prepared.method, prepared.apiPath, headers, prepared.body, signal);
-    if (res.status === 401 || res.status === 403) {
+    if (token !== undefined && (res.status === 401 || res.status === 403)) {
       const replacement = await this.#replacement(token, signal);
       if (replacement !== undefined && (!prepared.replayOnly || this.#idempotentReplayOnly === true)) {
         headers.authorization = `Bearer ${replacement}`;

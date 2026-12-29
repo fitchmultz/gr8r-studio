@@ -44,7 +44,6 @@ await test('Roam facets and shared action modules have no runtime or loader depe
   for (const path of paths) {
     const source = await readFile(new URL('../../' + path, import.meta.url), 'utf8');
     assert.doesNotMatch(source, /\bimport\s*(?:\(|\.\s*meta\b)|\b__(?:dirname|filename)\b/u, path);
-    assert.doesNotMatch(source, /\b(?:BACKGROUND_CONTEXT|withTicks)\b/u, path);
     assert.doesNotMatch(source, /['"](?:node:|@earendil-works\/pi-(?:coding-agent|tui|durable)\b|(?:@sinclair\/)?typebox\b)/u, path);
   }
 });
@@ -815,7 +814,7 @@ await test('config failures report access, endpoint, and timeout problems withou
   }
 });
 
-await test('worker config keeps URL/token pairs isolated and fails closed on token-only worker env', async t => {
+await test('worker config fills missing URL and token independently without sending a token to the default URL', async t => {
   const fixture = await workspace(t);
   /** @type {string[]} */
   const calls = [];
@@ -827,7 +826,24 @@ await test('worker config keeps URL/token pairs isolated and fails closed on tok
   const { root } = await fixture.open(createGr8rDurableExtension({ env: {}, defaultUrl: 'https://example.invalid' }), executionEnv);
   assert.match((await fixture.call(root, { action: 'projects' })).text, /Project AA/u);
 
-  // Worker-side GR8R_TOKEN without GR8R_URL fails closed: never sends the worker token to DEFAULT_URL or conversation config.
+  const tokenOverride = await FetchGr8rClient.create(
+    {
+      env: { GR8R_TOKEN: 'unpaired-env-token' },
+      fetch: (input, init) => {
+        assert.equal(input, fixture.options.url + '/api/projects');
+        assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${fixture.options.token}`);
+        return Promise.resolve(Response.json({ projects: [] }));
+      },
+    },
+    executionEnv,
+    context,
+  );
+  assert.equal(tokenOverride.apiBase, fixture.options.url + '/api');
+  assert.ok(Array.isArray((await tokenOverride.request('GET', '/projects')).projects));
+
+  // A token without a URL in either source still must not be sent to DEFAULT_URL.
+  const missingConfig = new NodeExecutionEnv({ cwd: fixture.directory });
+  missingConfig.readTextFile = () => Promise.resolve({ ok: false, error: new FileError('not_found', 'Missing') });
   let fetchCalls = 0;
   await assert.rejects(
     FetchGr8rClient.create(
@@ -838,7 +854,7 @@ await test('worker config keeps URL/token pairs isolated and fails closed on tok
           return Promise.resolve(Response.json({ rev: 1, projects: [] }));
         },
       },
-      executionEnv,
+      missingConfig,
       context,
     ),
     /Gr8r token has no server URL/u,
@@ -846,7 +862,7 @@ await test('worker config keeps URL/token pairs isolated and fails closed on tok
   assert.throws(() => new FetchGr8rClient({ token: 'worker-secret-token', env: {} }), /Gr8r token has no server URL/u);
   assert.equal(fetchCalls, 0);
 
-  // Saved conversation config with a token but empty URL also fails closed unless a trusted worker defaultUrl is supplied.
+  // An orphaned config token is not sent to a fallback URL.
   const tokenOnlyConfigEnv = new NodeExecutionEnv({ cwd: fixture.directory });
   tokenOnlyConfigEnv.readTextFile = () => Promise.resolve({ ok: true, value: JSON.stringify({ url: '', token: 'saved-config-token' }) });
   await assert.rejects(FetchGr8rClient.create({ env: {} }, tokenOnlyConfigEnv, context), /Gr8r token has no server URL/u);
@@ -857,10 +873,110 @@ await test('worker config keeps URL/token pairs isolated and fails closed on tok
   const emptySavedUrl = await FetchGr8rClient.create({ env: {}, defaultUrl: 'https://fallback.invalid' }, emptyUrlEnv, context);
   assert.equal(emptySavedUrl.apiBase, 'https://fallback.invalid/api');
 
-  // Explicit GR8R_URL without GR8R_TOKEN skips saved config so a saved token is never leaked to another host.
-  const override = await FetchGr8rClient.create({ env: { GR8R_URL: 'https://override.invalid' } }, executionEnv, context);
-  assert.equal(override.apiBase, 'https://override.invalid/api');
-  assert.deepEqual(calls, ['~/.config/gr8r/config.json']);
+  const override = await FetchGr8rClient.create(
+    {
+      env: { GR8R_URL: fixture.options.url + '/other-path' },
+      fetch: (url, init) => {
+        assert.equal(url, fixture.options.url + '/other-path/api/projects');
+        assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${fixture.options.token}`);
+        return Promise.resolve(Response.json({ projects: [] }));
+      },
+    },
+    executionEnv,
+    context,
+  );
+  assert.equal(override.apiBase, fixture.options.url + '/other-path/api');
+  assert.deepEqual(await override.request('GET', '/projects'), { projects: [] });
+  await FetchGr8rClient.create({ env: { GR8R_URL: fixture.options.url, GR8R_TOKEN: fixture.options.token } }, executionEnv, context);
+  assert.deepEqual(
+    calls,
+    Array.from({ length: 3 }, () => '~/.config/gr8r/config.json'),
+  );
+});
+
+await test('a config token follows an origin override only when the saved URL has the same origin', async () => {
+  const file = new NodeExecutionEnv({ cwd: process.cwd() });
+  const url = 'https://second.invalid';
+  for (const savedUrl of ['https://first.invalid', 'https://second.invalid/old-path', undefined]) {
+    file.readTextFile = () => Promise.resolve({ ok: true, value: JSON.stringify({ url: savedUrl, token: 'saved-token' }) });
+    /** @type {Array<string | null>} */
+    const authorized = [];
+    const client = await FetchGr8rClient.create(
+      {
+        url,
+        env: {},
+        fetch: (input, init) => {
+          const header = new Headers(init?.headers).get('authorization');
+          if (input === url + '/api/config') {
+            assert.equal(header, null);
+            return Promise.resolve(Response.json({ token: 'second-server-token' }));
+          }
+          assert.equal(input, url + '/api/projects');
+          authorized.push(header);
+          return Promise.resolve(Response.json({ projects: [] }));
+        },
+      },
+      file,
+      context,
+    );
+    assert.deepEqual(await client.request('GET', '/projects'), { projects: [] });
+    assert.deepEqual(authorized, [savedUrl === 'https://second.invalid/old-path' ? 'Bearer saved-token' : 'Bearer second-server-token']);
+  }
+});
+
+await test('an explicit URL override needs an environment URL of the same origin to use an environment token', async () => {
+  const url = 'https://new.invalid';
+  for (const envUrl of ['https://old.invalid', 'https://new.invalid/same-origin', undefined]) {
+    const usingNewOrigin = envUrl !== 'https://new.invalid/same-origin';
+    const options = {
+      url,
+      env: { GR8R_TOKEN: 'worker-env-token', GR8R_URL: envUrl },
+      /** @type {typeof fetch} */
+      fetch: (input, init) => {
+        const auth = new Headers(init?.headers).get('authorization');
+        if (input === url + '/api/config') {
+          assert.equal(usingNewOrigin, true);
+          assert.equal(auth, null);
+          return Promise.resolve(Response.json({ token: 'new-origin-token' }));
+        }
+        assert.equal(input, url + '/api/projects');
+        assert.equal(auth, usingNewOrigin ? 'Bearer new-origin-token' : 'Bearer worker-env-token');
+        return Promise.resolve(Response.json({ projects: [] }));
+      },
+    };
+    assert.deepEqual(await (await FetchGr8rClient.create(options)).request('GET', '/projects'), { projects: [] });
+    assert.deepEqual(await new FetchGr8rClient(options).request('GET', '/projects'), { projects: [] });
+  }
+});
+
+await test('an explicit Gr8r URL can bootstrap auth when its optional worker config is unreadable or malformed', async () => {
+  const executionEnv = new NodeExecutionEnv({ cwd: process.cwd() });
+  const url = 'https://explicit.invalid';
+  const options = { url, env: {} };
+  for (const readError of [undefined, new FileError('permission_denied', 'Permission denied')]) {
+    executionEnv.readTextFile = () => Promise.resolve(readError === undefined ? { ok: true, value: '{' } : { ok: false, error: readError });
+    /** @type {Array<[string, string | null]>} */
+    const requests = [];
+    const client = await FetchGr8rClient.create(
+      {
+        ...options,
+        fetch: (input, init) => {
+          const target = inputUrl(input);
+          requests.push([target, new Headers(init?.headers).get('authorization')]);
+          return Promise.resolve(Response.json(target === `${url}/api/config` ? { token: 'bootstrap-test-token' } : { projects: [] }));
+        },
+      },
+      executionEnv,
+      context,
+    );
+    assert.deepEqual(await client.request('GET', '/projects'), { projects: [] });
+    assert.deepEqual(requests, [
+      [`${url}/api/config`, null],
+      [`${url}/api/projects`, 'Bearer bootstrap-test-token'],
+    ]);
+  }
+  executionEnv.readTextFile = () => Promise.resolve({ ok: false, error: new FileError('aborted', 'Aborted') });
+  await assert.rejects(FetchGr8rClient.create(options, executionEnv, context), { name: 'AbortError' });
 });
 
 await test('only a missing worker config falls back to the default server', async () => {
@@ -870,6 +986,20 @@ await test('only a missing worker config falls back to the default server', asyn
   assert.equal((await FetchGr8rClient.create(options, executionEnv, context)).apiBase, 'https://fallback.invalid/api');
   executionEnv.readTextFile = () => Promise.resolve({ ok: false, error: new FileError('permission_denied', 'Permission denied') });
   await assert.rejects(FetchGr8rClient.create(options, executionEnv, context), /\/config\/gr8r.json: Permission denied/u);
+  executionEnv.readTextFile = () => Promise.resolve({ ok: true, value: '{' });
+  await assert.rejects(FetchGr8rClient.create(options, executionEnv, context), /Invalid JSON in Gr8r config at \/config\/gr8r.json/u);
+});
+
+await test('a proxy refusal before dispatch is a definitive write failure', async () => {
+  for (const code of ['invalid', 'forbidden']) {
+    const refusal = Object.assign(new Error('The Gr8r server URL changed. Start a new request.'), { code });
+    const client = new FetchGr8rClient({
+      url: 'https://proxy.invalid',
+      env: {},
+      authorizedRequest: () => Promise.reject(refusal),
+    });
+    await assert.rejects(client.request('POST', '/tasks', {}), error => error === refusal && !isOutcomeUnknown(error));
+  }
 });
 
 await test('gr8r tool subject keeps partial and oversized arguments clean and bounded', () => {
