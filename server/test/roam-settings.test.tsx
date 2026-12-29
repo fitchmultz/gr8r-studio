@@ -8,6 +8,7 @@ import { ThingPart } from '@earendil-works/pi-roam/v1/web';
 import { waitFor } from '@testing-library/dom';
 import { Gr8rSettingsKind } from '../../roam/settings.ts';
 import gr8rWeb from '../../roam/web.tsx';
+import { setGr8rFallbackUrl } from './roam-settings.node.ts';
 
 for (const viewport of [DESKTOP, PHONE]) {
   await it(`edits native Gr8r settings and never renders a saved token at ${viewport.width}px`, async () => {
@@ -55,3 +56,40 @@ for (const viewport of [DESKTOP, PHONE]) {
     assert.ok(document.documentElement.scrollWidth <= viewport.width);
   });
 }
+
+await it('refreshes the fallback token destination after the server refuses a stale origin', async () => {
+  const page = await componentPage({ as: 'owner', facets: [{ name: 'fitchmultz.gr8r', facet: gr8rWeb }] });
+  const thing = (await page.things.placesIn(page.pi)).map(place => idOf(Gr8rSettingsKind, place)).find(id => id !== undefined);
+  assert.ok(thing);
+  const previous = 'https://old-fallback.gr8r.example';
+  const updated = 'https://new-fallback.gr8r.example';
+  await setGr8rFallbackUrl(previous);
+  page.render(<ThingPart part="Settings" readOnly={false} thing={thing} workspace={page.pi} />);
+  const { screen, user } = page;
+  await screen.findByText(`This token will only be sent to ${previous}.`);
+  await user.type(screen.getByLabelText('API token'), 'original-fallback-vault-token');
+  await user.click(screen.getByRole('button', { name: 'Set token' }));
+  await screen.findByText('Configured', { exact: true });
+
+  await setGr8rFallbackUrl(updated);
+  await user.type(screen.getByLabelText('API token'), 'stale-fallback-vault-token');
+  await user.click(screen.getByRole('button', { name: 'Replace token' }));
+  await screen.findByText(/The Gr8r server changed/u);
+  await page.loaded();
+  screen.getByText(`This token will only be sent to ${updated}.`);
+  const input = screen.getByLabelText('API token');
+  const retry = screen.getByRole('button', { name: 'Replace token' });
+  assert.ok(input instanceof HTMLInputElement && !input.disabled);
+  assert.equal(input.value, '');
+  assert.ok(retry instanceof HTMLButtonElement && retry.disabled, 'the admin must reenter the token for the new host');
+  assert.equal(page.calls.log.filter(call => call.method === 'setToken').length, 2, 'the rejected save is not retried automatically');
+
+  const replacement = page.calls.holdAnswer(Gr8rSettingsKind.contract, 'setToken');
+  await user.type(input, 'confirmed-fallback-vault-token');
+  await user.click(retry);
+  assert.equal(await replacement.answered, null, 'the retry binds to the new origin and commits');
+  replacement.release();
+  await page.loaded();
+  assert.equal(screen.queryByText(/The Gr8r server changed/u), null);
+  assert.equal(input.value, '');
+});

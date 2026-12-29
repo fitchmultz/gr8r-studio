@@ -20,5 +20,9 @@ export async function stageRoamPlugin() {
 
 export async function server() {
   const { directory, close } = await stageRoamPlugin();
-  return { options: { plugins: [directory] }, close };
+  return {
+    options: { plugins: [directory] },
+    env: { GR8R_URL: '', GR8R_CONFIG: '', XDG_CONFIG_HOME: '' },
+    close,
+  };
 }

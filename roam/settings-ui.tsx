@@ -85,10 +85,11 @@ function ConnectionFields({
   );
 }
 
-function useTokenOrigin(held: HeldSettings, edit: Editable, url: string | null | undefined): string | undefined {
+function useTokenOrigin(held: HeldSettings, edit: Editable, url: string | null | undefined) {
   const action = useAction(held);
   const readFallbackOrigin = useEffectEvent(() => action.overlap(ctx => edit.fallbackTokenOrigin(ctx)));
-  const [fallbackOrigin, setFallbackOrigin] = useState<string | null>();
+  const [revision, setRevision] = useState(0);
+  const [fallback, setFallback] = useState<{ revision: number; origin: string | null }>();
   const usesFallback = url === null;
   useEffect(() => {
     if (!usesFallback) {
@@ -98,16 +99,22 @@ function useTokenOrigin(held: HeldSettings, edit: Editable, url: string | null |
     readFallbackOrigin()
       .then(result => {
         if (current) {
-          setFallbackOrigin(result.kind === 'done' ? result.value : null);
+          setFallback({ revision, origin: result.kind === 'done' ? result.value : null });
         }
       })
       .catch(() => undefined);
     return () => {
       current = false;
     };
-  }, [edit, usesFallback]);
+  }, [edit, usesFallback, revision]);
+  const fallbackOrigin = fallback?.revision === revision ? fallback.origin : undefined;
   const origin = usesFallback ? fallbackOrigin : URL.parse(url ?? '')?.origin;
-  return origin?.startsWith('https://') === true && !action.pending ? origin : undefined;
+  return {
+    origin: origin?.startsWith('https://') === true && !action.pending ? origin : undefined,
+    refreshFallback: () => {
+      setRevision(current => current + 1);
+    },
+  };
 }
 
 function AuthStatus({ configured }: { readonly configured: boolean }): ReactElement {
@@ -138,7 +145,7 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
   const draft = { ...saved, ...overrides };
   const dirty = connectionFields.some(field => draft[field] !== saved[field]);
   const parsed = parseConnection(draft);
-  const tokenOrigin = useTokenOrigin(held, edit, parsed.value?.url);
+  const { origin: tokenOrigin, refreshFallback } = useTokenOrigin(held, edit, parsed.value?.url);
   const hasToken = tokenOrigin !== undefined && tokenOrigin === typedFor;
 
   function save(event: SubmitEvent<HTMLFormElement>): void {
@@ -168,6 +175,8 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
       .then(result => {
         if (result.kind === 'done') {
           setOverrides({});
+        } else if (result.kind === 'failed' && token !== '' && value.url === null) {
+          refreshFallback();
         }
       })
       .catch(() => undefined);
