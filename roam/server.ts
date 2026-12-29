@@ -14,6 +14,7 @@ import {
   nul,
   obj,
   opt,
+  reportWarning,
   str,
   ThingId,
   union,
@@ -152,6 +153,14 @@ function vaultEndpoint(url: string | null, home: string): string {
   return apiBase;
 }
 
+function vaultTokenOrigin(url: string | null, home: string): string | null {
+  try {
+    return new URL(vaultEndpoint(url, home)).origin;
+  } catch {
+    return null;
+  }
+}
+
 function safeResponse(text: string, token: string, config: boolean): string {
   let decoded: unknown;
   try {
@@ -236,13 +245,7 @@ export default defineFacet((host, facet) => {
           }
           return null;
         }),
-      fallbackTokenOrigin: async () => {
-        try {
-          return new URL(vaultEndpoint(null, runtime.value.home)).origin;
-        } catch {
-          return null;
-        }
-      },
+      fallbackTokenOrigin: async () => vaultTokenOrigin(null, runtime.value.home),
       setToken: ({ thing, update: { token, expectedOrigin, ...patch } }, ctx) =>
         editSettings(thing, ctx, async () => {
           checkConnection(patch);
@@ -282,7 +285,11 @@ export default defineFacet((host, facet) => {
               await secrets.remove({ thing, token: secretId }, BACKGROUND_CONTEXT);
               throw error;
             }
-            await secrets.keepOnly({ thing, tokens: [secretId] }, BACKGROUND_CONTEXT);
+            try {
+              await secrets.keepOnly({ thing, tokens: [secretId] }, BACKGROUND_CONTEXT);
+            } catch {
+              reportWarning('Gr8r Studio: could not remove superseded vault tokens after saving the token.', BACKGROUND_CONTEXT);
+            }
             return null;
           } catch {
             throw new Error('Could not save the Gr8r API token.');
@@ -314,14 +321,21 @@ export default defineFacet((host, facet) => {
       const store = self.get(SettingsStore, {});
       const state = store.configurations.at(thing);
       const { file } = settingsFile(self);
-      const value = self.derive([state, file], ([saved, policy]) => effectiveSettings(saved, policy.thing === thing ? policy.patch : {}));
-      const field = <K extends keyof Gr8rSettings>(key: K) => self.derive([value], ([effective]) => effective[key]);
+      const runtime = self.registry(ServerRuntime);
+      const value = self.derive([state, file], ([saved, policy]) => {
+        const connection = effectiveSettings(saved, policy.thing === thing ? policy.patch : {});
+        return {
+          ...connection,
+          tokenConfigured: saved.token !== null && saved.token.tokenOrigin === vaultTokenOrigin(connection.url, runtime.value.home),
+        };
+      });
+      const field = <K extends keyof typeof value.value>(key: K) => self.derive([value], ([effective]) => effective[key]);
       return {
         enabled: () => field('enabled'),
         url: () => field('url'),
         agent: () => field('agent'),
         timeoutMs: () => field('timeoutMs'),
-        tokenConfigured: () => self.derive([state], ([{ token }]) => token !== null),
+        tokenConfigured: () => field('tokenConfigured'),
         configure: (patch, ctx) => store.configure({ thing, patch }, ctx),
         fallbackTokenOrigin: ctx => store.fallbackTokenOrigin(ctx),
         setToken: (update, ctx) => store.setToken({ thing, update }, ctx),

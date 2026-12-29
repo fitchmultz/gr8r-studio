@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { Gr8rProxy, Gr8rSettingsKind } from '../../roam/settings.ts';
 import { stageRoamPlugin } from './roam-fixture.js';
 
 const { BACKGROUND_CONTEXT: context, PolicyValuesView, until, withTicks } = await import('@earendil-works/pi-roam/v1');
+const { FileVaultKind } = await import('@earendil-works/pi-roam/v1/secrets');
 const { OneThing, ThingKinds, Things } = await import('@earendil-works/pi-roam/v1/server');
 const { PolicySnapshots, TEST_MODEL_PROVIDER, owner, testHarness, testServer, within } = await import('@earendil-works/pi-roam/v1/testing');
 const { fauxAssistantMessage, fauxText, fauxToolCall } = await import('@earendil-works/pi-roam/v1/worker');
@@ -22,6 +24,43 @@ async function settingsSeed(server) {
   }, context);
 }
 
+await test('a successful Gr8r token rotation stays successful when vault cleanup fails', async t => {
+  const { directory: plugin, close } = await stageRoamPlugin();
+  t.after(close);
+  const server = await testServer({ plugins: [plugin] }, context);
+  t.after(() => server.close(context));
+  const vault = await server.host.get(OneThing, { kind: FileVaultKind.name }, context);
+  await until(vault.thing, thing => thing !== '', within('file vault ready', context));
+  const seed = await settingsSeed(server);
+  const principal = await owner(server, context);
+  const warnings = t.mock.method(console, 'warn', () => {});
+  await server.host.root(
+    async ctx => {
+      const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
+      assert.ok(edit);
+      await edit.setToken({ token: 'first-cleanup-test-token', url: 'https://before.gr8r.test' }, ctx);
+
+      // Fail pruning in the real vault without preventing the new secret or settings from being written.
+      const database = new DatabaseSync(join(server.dataDir, 'server', 'store.sqlite'));
+      try {
+        database.exec(`CREATE TRIGGER fail_vault_cleanup BEFORE DELETE ON "pi.secrets.encrypted-value-store:pi.secrets.encrypted-values"
+          BEGIN SELECT RAISE(ABORT, 'private vault failure details'); END`);
+      } finally {
+        database.close();
+      }
+
+      await edit.setToken({ token: 'new-cleanup-test-token', url: 'https://after.gr8r.test' }, ctx);
+      await until(edit.url, url => url === 'https://after.gr8r.test', within('rotated Gr8r URL saved', ctx));
+      assert.equal(edit.tokenConfigured.value, true);
+    },
+    context,
+    { principal },
+  );
+  const warning = warnings.mock.calls.map(call => call.arguments.join(' ')).join('\n');
+  assert.match(warning, /could not remove superseded vault tokens/u);
+  assert.doesNotMatch(warning, /private vault failure details/u);
+});
+
 await test('the vault follows a pi.json URL change before the native settings push reaches storage', async t => {
   const { directory: plugin, close } = await stageRoamPlugin();
   t.after(close);
@@ -33,6 +72,12 @@ await test('the vault follows a pi.json URL change before the native settings pu
   const principal = await owner(server, context);
   const before = 'https://stored.gr8r.test';
   const after = 'https://policy.gr8r.test';
+  t.mock.property(process, 'env', {
+    ...process.env,
+    GR8R_URL: before,
+    GR8R_TOKEN: 'old-origin-worker-test-credential',
+    GR8R_CONFIG: join(server.home, 'missing-worker-gr8r-config.json'),
+  });
   const originalFetch = globalThis.fetch;
   /** @type {Array<{ url: string; token: string | null }>} */
   const calls = [];
@@ -42,6 +87,9 @@ await test('the vault follows a pi.json URL change before the native settings pu
       return originalFetch(input, init);
     }
     calls.push({ url: url.href, token: new Headers(init.headers).get('authorization') });
+    if (url.pathname === '/api/config') {
+      return Response.json({ token: 'new-origin-worker-test-credential' });
+    }
     return Response.json({ projects: [] });
   });
   await server.host.root(
@@ -74,11 +122,22 @@ await test('the vault follows a pi.json URL change before the native settings pu
         const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
         assert.ok(edit);
         await until(edit.url, url => url === after, within('effective policy URL', ctx));
+        assert.equal(edit.tokenConfigured.value, false, 'a token for the displaced origin is not active while the native push waits');
         await assert.rejects(edit.setToken({ token: 'stale-policy-test-credential', expectedOrigin: before }, ctx), /Gr8r server changed/u);
       },
       context,
       { principal },
     );
+    harness.respond([
+      fauxAssistantMessage([fauxToolCall('gr8r', { action: 'projects' })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage([fauxText('Done')]),
+    ]);
+    assert.equal((await harness.ask('List projects at the policy URL', within('Gr8r policy URL tool call', context))).status, 'done');
+    assert.equal(harness.results()[0]?.isError, false);
+    assert.deepEqual(calls.splice(0), [
+      { url: `${after}/api/config`, token: null },
+      { url: `${after}/api/projects`, token: 'Bearer new-origin-worker-test-credential' },
+    ]);
   } finally {
     await server.host.root(async ctx => (await ctx.get(Things, {})).endRestore({ restore }, ctx), context);
   }
