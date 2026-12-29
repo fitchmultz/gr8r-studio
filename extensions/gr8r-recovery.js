@@ -20,7 +20,7 @@ import { keyPattern, short, uncheckedPreview } from './gr8r-shared.js';
  * }} CandidateItem
  * @typedef {{
  *   getBranch: (leafId?: string, options?: { images?: 'defer' }) => unknown[];
- *   getEntries?: (() => unknown[]) | undefined;
+ *   getEntries?: ((options?: { images?: 'defer' }) => unknown[]) | undefined;
  *   getSessionId?: (() => string) | undefined;
  *   getLeafId?: (() => string | null | undefined) | undefined;
  * }} RecoverySessionManager
@@ -765,9 +765,13 @@ function safeSessionEntries(manager) {
     return;
   }
   try {
-    return manager.getEntries();
+    return manager.getEntries({ images: 'defer' });
   } catch {
-    return;
+    try {
+      return manager.getEntries();
+    } catch {
+      return;
+    }
   }
 }
 
