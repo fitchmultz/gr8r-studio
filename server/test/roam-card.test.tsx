@@ -5,6 +5,7 @@ import { componentPage } from '@earendil-works/pi-roam/v1/testing/component';
 import { waitFor } from '@testing-library/dom';
 import { gr8rToolCard } from '../../roam/gr8r-card.tsx';
 import { messages } from '../../roam/messages.ts';
+import gr8rWeb from '../../roam/web.tsx';
 
 for (const viewport of [PHONE, DESKTOP]) {
   await it(`folds mutation text independently of the output at ${viewport.width}px`, async () => {
@@ -80,9 +81,9 @@ for (const viewport of [PHONE, DESKTOP]) {
     const collapsed = output.closest('section');
     assert.ok(collapsed);
     const height = collapsed.offsetHeight;
-    await user.click(await button('Show more Output'));
+    await user.click(await button('Show more Result'));
     assert.ok(collapsed.offsetHeight > height);
-    await user.click(await button('Show less Output'));
+    await user.click(await button('Show less Result'));
 
     const Nested = gr8rToolCard.callDetail;
     const apiBase = `https://original.example/${'a'.repeat(120)}/api`;
@@ -96,12 +97,12 @@ for (const viewport of [PHONE, DESKTOP]) {
       details: undefined,
     } as const;
     const badge = gr8rToolCard.failure({ ...call, output: error, images: [], diagnostics: [] });
-    assert.equal(messages.render(badge), 'Uncertain write');
+    assert.equal(messages.render(badge), 'Could not confirm the change');
     page.render(<Nested call={{ ...call, depth: 1, error }} />);
-    await screen.findByText(/Check the original workspace before retrying/u);
-    const original = await screen.findByText(`Original workspace: ${apiBase}`);
+    await screen.findByText(/Check the workspace used for this request before trying again/u);
+    const original = await screen.findByText(`Workspace to check: ${apiBase}`);
     assert.ok(original.closest('[data-semantic="warning"]'));
-    assert.ok(screen.getByText('Uncertain').closest('[data-semantic="warning"]'));
+    assert.ok(screen.getByText('Check workspace').closest('[data-semantic="warning"]'));
     assert.equal(screen.getAllByText('Error').length, 1);
     assert.ok(original.scrollWidth <= original.clientWidth);
     assert.ok(document.documentElement.scrollWidth <= viewport.width);
@@ -111,6 +112,37 @@ for (const viewport of [PHONE, DESKTOP]) {
     await user.click(documentBody);
     assert.equal(documentBody.getAttribute('aria-expanded'), 'true');
     page.render(<Nested call={{ ...call, status: 'done', depth: 1, args: { kind: 'object', value: { action: 'tasks' } } }} />);
-    await screen.findByText("Output isn't kept");
+    await screen.findByText('Roam did not save the result for this step.');
   });
 }
+
+await it('follows the Roam language for an interrupted change and its controls', async () => {
+  const page = await componentPage({ viewport: PHONE, language: 'de-DE', facets: [{ name: 'fitchmultz.gr8r', facet: gr8rWeb }] });
+  const Detail = gr8rToolCard.detail;
+  page.render(
+    <Detail
+      call={{
+        name: 'gr8r',
+        session: ids.session('example'),
+        toolCall: 'doc-de',
+        status: 'interrupted',
+        args: { kind: 'object', value: { action: 'doc_upsert', doc: 'guide', body: 'Release notes' } },
+        details: { status: 'uncertain', apiBase: 'https://original.example/api' },
+        output: 'Connection lost',
+        diagnostics: [],
+        images: [],
+      }}
+    />,
+  );
+  const { screen, user } = page;
+  await screen.findByText('Dokument speichern');
+  await screen.findByText('Arbeitsbereich prüfen');
+  await screen.findByText('Hier nachsehen: https://original.example/api');
+  await screen.findByRole('button', { name: 'Dokumenttext kopieren' });
+  const fold = await screen.findByRole('button', { name: 'Dokumenttext' });
+  await user.click(fold);
+  assert.equal(fold.getAttribute('aria-expanded'), 'false');
+  page.setLanguage('en');
+  await screen.findByText('Save document');
+  assert.equal((await screen.findByRole('button', { name: 'Document body' })).getAttribute('aria-expanded'), 'false');
+});
