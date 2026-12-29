@@ -331,13 +331,6 @@ export default defineFacet((host, facet) => {
         }
       }
     }
-    function selectToken(thing: ThingId, token: Static<typeof vaultedToken> | null) {
-      return self.tx(async tx => {
-        const draft = await tx.draft(configurations, thing);
-        draft.token = token;
-        return null;
-      }, BACKGROUND_CONTEXT);
-    }
     const editsOf = (from: Gr8rSettings, to: Gr8rSettings) => configurable.map(field => ({ field, from: from[field], to: to[field] }));
     return {
       configurations,
@@ -381,9 +374,13 @@ export default defineFacet((host, facet) => {
           const urlOf = (saved: Stored) => (patch.url === undefined ? effectiveSettings(saved, forThing(thing)).url : patch.url);
           const current = (await configurations.get(thing, BACKGROUND_CONTEXT)) ?? initial;
           const url = urlOf(current);
-          const tokenOrigin = new URL(vaultEndpoint(url, runtime.value.home)).origin;
-          if (url === null) {
-            fallbackTokenOrigin.set(tokenOrigin);
+          let tokenOrigin: string | null = null;
+          try {
+            tokenOrigin = new URL(vaultEndpoint(url, runtime.value.home)).origin;
+          } finally {
+            if (url === null) {
+              fallbackTokenOrigin.set(tokenOrigin);
+            }
           }
           if (expectedOrigin !== tokenOrigin) {
             throw changedTokenOrigin();
@@ -398,7 +395,12 @@ export default defineFacet((host, facet) => {
                 const edits = editsOf(draft.value, next.value);
                 tx.check(() => {
                   checkLocks(policy, Gr8rSettingsKind.name, thing, edits, ctx);
-                  if (vaultTarget(urlOf(next), runtime.value.home)?.origin !== tokenOrigin) {
+                  const liveUrl = urlOf(next);
+                  const liveOrigin = vaultTarget(liveUrl, runtime.value.home)?.origin ?? null;
+                  if (liveUrl === null) {
+                    fallbackTokenOrigin.set(liveOrigin);
+                  }
+                  if (liveOrigin !== tokenOrigin) {
                     throw changedTokenOrigin();
                   }
                 });
@@ -425,11 +427,14 @@ export default defineFacet((host, facet) => {
       clearToken: ({ thing }, ctx) =>
         editSettings(thing, ctx, async () => {
           try {
-            await secrets.keepOnly({ thing }, BACKGROUND_CONTEXT);
-            await selectToken(thing, null);
+            await self.tx(async tx => {
+              const draft = await tx.draft(configurations, thing);
+              draft.token = null;
+            }, BACKGROUND_CONTEXT);
           } catch {
             throw new Error('Could not remove the Gr8r API token.');
           }
+          await cleanUpSupersededTokens(() => secrets.keepOnly({ thing }, BACKGROUND_CONTEXT));
           return null;
         }),
       retire: ({ thing }, ctx) =>
@@ -538,6 +543,7 @@ export default defineFacet((host, facet) => {
           const { target, config } = requestTarget(apiBase, path);
           const timeout = AbortSignal.timeout(current.timeoutMs);
           const signal = ctx.abortSignal === undefined ? timeout : AbortSignal.any([ctx.abortSignal, timeout]);
+          const dispatch = { started: false };
           try {
             const result = await withSecret(
               secrets,
@@ -549,6 +555,8 @@ export default defineFacet((host, facet) => {
                   return null;
                 }
                 const token = new TextDecoder().decode(bytes);
+                signal.throwIfAborted();
+                dispatch.started = true;
                 const response = await fetch(target, {
                   method: verb,
                   headers: {
@@ -575,18 +583,24 @@ export default defineFacet((host, facet) => {
               return result;
             }
           } catch (error) {
-            ctx.abortSignal?.throwIfAborted();
-            if (isChordError(error, 'forbidden')) {
-              throw error;
+            if (!dispatch.started) {
+              if (isChordError(error, 'forbidden')) {
+                throw error;
+              }
+              if (signal.aborted) {
+                throw invalid('args', 'The Gr8r request stopped before it was sent.');
+              }
+              const reason = valueUnavailable(error)
+                ? 'The Gr8r API token is unavailable. Replace or remove it in Roam Global Settings.'
+                : 'Could not read the Gr8r API token. Try again.';
+              throw invalid('args', reason);
             }
+            ctx.abortSignal?.throwIfAborted();
             if (timeout.aborted) {
               throw new DOMException('The Gr8r server request timed out.', 'TimeoutError');
             }
-            const reason = valueUnavailable(error)
-              ? 'The Gr8r API token is unavailable. Replace or remove it in Roam Global Settings.'
-              : 'Could not reach the Gr8r server.';
             // oxlint-disable-next-line eslint/preserve-caught-error -- The original error may include credentials.
-            throw new Error(reason);
+            throw new Error('Could not reach the Gr8r server.');
           }
           throw forbidden('The Gr8r server URL or token changed. Start a new request.');
         },

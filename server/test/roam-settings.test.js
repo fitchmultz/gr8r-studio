@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { isOutcomeUnknown } from '../../cli/json.js';
+import { errorCode, isOutcomeUnknown } from '../../cli/json.js';
 import { Gr8rProxy, Gr8rSettingsKind, tokenChange } from '../../roam/settings.ts';
 import { vaultedClient } from '../../roam/worker.ts';
 import { stageRoamPlugin } from './roam-fixture.js';
@@ -32,6 +32,40 @@ async function settingsSeed(server) {
   }, context);
 }
 
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {import('@earendil-works/pi-roam/v1/testing').TestServer} server
+ * @param {() => void | Promise<void>} beforeRead
+ */
+function beforeVaultKeyRead(t, server, beforeRead) {
+  const keyDirectory = join(dirname(server.dataDir), `.${basename(server.dataDir)}.secrets-key-`);
+  const open = files.open;
+  const spy = t.mock.method(files, 'open', async (/** @type {Parameters<typeof open>} */ ...args) => {
+    const [path] = args;
+    if (typeof path === 'string' && path.startsWith(keyDirectory) && path.endsWith('/key')) {
+      await beforeRead();
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  return () => {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  };
+}
+
+/** @param {import('@earendil-works/pi-roam/v1/testing').TestServer} server */
+function failVaultPruning(server) {
+  // Fail pruning in the real vault without preventing settings from being written.
+  const database = new DatabaseSync(join(server.dataDir, 'server', 'store.sqlite'));
+  try {
+    database.exec(`CREATE TRIGGER fail_vault_cleanup BEFORE DELETE ON "pi.secrets.encrypted-value-store:pi.secrets.encrypted-values"
+      BEGIN SELECT RAISE(ABORT, 'private vault failure details'); END`);
+  } finally {
+    database.close();
+  }
+}
+
 await test('committed Gr8r settings saves stay successful when vault cleanup fails', async t => {
   const { directory: plugin, close } = await stageRoamPlugin();
   t.after(close);
@@ -46,15 +80,7 @@ await test('committed Gr8r settings saves stay successful when vault cleanup fai
       assert.ok(edit);
       await edit.setToken({ token: 'first-cleanup-test-token', url: 'https://before.gr8r.test', expectedOrigin: 'https://before.gr8r.test' }, ctx);
 
-      // Fail pruning in the real vault without preventing the new secret or settings from being written.
-      const database = new DatabaseSync(join(server.dataDir, 'server', 'store.sqlite'));
-      try {
-        database.exec(`CREATE TRIGGER fail_vault_cleanup BEFORE DELETE ON "pi.secrets.encrypted-value-store:pi.secrets.encrypted-values"
-          BEGIN SELECT RAISE(ABORT, 'private vault failure details'); END`);
-      } finally {
-        database.close();
-      }
-
+      failVaultPruning(server);
       await edit.setToken({ token: 'new-cleanup-test-token', url: 'https://after.gr8r.test', expectedOrigin: 'https://after.gr8r.test' }, ctx);
       await until(edit.url, url => url === 'https://after.gr8r.test', within('rotated Gr8r URL saved', ctx));
       assert.equal(edit.tokenConfigured.value, true);
@@ -68,6 +94,31 @@ await test('committed Gr8r settings saves stay successful when vault cleanup fai
   const warning = warnings.mock.calls.map(call => call.arguments.join(' ')).join('\n');
   assert.equal(warning.match(/could not remove superseded vault tokens/gu)?.length, 2);
   assert.doesNotMatch(warning, /private vault failure details/u);
+});
+
+await test('clearing a Gr8r token detaches its binding even if vault cleanup fails', async t => {
+  const { directory: plugin, close } = await stageRoamPlugin();
+  t.after(close);
+  const server = await testServer({ plugins: [plugin] }, context);
+  t.after(() => server.close(context));
+  const seed = await settingsSeed(server);
+  const url = 'https://clear.gr8r.test';
+  const warnings = t.mock.method(console, 'warn', () => {});
+  await server.host.root(
+    async ctx => {
+      const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
+      assert.ok(edit);
+      await edit.setToken({ token: 'clear-cleanup-test-token', url, expectedOrigin: url }, ctx);
+      await until(edit.tokenSaved, Boolean, within('Gr8r token saved before removal', ctx));
+      failVaultPruning(server);
+      await edit.clearToken(ctx);
+      await until(edit.tokenSaved, saved => !saved, within('Gr8r token unbound despite vault cleanup failure', ctx));
+      assert.equal(edit.tokenConfigured.value, false);
+    },
+    context,
+    { principal: await owner(server, context) },
+  );
+  assert.match(warnings.mock.calls.map(call => call.arguments.join(' ')).join('\n'), /could not remove superseded vault tokens/u);
 });
 
 await test('Roam startup prunes superseded vault entries and keeps the selected Gr8r token', async t => {
@@ -221,6 +272,20 @@ await test('a worker uses its own auth after the server fallback origin changes,
       await assert.rejects(edit.setToken({ token: 'stale-fallback-test-token', expectedOrigin: before }, ctx), /Gr8r server changed/u);
       await until(edit.fallbackTokenOrigin, origin => origin === after, within('updated fallback origin', ctx));
       assert.equal(edit.tokenConfigured.value, false);
+      assert.equal(edit.tokenSaved.value, true);
+
+      const newOrigin = 'https://changed-during-save.gr8r.test';
+      const restore = beforeVaultKeyRead(t, server, () => writeFile(configFile, JSON.stringify({ url: newOrigin }), { mode: 0o600 }));
+      try {
+        await assert.rejects(edit.setToken({ token: 'racing-token', expectedOrigin: after }, ctx), /Gr8r server changed/u);
+      } finally {
+        restore();
+      }
+      await until(edit.fallbackTokenOrigin, origin => origin === newOrigin, within('fallback origin refreshed after a refused commit', ctx));
+
+      await writeFile(configFile, '{', { mode: 0o600 });
+      await assert.rejects(edit.setToken({ token: 'invalid-fallback-token', expectedOrigin: newOrigin }, ctx), /Could not read the Gr8r server URL/u);
+      await until(edit.fallbackTokenOrigin, origin => origin === null, within('unreadable fallback no longer shown', ctx));
       assert.equal(edit.tokenSaved.value, true);
       await edit.clearToken(ctx);
       await until(edit.tokenSaved, saved => !saved, within('inactive token removed', ctx));
@@ -453,6 +518,7 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
   const principal = await owner(server, context);
   const token = 'roam-vault-test-credential';
   const originalFetch = globalThis.fetch;
+  let failAfterDispatch = false;
   /** @type {Array<{ url: string; token: string | null; agent: string | null; viaProxy: boolean }>} */
   const calls = [];
   t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ input, /** @type {RequestInit} */ init) => {
@@ -464,6 +530,9 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
     const authorization = headers.get('authorization');
     assert.equal(init.redirect, 'error');
     calls.push({ url: url.href, token: authorization, agent: headers.get('x-gr8r-agent'), viaProxy: input instanceof URL });
+    if (failAfterDispatch) {
+      throw new Error('Gr8r connection lost during the request');
+    }
     if (decodeURIComponent(url.pathname).endsWith('/config')) {
       return Response.json({ token: 'bootstrap-secret', idempotencyKeys: true, idempotencyReplayOnly: true });
     }
@@ -540,19 +609,37 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
     viaProxy: true,
   });
   const client = await vaultedClient(session, seed.thing)({ env: {} }, undefined, withChordHost(harness.host, context));
+  const beforeWrite = calls.length;
+  for (const [code, message] of /** @type {const} */ ([
+    ['ENOENT', /Gr8r API token is unavailable/u],
+    ['EIO', /Could not read the Gr8r API token/u],
+  ])) {
+    const restore = beforeVaultKeyRead(t, server, () => {
+      throw Object.assign(new Error('test private vault diagnostic'), { code });
+    });
+    try {
+      await assert.rejects(client.request('POST', '/tasks', {}), error => {
+        assert.equal(errorCode(error), 'invalid');
+        assert.match(String(error), message);
+        assert.doesNotMatch(String(error), /private vault diagnostic/u);
+        return !isOutcomeUnknown(error);
+      });
+    } finally {
+      restore();
+    }
+    assert.equal(calls.length, beforeWrite);
+  }
+  failAfterDispatch = true;
+  await assert.rejects(client.request('POST', '/tasks', {}), isOutcomeUnknown);
+  failAfterDispatch = false;
+  assert.equal(calls.length, beforeWrite + 1);
+
   const readingVault = Promise.withResolvers();
   const resumeRead = Promise.withResolvers();
-  const keyDirectory = join(dirname(server.dataDir), `.${basename(server.dataDir)}.secrets-key-`);
-  const open = files.open;
-  const pause = t.mock.method(files, 'open', async (/** @type {Parameters<typeof open>} */ ...args) => {
-    const [path] = args;
-    if (typeof path === 'string' && path.startsWith(keyDirectory) && path.endsWith('/key')) {
-      readingVault.resolve(undefined);
-      await resumeRead.promise;
-    }
-    return open(...args);
+  const restoreRead = beforeVaultKeyRead(t, server, () => {
+    readingVault.resolve(undefined);
+    return resumeRead.promise;
   });
-  syncBuiltinESMExports();
   const dispatched = calls.length;
   const write = client.request('POST', '/tasks', {}).then(
     () => ({ kind: /** @type {const} */ ('sent') }),
@@ -571,8 +658,7 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
     );
   } finally {
     resumeRead.resolve(undefined);
-    pause.mock.restore();
-    syncBuiltinESMExports();
+    restoreRead();
   }
   const refusal = await write;
   assert.equal(refusal.kind, 'refused');

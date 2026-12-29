@@ -197,7 +197,6 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
           <ConnectionFields pending={action.pending} values={draft} change={(key, value) => setOverrides(state => ({ ...state, [key]: value }))} />
           <Field.Root>
             <Field.Label>{t('token')}</Field.Label>
-            <AuthStatus configured={tokenConfigured} saved={tokenSaved} />
             <Input
               key={tokenOrigin}
               type="password"
@@ -208,6 +207,7 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
             />
             <Field.Description>{tokenOrigin === undefined ? t('tokenNeedsHttps') : t('tokenDestination', tokenOrigin)}</Field.Description>
           </Field.Root>
+          <AuthStatus configured={tokenConfigured} saved={tokenSaved} />
           <ErrorLine text={parsed.error === undefined ? action.error : t(parsed.error)} />
           <Stack direction="row" align="center" gap="small">
             <Button type="submit" disabled={(!dirty && !hasToken) || parsed.error !== undefined} pending={action.pending}>
