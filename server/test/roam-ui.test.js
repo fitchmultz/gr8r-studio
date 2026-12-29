@@ -145,7 +145,7 @@ await test('Gr8r transcript cards', async t => {
       task_create: ['Create task', 'Aufgabe erstellen', 'Created Launch', 'Creating Launch'],
       task_update: ['Update task', 'Aufgabe aktualisieren', 'Updated AA-12', 'Updating AA-12'],
       task_claim: ['Claim task', 'Aufgabe übernehmen', 'Claimed AA-12', 'Claiming AA-12'],
-      task_release: ['Release task', 'Aufgabe freigeben', 'Released AA-12', 'Releasing AA-12'],
+      task_release: ['Release task', 'Übernahme aufheben', 'Released AA-12', 'Releasing AA-12'],
       task_done: ['Complete task', 'Aufgabe abschließen', 'Completed AA-12', 'Completing AA-12'],
       task_cancel: ['Cancel task', 'Aufgabe abbrechen', 'Canceled AA-12', 'Canceling AA-12'],
       subtask_done: ['Complete subtask', 'Teilaufgabe abschließen', 'Completed subtasks on AA-12', 'Completing subtasks on AA-12'],
@@ -406,6 +406,11 @@ await test('Gr8r transcript cards', async t => {
       [{ action: 'task_claim', keys: ['AA-12'] }, 'error', 'Tried to claim AA-12', 'Versucht, Aufgabe AA-12 zu übernehmen'],
       [{ action: 'doc_upsert', slug: 'guide' }, 'interrupted', 'Tried to save guide', 'Versucht, Dokument „guide“ zu speichern'],
       [{ action: 'task_update', keys: ['AA-12'] }, 'cancelled', 'Tried to update AA-12', 'Versucht, Aufgabe AA-12 zu aktualisieren'],
+      [{ action: 'task_update' }, 'error', 'Tried to update a task', 'Versucht, eine Aufgabe zu aktualisieren'],
+      [{ action: 'doc_upsert' }, 'error', 'Tried to save a document', 'Versucht, ein Dokument zu speichern'],
+      [{ action: 'comment_add' }, 'error', 'Tried to comment on a task', 'Versucht, einen Kommentar hinzuzufügen'],
+      [{ action: 'task_update', keys: ['AA-1', 'AA-2'] }, 'error', 'Tried to update 2 tasks', 'Versucht, 2 Aufgaben zu aktualisieren'],
+      [{ action: 'task_release', keys: ['AA-12'] }, 'error', 'Tried to release AA-12', 'Versucht, Übernahme der Aufgabe AA-12 aufzuheben'],
     ];
     for (const [args, status, english, german] of cases) {
       const { verb } = card.describe(call(args, { status }));

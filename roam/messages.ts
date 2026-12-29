@@ -50,13 +50,22 @@ type GermanAction = {
   readonly attempted: ActionLine;
 };
 
-function germanAction(title: string, subject: string | ActionLine, participle: string, infinitive: string, plural = false): GermanAction {
+function germanAction(
+  title: string,
+  subject: string | ActionLine,
+  participle: string,
+  infinitive: string,
+  nounForm?: 'plural' | 'ein' | 'eine' | 'einen',
+): GermanAction {
   const subjectOf = (target: string, count: number) => (typeof subject === 'string' ? subject : subject(target, count));
   return {
     title,
     past: (target, count) => `${subjectOf(target, count)} ${participle}`,
-    present: (target, count) => `${subjectOf(target, count)} ${plural || count > 1 ? 'werden' : 'wird'} ${participle}`,
-    attempted: (target, count) => `Versucht, ${subjectOf(target, count)} ${infinitive}`,
+    present: (target, count) => `${subjectOf(target, count)} ${nounForm === 'plural' || count > 1 ? 'werden' : 'wird'} ${participle}`,
+    attempted: (target, count) => {
+      const article = target === '' && count <= 1 && nounForm !== undefined && nounForm !== 'plural' ? `${nounForm} ` : '';
+      return `Versucht, ${article}${subjectOf(target, count)} ${infinitive}`;
+    },
   };
 }
 
@@ -89,32 +98,43 @@ const germanActions: Record<Action, GermanAction> = {
     present: () => 'Status des Arbeitsbereichs wird geprüft',
     attempted: () => 'Versucht, den Status des Arbeitsbereichs zu prüfen',
   },
-  projects: germanAction('Projekte', 'Projekte', 'aufgelistet', 'aufzulisten', true),
-  tasks: germanAction('Aufgaben', target => (target === '' ? 'Aufgaben' : `Aufgaben in ${target}`), 'aufgelistet', 'aufzulisten', true),
+  projects: germanAction('Projekte', 'Projekte', 'aufgelistet', 'aufzulisten', 'plural'),
+  tasks: germanAction('Aufgaben', target => (target === '' ? 'Aufgaben' : `Aufgaben in ${target}`), 'aufgelistet', 'aufzulisten', 'plural'),
   task_view: germanAction(
     'Aufgabendetails',
     (target, count) => (target === '' && count <= 1 ? 'Aufgabendetails' : `Details${germanTaskContext(target, count)}`),
     'abgerufen',
     'abzurufen',
-    true,
+    'plural',
   ),
-  task_create: germanAction('Aufgabe erstellen', target => (target === '' ? 'Aufgabe' : `Aufgabe „${target}“`), 'erstellt', 'zu erstellen'),
-  task_update: germanAction('Aufgabe aktualisieren', germanTask, 'aktualisiert', 'zu aktualisieren'),
-  task_claim: germanAction('Aufgabe übernehmen', germanTask, 'übernommen', 'zu übernehmen'),
-  task_release: germanAction('Aufgabe freigeben', germanTask, 'freigegeben', 'freizugeben'),
-  task_done: germanAction('Aufgabe abschließen', germanTask, 'abgeschlossen', 'abzuschließen'),
-  task_cancel: germanAction('Aufgabe abbrechen', germanTask, 'abgebrochen', 'abzubrechen'),
+  task_create: germanAction('Aufgabe erstellen', target => (target === '' ? 'Aufgabe' : `Aufgabe „${target}“`), 'erstellt', 'zu erstellen', 'eine'),
+  task_update: germanAction('Aufgabe aktualisieren', germanTask, 'aktualisiert', 'zu aktualisieren', 'eine'),
+  task_claim: germanAction('Aufgabe übernehmen', germanTask, 'übernommen', 'zu übernehmen', 'eine'),
+  task_release: germanAction(
+    'Übernahme aufheben',
+    (target, count) => {
+      if (count > 1) {
+        return `Übernahmen für ${germanTask(target, count)}`;
+      }
+      return target === '' ? 'Übernahme' : `Übernahme der Aufgabe ${target}`;
+    },
+    'aufgehoben',
+    'aufzuheben',
+    'eine',
+  ),
+  task_done: germanAction('Aufgabe abschließen', germanTask, 'abgeschlossen', 'abzuschließen', 'eine'),
+  task_cancel: germanAction('Aufgabe abbrechen', germanTask, 'abgebrochen', 'abzubrechen', 'eine'),
   subtask_done: germanAction(
     'Teilaufgabe abschließen',
     (target, count) => `Teilaufgaben${germanTaskContext(target, count)}`,
     'abgeschlossen',
     'abzuschließen',
-    true,
+    'plural',
   ),
-  comment_add: germanAction('Kommentar hinzufügen', germanComment, 'hinzugefügt', 'hinzuzufügen'),
-  comment_update: germanAction('Kommentar bearbeiten', germanComment, 'bearbeitet', 'zu bearbeiten'),
-  doc_view: germanAction('Dokument ansehen', germanDocument, 'gelesen', 'zu lesen'),
-  doc_upsert: germanAction('Dokument speichern', germanDocument, 'gespeichert', 'zu speichern'),
+  comment_add: germanAction('Kommentar hinzufügen', germanComment, 'hinzugefügt', 'hinzuzufügen', 'einen'),
+  comment_update: germanAction('Kommentar bearbeiten', germanComment, 'bearbeitet', 'zu bearbeiten', 'einen'),
+  doc_view: germanAction('Dokument ansehen', germanDocument, 'gelesen', 'zu lesen', 'ein'),
+  doc_upsert: germanAction('Dokument speichern', germanDocument, 'gespeichert', 'zu speichern', 'ein'),
   inbox: {
     title: 'Posteingang',
     past: target => `Posteingang${target === '' ? '' : ` für ${target}`} geprüft`,
