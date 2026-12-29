@@ -1,0 +1,57 @@
+// roam-test: server server/test/roam-fixture.js
+import assert from 'node:assert/strict';
+import { it } from 'node:test';
+import { idOf } from '@earendil-works/pi-roam/v1';
+import { DESKTOP, PHONE } from '@earendil-works/pi-roam/v1/testing';
+import { componentPage } from '@earendil-works/pi-roam/v1/testing/component';
+import { ThingPart } from '@earendil-works/pi-roam/v1/web';
+import { waitFor } from '@testing-library/dom';
+import { Gr8rSettingsKind } from '../../roam/settings.ts';
+import gr8rWeb from '../../roam/web.tsx';
+
+for (const viewport of [DESKTOP, PHONE]) {
+  await it(`edits native Gr8r settings and never renders a saved token at ${viewport.width}px`, async () => {
+    const page = await componentPage({ as: 'owner', viewport, facets: [{ name: 'fitchmultz.gr8r', facet: gr8rWeb }] });
+    const thing = (await page.things.placesIn(page.pi)).map(place => idOf(Gr8rSettingsKind, place)).find(id => id !== undefined);
+    assert.ok(thing, 'settings are seeded at Pi');
+    page.render(<ThingPart part="Settings" readOnly={false} thing={thing} workspace={page.pi} />);
+    const { screen, user } = page;
+    const toggle = await screen.findByRole('switch', { name: 'Enable gr8r tool' });
+    assert.equal(toggle.getAttribute('aria-checked'), 'true');
+    await user.click(toggle);
+    await waitFor(() => assert.equal(toggle.getAttribute('aria-checked'), 'false'));
+
+    const url = screen.getByRole('textbox', { name: 'Server URL' });
+    const agent = screen.getByRole('textbox', { name: 'Agent name' });
+    const timeout = screen.getByRole('textbox', { name: 'Request timeout (ms)' });
+    const waiting = screen.getByLabelText('API token');
+    assert.ok(waiting instanceof HTMLInputElement && waiting.disabled);
+    await user.type(url, 'https://gr8r.example');
+    await user.type(agent, 'a helpful agent');
+    await user.type(timeout, '2500');
+    const input = screen.getByLabelText('API token');
+    assert.ok(input instanceof HTMLInputElement);
+    await user.type(input, 'original-vault-token');
+    await user.click(screen.getByRole('button', { name: 'Save settings and token' }));
+    await screen.findByText('Configured', { exact: true });
+    assert.equal(input.type, 'password');
+    assert.equal(input.value, '');
+    assert.doesNotMatch(document.body.innerHTML, /original-vault-token/u);
+    await user.type(input, 'replacement-vault-token');
+    await user.click(screen.getByRole('button', { name: 'Replace token' }));
+    await waitFor(() => assert.ok(!input.disabled));
+    assert.equal(input.value, '');
+    assert.doesNotMatch(document.body.innerHTML, /replacement-vault-token/u);
+    await user.click(screen.getByRole('button', { name: 'Remove token' }));
+    await screen.findByText('Not configured', { exact: true });
+
+    page.render(<ThingPart part="Settings" readOnly thing={thing} workspace={page.pi} />);
+    await page.loaded();
+    assert.ok(screen.queryByLabelText('API token') === null);
+    assert.ok(screen.queryByRole('button', { name: 'Save connection settings' }) === null);
+    screen.getByText('https://gr8r.example');
+    screen.getByText('a helpful agent');
+    screen.getByText('2500');
+    assert.ok(document.documentElement.scrollWidth <= viewport.width);
+  });
+}

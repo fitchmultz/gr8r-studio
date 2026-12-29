@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +8,7 @@ import { promisify } from 'node:util';
 import { asRecord } from '../../cli/json.js';
 import { GR8R_ACTIONS } from '../../extensions/gr8r-schema.js';
 import { messages } from '../../roam/messages.ts';
+import { stageRoamPlugin } from './roam-fixture.js';
 
 /** @import { NestedCall, ToolCall, ToolCard } from '@earendil-works/pi-roam/v1/web/transcript' */
 /** @import { JsonObject } from '@earendil-works/pi-roam/v1' */
@@ -47,12 +47,8 @@ function call(args, fields) {
 }
 
 await test('Roam builds the worker and browser facets from a clean plugin source', async t => {
-  // Keep Roam's installed API outside the plugin source, as it is in a Git install.
-  const source = await mkdtemp(join(tmpdir(), 'gr8r-roam-'));
-  t.after(() => rm(source, { recursive: true, force: true }));
-  for (const path of ['package.json', 'roam', 'skills', 'extensions', 'cli', 'src']) {
-    await cp(join(root, path), join(source, path), { recursive: true });
-  }
+  const { directory: source, close } = await stageRoamPlugin();
+  t.after(close);
   const server = await testServer({ plugins: [source] }, context);
   t.after(() => server.close(context));
   const runtime = await server.host.registry(ServerRuntime, context);
@@ -70,16 +66,41 @@ await test('Roam builds the worker and browser facets from a clean plugin source
 
 await test('Roam contributes the bundled Gr8r Studio skill before and during a session', async t => {
   const PluginSkills = defineRegistry('pi.prompt.plugin-skills', { version: 1 });
+  const WorkerRuntime = defineRegistry('test.gr8r.worker-runtime', { version: 1 });
   const modules = {
     '@earendil-works/pi-roam/v1': await import('@earendil-works/pi-roam/v1'),
+    '@earendil-works/pi-roam/v1/harness': await import('@earendil-works/pi-roam/v1/harness'),
     '@earendil-works/pi-roam/v1/prompt': { PluginSkills },
-    '@earendil-works/pi-roam/v1/worker': await import('@earendil-works/pi-roam/v1/worker'),
+    '@earendil-works/pi-roam/v1/server': await import('@earendil-works/pi-roam/v1/server'),
+    '@earendil-works/pi-roam/v1/server/secrets': await import('@earendil-works/pi-roam/v1/server/secrets'),
+    '@earendil-works/pi-roam/v1/worker': { ...(await import('@earendil-works/pi-roam/v1/worker')), WorkerRuntime },
     '@earendil-works/pi-roam/v1/worker/harness': await import('@earendil-works/pi-roam/v1/worker/harness'),
   };
   const api = { name: '@earendil-works/pi-roam', versions: ['v1'] };
   const text = await readFile(join(root, 'skills/gr8r-studio/SKILL.md'), 'utf8');
+  const session = ids.session('skills');
   for (const kind of ['server', 'worker']) {
-    const facet = await testPlugin(join(root, 'roam'), { kind, modules, api }, context);
+    const facet = await testPlugin(
+      join(root, 'roam'),
+      {
+        kind,
+        modules,
+        api,
+        principal: kind === 'server' ? { kind: 'server' } : { kind: 'worker', session },
+        ...(kind === 'server' ? { address: modules['@earendil-works/pi-roam/v1'].Server() } : {}),
+        stubs: [
+          {
+            name: 'pi.test-worker',
+            facet: {
+              setup(host) {
+                host.serve(WorkerRuntime, { compose: () => ({ session }) });
+              },
+            },
+          },
+        ],
+      },
+      context,
+    );
     t.after(() => facet.close(context));
     const entries = facet.contributions(PluginSkills);
     assert.equal(entries.length, 1, kind);

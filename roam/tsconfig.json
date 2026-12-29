@@ -6,5 +6,5 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true
   },
-  "include": ["*.ts", "*.tsx", "../server/test/roam-card.test.tsx"]
+  "include": ["*.ts", "*.tsx", "../server/test/roam-*.test.tsx"]
 }

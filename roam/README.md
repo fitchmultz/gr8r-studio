@@ -6,8 +6,12 @@ Load the Gr8r Studio repository as a Roam plugin source. The worker facet regist
 
 On Fitch Pi Roam, mention `@gr8r-studio` before or during a session to load the bundled skill. On Roam without plugin skills, install `skills/gr8r-studio` under `~/.config/pi/skills/` on the execution machine to use the same mention.
 
-Set `GR8R_URL` and, if required, `GR8R_TOKEN` in the worker environment (setting `GR8R_TOKEN` requires `GR8R_URL`). If neither is set, the plugin looks for `~/.config/gr8r/config.json` in the conversation's execution environment. Set `GR8R_AGENT` to override the session identity used for claims.
+Open **Global Settings → Tools & Plugins → Gr8r Studio** to enable or disable the tool, set the server URL and agent name, change the request timeout, or manage the API token. Admins can edit settings and make a place-specific override. Viewers can see the settings and whether a token is configured, but nobody can read a saved token back.
+
+Leave the URL, agent name, or timeout blank to use the existing defaults. The worker resolves `GR8R_URL` and `GR8R_TOKEN` independently, filling in missing values from `~/.config/gr8r/config.json` in the conversation's execution environment. A token paired with a URL in the environment or config file is not sent to another origin. The agent name falls back to `GR8R_AGENT` and then the session identity. The default request timeout is 20,000 ms.
+
+Set or replace an API token in Roam to use its secret vault. You can save a new URL and its token together. The Roam server sends authenticated requests over HTTPS; the token is never sent to a worker. If the URL is blank, configure an HTTPS URL in `GR8R_URL` or the Gr8r config file on the Roam **server**, where requests are made. A vaulted token belongs to the server origin it was saved for. Changing that origin without entering a new token clears the old one. If the fallback origin changes outside Roam, replace or remove the token before using the new server. Removing a token returns authentication to the worker's environment or config file.
 
 Start with `gr8r({ action: "status" })` to check the workspace. Recent tasks in the prompt are reminders, not live state. If an interrupted write reports an uncertain outcome, inspect the task or document before retrying.
 
-From the repository root, run `npm test` for the bundle and rendering checks. Run `npm run test:roam` for the desktop and phone interactions in headless Chrome or Chromium. Set `CHROMIUM_BIN` if Roam cannot find your browser.
+From the repository root, run `node --test server/test/roam-ui.test.js server/test/roam-settings.test.js` for the plugin bundle, rendering, and native settings checks. Run `npm run test:roam` for desktop and phone interactions in headless Chrome or Chromium. Set `CHROMIUM_BIN` if Roam cannot find your browser.
