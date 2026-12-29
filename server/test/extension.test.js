@@ -1675,6 +1675,33 @@ await test('ensureDiscovery requests deferred images when inspecting the session
   ]);
 });
 
+for (const acceptsOptions of [true, false]) {
+  await test(`recovery entry reads ${acceptsOptions ? 'defer images' : 'retry without options when the host rejects them'}`, async t => {
+    const { emit } = register();
+    t.after(() => emit('session_shutdown'));
+    /** @type {unknown[][]} */
+    const calls = [];
+    const ctx = {
+      sessionManager: {
+        getSessionId: () => 'recovery-session',
+        getBranch: () => [],
+        getEntries: (/** @type {...unknown[]} */ ...args) => {
+          calls.push(args);
+          if (!acceptsOptions && args.length > 0) {
+            throw new TypeError('getEntries does not accept options');
+          }
+          return [];
+        },
+      },
+    };
+    for (const event of ['session_start', 'session_tree']) {
+      calls.length = 0;
+      await emit(event, { type: event }, ctx);
+      assert.deepEqual(calls, acceptsOptions ? [[{ images: 'defer' }]] : [[{ images: 'defer' }], []]);
+    }
+  });
+}
+
 /** @param {import('node:test').TestContext} t */
 async function recoverySession(t) {
   let sequence = 0;
