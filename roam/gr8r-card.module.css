@@ -87,7 +87,7 @@
   inset-block: 0 calc(-1 * var(--semantic-dimension-space-gap-small));
 }
 
-@media (width < 48rem) {
+@media (width < 48rem), (pointer: coarse), (hover: none) {
   /* Keep the extended touch targets above the masked preview without moving the glyphs. */
   .head {
     z-index: 1;

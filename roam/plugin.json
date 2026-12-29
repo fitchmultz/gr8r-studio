@@ -4,6 +4,6 @@
   "title": "Gr8r Studio",
   "description": "Read and update Gr8r Studio projects, tasks, claims, comments, subtasks, and docs.",
   "icon": "task_alt",
-  "requires": ["pi.secrets"],
+  "requires": ["pi.harness", "pi.secrets"],
   "default": "on"
 }
