@@ -57,7 +57,7 @@ for (const viewport of [DESKTOP, PHONE]) {
   });
 }
 
-await it('refreshes the fallback token destination after the server refuses a stale origin', async () => {
+await it('updates the token status and clears a draft when the fallback server changes', async () => {
   const page = await componentPage({ as: 'owner', facets: [{ name: 'fitchmultz.gr8r', facet: gr8rWeb }] });
   const thing = (await page.things.placesIn(page.pi)).map(place => idOf(Gr8rSettingsKind, place)).find(id => id !== undefined);
   assert.ok(thing);
@@ -71,25 +71,19 @@ await it('refreshes the fallback token destination after the server refuses a st
   await user.click(screen.getByRole('button', { name: 'Set token' }));
   await screen.findByText('Configured', { exact: true });
 
-  await setGr8rFallbackUrl(updated);
   await user.type(screen.getByLabelText('API token'), 'stale-fallback-vault-token');
-  await user.click(screen.getByRole('button', { name: 'Replace token' }));
-  await screen.findByText(/The Gr8r server changed/u);
-  await page.loaded();
-  screen.getByText(`This token will only be sent to ${updated}.`);
+  await setGr8rFallbackUrl(updated);
+  await screen.findByText(`This token will only be sent to ${updated}.`);
+  await screen.findByText('Not configured', { exact: true });
   const input = screen.getByLabelText('API token');
-  const retry = screen.getByRole('button', { name: 'Replace token' });
+  const retry = screen.getByRole('button', { name: 'Set token' });
   assert.ok(input instanceof HTMLInputElement && !input.disabled);
   assert.equal(input.value, '');
   assert.ok(retry instanceof HTMLButtonElement && retry.disabled, 'the admin must reenter the token for the new host');
-  assert.equal(page.calls.log.filter(call => call.method === 'setToken').length, 2, 'the rejected save is not retried automatically');
+  assert.equal(page.calls.log.filter(call => call.method === 'setToken').length, 1, 'the old draft is not submitted automatically');
 
-  const replacement = page.calls.holdAnswer(Gr8rSettingsKind.contract, 'setToken');
   await user.type(input, 'confirmed-fallback-vault-token');
   await user.click(retry);
-  assert.equal(await replacement.answered, null, 'the retry binds to the new origin and commits');
-  replacement.release();
-  await page.loaded();
-  assert.equal(screen.queryByText(/The Gr8r server changed/u), null);
+  await screen.findByText('Configured', { exact: true });
   assert.equal(input.value, '');
 });

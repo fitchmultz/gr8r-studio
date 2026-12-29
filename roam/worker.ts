@@ -21,6 +21,9 @@ function vaultedClient(session: SessionId, thing: ThingId): typeof FetchGr8rClie
   return async (options, env, context = BACKGROUND_CONTEXT) => {
     const params = { session, thing };
     const apiBase = await chord(async ctx => (await ctx.get(Gr8rProxy, params)).endpoint({}, ctx), context);
+    if (apiBase === null) {
+      return FetchGr8rClient.create(options, env, context);
+    }
     return FetchGr8rClient.create(
       {
         ...options,

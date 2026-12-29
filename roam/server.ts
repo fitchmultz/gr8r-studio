@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, unwatchFile, watchFile } from 'node:fs';
 import { join } from 'node:path';
 import {
   allow,
@@ -62,7 +62,7 @@ const SettingsStore = gr8rPlugin.local('configuration', {
   members: {
     configurations: keyed(stored),
     configure: method(obj({ thing: ThingId, patch: changes, fromFile: opt(bool()) })),
-    fallbackTokenOrigin: method(nul(), union([str(), nul()])),
+    fallbackTokenOrigin: fields.url,
     setToken: method(obj({ thing: ThingId, update: tokenChange })),
     clearToken: method(obj({ thing: ThingId })),
     retire: method(obj({ thing: ThingId })),
@@ -128,14 +128,17 @@ function patchedSettings(saved: Stored, patch: SettingsPatch, file: SettingsPatc
   return { value: { ...saved.value, ...patch }, token: saved.token, pushed };
 }
 
+function fallbackConfigPath(home: string): string {
+  const configuredPath = process.env.GR8R_CONFIG ?? '';
+  const configHome = process.env.XDG_CONFIG_HOME ?? '';
+  return configuredPath === '' ? join(configHome === '' ? join(home, '.config') : configHome, 'gr8r', 'config.json') : configuredPath;
+}
+
 function configuredApiBase(url: string | null, home: string): string | undefined {
   let target = url ?? process.env.GR8R_URL;
   if (target === undefined || target === '') {
-    const configuredPath = process.env.GR8R_CONFIG ?? '';
-    const configHome = process.env.XDG_CONFIG_HOME ?? '';
-    const path = configuredPath === '' ? join(configHome === '' ? join(home, '.config') : configHome, 'gr8r', 'config.json') : configuredPath;
     try {
-      target = optStr(asRecord(parseJson(readFileSync(path, 'utf8'))), 'url');
+      target = optStr(asRecord(parseJson(readFileSync(fallbackConfigPath(home), 'utf8'))), 'url');
     } catch (error) {
       if (errorCode(error) !== 'ENOENT') {
         throw invalid('args', 'Could not read the Gr8r server URL. Set it in Roam Global Settings.');
@@ -153,11 +156,20 @@ function vaultEndpoint(url: string | null, home: string): string {
   return apiBase;
 }
 
-function vaultTokenOrigin(url: string | null, home: string): string | null {
+function vaultTarget(url: string | null, home: string) {
   try {
-    return new URL(vaultEndpoint(url, home)).origin;
+    const apiBase = vaultEndpoint(url, home);
+    return { apiBase, origin: new URL(apiBase).origin };
   } catch {
     return null;
+  }
+}
+
+async function cleanUpSupersededTokens(cleanup: () => Promise<null>): Promise<void> {
+  try {
+    await cleanup();
+  } catch {
+    reportWarning('Gr8r Studio: could not remove superseded vault tokens after saving settings.', BACKGROUND_CONTEXT);
   }
 }
 
@@ -192,6 +204,28 @@ export default defineFacet((host, facet) => {
     const { policy, forThing } = settingsFile(self);
     const secrets = self.get(Secrets, {});
     const runtime = self.registry(ServerRuntime);
+    const fallbackTokenOrigin = self.writable<string | null>(null);
+    self.open(
+      async ctx => {
+        const refresh = () => {
+          if (ctx.abortSignal?.aborted !== true) {
+            fallbackTokenOrigin.set(vaultTarget(null, runtime.value.home)?.origin ?? null);
+          }
+        };
+        const path = (process.env.GR8R_URL ?? '') === '' ? fallbackConfigPath(runtime.value.home) : undefined;
+        if (path !== undefined) {
+          // Observe the path even if the file has not been created or is replaced by a rename.
+          watchFile(path, { interval: 250, persistent: false }, refresh);
+        }
+        refresh();
+        return { path, refresh };
+      },
+      ({ path, refresh }) => {
+        if (path !== undefined) {
+          unwatchFile(path, refresh);
+        }
+      },
+    );
     const pending = new Map<ThingId, Promise<null>>();
     async function editSettings(thing: ThingId, context: Context, edit: () => Promise<null>): Promise<null> {
       // Keep pointer updates and vault writes in order, including across two settings tabs.
@@ -220,6 +254,7 @@ export default defineFacet((host, facet) => {
     const editsOf = (from: Gr8rSettings, to: Gr8rSettings) => configurable.map(field => ({ field, from: from[field], to: to[field] }));
     return {
       configurations,
+      fallbackTokenOrigin: self.derive([fallbackTokenOrigin], ([origin]) => origin),
       configure: ({ thing, patch, fromFile }, ctx) =>
         editSettings(thing, ctx, async () => {
           checkConnection(patch);
@@ -229,10 +264,11 @@ export default defineFacet((host, facet) => {
             const next = patchedSettings(draft, patch, file, fromFile);
             const edits = editsOf(draft.value, next.value);
             tx.check(() => checkLocks(policy, Gr8rSettingsKind.name, thing, edits, ctx));
-            const apiBase =
-              patch.url === undefined || next.token === null ? undefined : configuredApiBase(effectiveSettings(next, file).url, runtime.value.home);
-            const origin = apiBase === undefined ? undefined : new URL(apiBase).origin;
-            const displaced = patch.url !== undefined && next.token?.tokenOrigin !== origin ? (next.token?.secretId ?? null) : null;
+            const binding = next.token;
+            const displaced =
+              patch.url !== undefined && binding !== null && vaultTarget(effectiveSettings(next, file).url, runtime.value.home)?.origin !== binding.tokenOrigin
+                ? binding.secretId
+                : null;
             draft.value = next.value;
             draft.pushed = next.pushed;
             if (displaced !== null) {
@@ -241,11 +277,10 @@ export default defineFacet((host, facet) => {
             return displaced;
           }, ctx);
           if (displacedToken !== null) {
-            await secrets.remove({ thing, token: displacedToken }, BACKGROUND_CONTEXT);
+            await cleanUpSupersededTokens(() => secrets.remove({ thing, token: displacedToken }, BACKGROUND_CONTEXT));
           }
           return null;
         }),
-      fallbackTokenOrigin: async () => vaultTokenOrigin(null, runtime.value.home),
       setToken: ({ thing, update: { token, expectedOrigin, ...patch } }, ctx) =>
         editSettings(thing, ctx, async () => {
           checkConnection(patch);
@@ -257,9 +292,13 @@ export default defineFacet((host, facet) => {
             throw invalid('args', 'The Gr8r API token is too long.');
           }
           const current = (await configurations.get(thing, BACKGROUND_CONTEXT)) ?? initial;
-          const originFor = (saved: Stored, file: SettingsPatch) => new URL(vaultEndpoint(effectiveSettings(saved, file).url, runtime.value.home)).origin;
+          const originOf = (url: string | null) => new URL(vaultEndpoint(url, runtime.value.home)).origin;
           const file = forThing(thing);
-          const tokenOrigin = originFor(patchedSettings(current, patch, file), file);
+          const url = effectiveSettings(patchedSettings(current, patch, file), file).url;
+          const tokenOrigin = originOf(url);
+          if (url === null) {
+            fallbackTokenOrigin.set(tokenOrigin);
+          }
           if (expectedOrigin !== undefined && expectedOrigin !== tokenOrigin) {
             throw invalid('args', 'The Gr8r server changed. Check the Server URL before saving the token.');
           }
@@ -273,7 +312,7 @@ export default defineFacet((host, facet) => {
                 const edits = editsOf(draft.value, next.value);
                 tx.check(() => {
                   checkLocks(policy, Gr8rSettingsKind.name, thing, edits, ctx);
-                  if (tokenOrigin !== originFor(next, forThing(thing))) {
+                  if (tokenOrigin !== originOf(effectiveSettings(next, forThing(thing)).url)) {
                     throw invalid('args', 'The Gr8r server changed. Check the Server URL before saving the token.');
                   }
                 });
@@ -285,11 +324,7 @@ export default defineFacet((host, facet) => {
               await secrets.remove({ thing, token: secretId }, BACKGROUND_CONTEXT);
               throw error;
             }
-            try {
-              await secrets.keepOnly({ thing, tokens: [secretId] }, BACKGROUND_CONTEXT);
-            } catch {
-              reportWarning('Gr8r Studio: could not remove superseded vault tokens after saving the token.', BACKGROUND_CONTEXT);
-            }
+            await cleanUpSupersededTokens(() => secrets.keepOnly({ thing, tokens: [secretId] }, BACKGROUND_CONTEXT));
             return null;
           } catch {
             throw new Error('Could not save the Gr8r API token.');
@@ -322,11 +357,12 @@ export default defineFacet((host, facet) => {
       const state = store.configurations.at(thing);
       const { file } = settingsFile(self);
       const runtime = self.registry(ServerRuntime);
-      const value = self.derive([state, file], ([saved, policy]) => {
+      const value = self.derive([state, file, store.fallbackTokenOrigin], ([saved, policy, fallbackOrigin]) => {
         const connection = effectiveSettings(saved, policy.thing === thing ? policy.patch : {});
+        const origin = connection.url === null ? fallbackOrigin : vaultTarget(connection.url, runtime.value.home)?.origin;
         return {
           ...connection,
-          tokenConfigured: saved.token !== null && saved.token.tokenOrigin === vaultTokenOrigin(connection.url, runtime.value.home),
+          tokenConfigured: saved.token !== null && saved.token.tokenOrigin === origin,
         };
       });
       const field = <K extends keyof typeof value.value>(key: K) => self.derive([value], ([effective]) => effective[key]);
@@ -337,7 +373,7 @@ export default defineFacet((host, facet) => {
         timeoutMs: () => field('timeoutMs'),
         tokenConfigured: () => field('tokenConfigured'),
         configure: (patch, ctx) => store.configure({ thing, patch }, ctx),
-        fallbackTokenOrigin: ctx => store.fallbackTokenOrigin(ctx),
+        fallbackTokenOrigin: () => store.fallbackTokenOrigin,
         setToken: (update, ctx) => store.setToken({ thing, update }, ctx),
         clearToken: ctx => store.clearToken({ thing }, ctx),
       };
@@ -381,19 +417,24 @@ export default defineFacet((host, facet) => {
         const saved = state.value;
         const { token } = saved;
         const value = effectiveSettings(saved, forThing(thing));
-        if (!value.enabled || token === null) {
-          throw forbidden('The Gr8r tool or its Roam token is no longer enabled.');
+        if (!value.enabled) {
+          throw forbidden('The Gr8r tool is no longer enabled in this session.');
         }
-        const apiBase = vaultEndpoint(value.url, runtime.value.home);
-        if (new URL(apiBase).origin !== token.tokenOrigin) {
-          throw forbidden('The Gr8r server changed. Replace or remove its API token in Roam Global Settings.');
+        if (token === null) {
+          return null;
         }
-        return { apiBase, secretId: token.secretId, timeoutMs: value.timeoutMs ?? DEFAULT_TIMEOUT_MS };
+        const target = vaultTarget(value.url, runtime.value.home);
+        return target?.origin === token.tokenOrigin
+          ? { apiBase: target.apiBase, secretId: token.secretId, timeoutMs: value.timeoutMs ?? DEFAULT_TIMEOUT_MS }
+          : null;
       }
       return {
-        endpoint: async () => connection().apiBase,
+        endpoint: async () => connection()?.apiBase ?? null,
         request: async ({ apiBase, method: verb, path, agent, idempotencyKey, body }, ctx) => {
           const current = connection();
+          if (current === null) {
+            throw forbidden('The Gr8r server changed or its Roam token is no longer enabled. Start a new request.');
+          }
           if (apiBase !== current.apiBase) {
             throw forbidden('The Gr8r server URL changed. Start a new request.');
           }
@@ -412,7 +453,7 @@ export default defineFacet((host, facet) => {
               async bytes => {
                 // Reading the vault can yield while a policy or settings change takes effect.
                 const live = connection();
-                if (live.apiBase !== apiBase || live.secretId !== current.secretId) {
+                if (live?.apiBase !== apiBase || live.secretId !== current.secretId) {
                   return null;
                 }
                 const token = new TextDecoder().decode(bytes);

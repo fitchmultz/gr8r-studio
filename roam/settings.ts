@@ -30,18 +30,23 @@ export const Gr8rSettingsKind = gr8rPlugin.thing('settings', {
   make: { atLeast: admin },
   placeAtLeast: admin,
   override: true,
-  state: { ...fields, tokenConfigured: bool() },
+  state: { ...fields, tokenConfigured: bool(), fallbackTokenOrigin: fields.url },
   methods: {
     configure: method(changes),
-    fallbackTokenOrigin: method(nul(), union([str(), nul()])),
     setToken: method(tokenChange),
     clearToken: method(),
   },
   ticks: {
     read: { label: settingsMessages.message('read'), gives: settingsRead, atLeast: viewer },
+    readTokenDestination: {
+      label: settingsMessages.message('readTokenDestination'),
+      gives: ['fallbackTokenOrigin'],
+      for: 'people',
+      atLeast: admin,
+    },
     edit: {
       label: settingsMessages.message('edit'),
-      gives: ['read', 'configure', 'fallbackTokenOrigin', 'setToken', 'clearToken'],
+      gives: ['read', 'readTokenDestination', 'configure', 'setToken', 'clearToken'],
       for: 'people',
       atLeast: admin,
     },
@@ -56,7 +61,7 @@ export const Gr8rProxy = gr8rPlugin.remote('proxy', {
   hostAddress: () => Server(),
   admission: obj({}),
   methods: {
-    endpoint: method(obj({}), str()),
+    endpoint: method(obj({}), fields.url),
     request: method(
       obj({
         apiBase: str(),

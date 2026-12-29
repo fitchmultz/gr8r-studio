@@ -12,10 +12,11 @@ import {
   useMakeState,
   useMessages,
   useOverriddenStart,
+  useWatch,
   type MakeProps,
   type ThingSettingsProps,
 } from '@earendil-works/pi-roam/v1/web';
-import { useEffect, useEffectEvent, useState, type ReactElement, type SubmitEvent } from 'react';
+import { useState, type ReactElement, type SubmitEvent } from 'react';
 import { parseApiBase } from '../cli/client-helpers.js';
 import { settingsMessages } from './messages.ts';
 import { defaults, fields, Gr8rSettingsKind, settingsRead, type Gr8rSettings } from './settings.ts';
@@ -85,36 +86,10 @@ function ConnectionFields({
   );
 }
 
-function useTokenOrigin(held: HeldSettings, edit: Editable, url: string | null | undefined) {
-  const action = useAction(held);
-  const readFallbackOrigin = useEffectEvent(() => action.overlap(ctx => edit.fallbackTokenOrigin(ctx)));
-  const [revision, setRevision] = useState(0);
-  const [fallback, setFallback] = useState<{ revision: number; origin: string | null }>();
-  const usesFallback = url === null;
-  useEffect(() => {
-    if (!usesFallback) {
-      return;
-    }
-    let current = true;
-    readFallbackOrigin()
-      .then(result => {
-        if (current) {
-          setFallback({ revision, origin: result.kind === 'done' ? result.value : null });
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      current = false;
-    };
-  }, [edit, usesFallback, revision]);
-  const fallbackOrigin = fallback?.revision === revision ? fallback.origin : undefined;
-  const origin = usesFallback ? fallbackOrigin : URL.parse(url ?? '')?.origin;
-  return {
-    origin: origin?.startsWith('https://') === true && !action.pending ? origin : undefined,
-    refreshFallback: () => {
-      setRevision(current => current + 1);
-    },
-  };
+function useTokenOrigin(edit: Editable, url: string | null | undefined): string | undefined {
+  const fallback = useWatch(edit.fallbackTokenOrigin);
+  const origin = url === null ? fallback : URL.parse(url ?? '')?.origin;
+  return origin?.startsWith('https://') === true ? origin : undefined;
 }
 
 function AuthStatus({ configured }: { readonly configured: boolean }): ReactElement {
@@ -145,7 +120,10 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
   const draft = { ...saved, ...overrides };
   const dirty = connectionFields.some(field => draft[field] !== saved[field]);
   const parsed = parseConnection(draft);
-  const { origin: tokenOrigin, refreshFallback } = useTokenOrigin(held, edit, parsed.value?.url);
+  const tokenOrigin = useTokenOrigin(edit, parsed.value?.url);
+  if (typedFor !== undefined && typedFor !== tokenOrigin) {
+    setTypedFor(undefined);
+  }
   const hasToken = tokenOrigin !== undefined && tokenOrigin === typedFor;
 
   function save(event: SubmitEvent<HTMLFormElement>): void {
@@ -175,8 +153,6 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
       .then(result => {
         if (result.kind === 'done') {
           setOverrides({});
-        } else if (result.kind === 'failed' && token !== '' && value.url === null) {
-          refreshFallback();
         }
       })
       .catch(() => undefined);
