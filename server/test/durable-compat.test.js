@@ -938,6 +938,36 @@ await test('an explicit URL override does not send an environment token paired w
   }
 });
 
+await test('an explicit Gr8r URL can bootstrap auth when its optional worker config is unreadable or malformed', async () => {
+  const executionEnv = new NodeExecutionEnv({ cwd: process.cwd() });
+  const url = 'https://explicit.invalid';
+  const options = { url, env: {} };
+  for (const readError of [undefined, new FileError('permission_denied', 'Permission denied')]) {
+    executionEnv.readTextFile = () => Promise.resolve(readError === undefined ? { ok: true, value: '{' } : { ok: false, error: readError });
+    /** @type {Array<[string, string | null]>} */
+    const requests = [];
+    const client = await FetchGr8rClient.create(
+      {
+        ...options,
+        fetch: (input, init) => {
+          const target = inputUrl(input);
+          requests.push([target, new Headers(init?.headers).get('authorization')]);
+          return Promise.resolve(Response.json(target === `${url}/api/config` ? { token: 'bootstrap-test-token' } : { projects: [] }));
+        },
+      },
+      executionEnv,
+      context,
+    );
+    assert.deepEqual(await client.request('GET', '/projects'), { projects: [] });
+    assert.deepEqual(requests, [
+      [`${url}/api/config`, null],
+      [`${url}/api/projects`, 'Bearer bootstrap-test-token'],
+    ]);
+  }
+  executionEnv.readTextFile = () => Promise.resolve({ ok: false, error: new FileError('aborted', 'Aborted') });
+  await assert.rejects(FetchGr8rClient.create(options, executionEnv, context), { name: 'AbortError' });
+});
+
 await test('only a missing worker config falls back to the default server', async () => {
   const executionEnv = new NodeExecutionEnv({ cwd: process.cwd() });
   const options = { env: { GR8R_CONFIG: '/config/gr8r.json' }, defaultUrl: 'https://fallback.invalid' };
@@ -945,6 +975,8 @@ await test('only a missing worker config falls back to the default server', asyn
   assert.equal((await FetchGr8rClient.create(options, executionEnv, context)).apiBase, 'https://fallback.invalid/api');
   executionEnv.readTextFile = () => Promise.resolve({ ok: false, error: new FileError('permission_denied', 'Permission denied') });
   await assert.rejects(FetchGr8rClient.create(options, executionEnv, context), /\/config\/gr8r.json: Permission denied/u);
+  executionEnv.readTextFile = () => Promise.resolve({ ok: true, value: '{' });
+  await assert.rejects(FetchGr8rClient.create(options, executionEnv, context), /Invalid JSON in Gr8r config at \/config\/gr8r.json/u);
 });
 
 await test('gr8r tool subject keeps partial and oversized arguments clean and bounded', () => {

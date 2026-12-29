@@ -222,9 +222,33 @@ await test('the vault follows a pi.json URL change before the native settings pu
   try {
     const kind = (await server.host.registry(ThingKinds, context)).value.get(Gr8rSettingsKind.name)?.value.policy;
     assert.ok(kind);
-    await writeFile(join(server.dataDir, 'pi.json'), JSON.stringify({ kinds: { [Gr8rSettingsKind.name]: { value: { url: after } } } }), { mode: 0o600 });
     const snapshots = await server.host.registry(PolicySnapshots, context);
-    await until(snapshots, snapshot => snapshot?.compiled.of(kind)?.values.get('url')?.value === after, within('Gr8r URL policy installed', context));
+    /** @param {string} url */
+    const installPolicyUrl = async url => {
+      await writeFile(join(server.dataDir, 'pi.json'), JSON.stringify({ kinds: { [Gr8rSettingsKind.name]: { value: { url } } } }), { mode: 0o600 });
+      await until(snapshots, snapshot => snapshot?.compiled.of(kind)?.values.get('url')?.value === url, within('Gr8r URL policy installed', context));
+    };
+
+    await installPolicyUrl(`${before}?workspace=typo`);
+    await server.host.root(
+      async ctx => {
+        const edit = withTicks(await ctx.get(Gr8rSettingsKind.contract, seed), 'edit');
+        assert.ok(edit);
+        assert.equal(edit.url.value, before);
+        assert.equal(edit.tokenConfigured.value, true);
+      },
+      context,
+      { principal },
+    );
+    await harness.host.root(async ctx => {
+      const proxy = await ctx.get(Gr8rProxy, { session: harness.session, thing: seed.thing });
+      const apiBase = await proxy.endpoint({}, ctx);
+      assert.equal(apiBase, `${before}/api`);
+      await proxy.request({ apiBase, method: 'GET', path: '/projects' }, ctx);
+    }, context);
+    assert.deepEqual(calls.splice(0), [{ url: `${before}/api/projects`, token: 'Bearer displaced-policy-test-credential' }]);
+
+    await installPolicyUrl(after);
     await harness.host.root(async ctx => {
       const proxy = await ctx.get(Gr8rProxy, { session: harness.session, thing: seed.thing });
       assert.equal(await proxy.endpoint({}, ctx), null);

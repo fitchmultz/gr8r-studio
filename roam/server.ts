@@ -78,7 +78,7 @@ function filePatch(values: ReadonlyMap<string, { readonly value: JsonValue }> | 
   const timeoutMs = read('timeoutMs');
   return {
     ...(typeof enabled === 'boolean' ? { enabled } : {}),
-    ...(typeof url === 'string' || url === null ? { url } : {}),
+    ...(url === null || (typeof url === 'string' && parseApiBase(url) !== undefined) ? { url } : {}),
     ...(typeof agent === 'string' || agent === null ? { agent } : {}),
     ...(typeof timeoutMs === 'number' || timeoutMs === null ? { timeoutMs } : {}),
   };

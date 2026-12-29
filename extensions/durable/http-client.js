@@ -132,7 +132,16 @@ export class FetchGr8rClient {
     const url = first(options.url, env.GR8R_URL);
     const useLocalToken = options.authorizedRequest === undefined;
     const token = explicitToken(options, env);
-    const config = url === undefined || (useLocalToken && token === undefined) ? await resolveRemoteConfig(executionEnv, env, context) : {};
+    const config =
+      url === undefined || (useLocalToken && token === undefined)
+        ? await resolveRemoteConfig(executionEnv, env, context).catch((/** @type {unknown} */ error) => {
+            context?.abortSignal?.throwIfAborted();
+            if (url === undefined || (error instanceof Error && error.name === 'AbortError')) {
+              throw error;
+            }
+            return {};
+          })
+        : {};
     const savedUrl = first(optStr(config, 'url'));
     // A saved token belongs to its saved origin, even when a setting or GR8R_URL overrides the URL.
     const savedToken = useLocalToken && matchesTokenOrigin(url, savedUrl) ? optStr(config, 'token') : undefined;
