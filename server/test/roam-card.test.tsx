@@ -94,7 +94,6 @@ for (const viewport of [PHONE, DESKTOP]) {
       toolCall: 'doc-1/c1',
       status: 'error',
       args: { kind: 'object', value: { action: 'doc_upsert', project: 'AA', slug: 'guide', body: 'Release notes' } },
-      details: undefined,
     } as const;
     const badge = gr8rToolCard.failure({ ...call, output: error, images: [], diagnostics: [] });
     assert.equal(messages.render(badge), 'Could not confirm the change');

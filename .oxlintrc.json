@@ -33,7 +33,6 @@
     "src/data/seed.js",
     "src/features/archive.js",
     "src/features/subtasks.js",
-    "src/main.js",
     "src/overlays/context-menu.js",
     "src/overlays/drawer.js",
     "src/overlays/modals.js",
@@ -511,15 +510,20 @@
       }
     },
     {
-      "files": ["roam/**/*.tsx", "server/test/roam-*.test.tsx"],
+      "files": ["src/main.js"],
       "rules": {
-        "typescript/explicit-module-boundary-types": "off",
-        "typescript/no-misused-promises": [
+        "import/no-unassigned-import": [
           "error",
           {
-            "checksConditionals": true
+            "allow": ["./**/*.css", "./**/*.js"]
           }
         ]
+      }
+    },
+    {
+      "files": ["roam/**/*.tsx", "server/test/roam-*.test.tsx"],
+      "rules": {
+        "typescript/explicit-module-boundary-types": "off"
       }
     }
   ]

@@ -7,12 +7,12 @@ import './core/utils.js';
 import './core/icons.js';
 import './core/constants.js';
 import './data/seed.js';
-import './core/store.js';
+import { S, D, getPendingSave, getSyncedBase, loadCache, setColdWorkspace, setOnPersistError } from './core/store.js';
 import './ui/helpers.js';
 import './core/theme.js';
 import { toast } from './ui/toast.js';
 import './ui/select.js';
-import './shell/render.js';
+import { applyHashRoute, go, registerRenderer, render, renderSync, syncHashToState } from './shell/render.js';
 import { renderShell } from './shell/layout.js';
 import './shell/skeletons.js';
 import './shell/view-engine.js';
@@ -41,7 +41,7 @@ import { placePop } from './overlays/popovers.js';
 import './overlays/context-menu.js';
 import './overlays/palette.js';
 import './pages/settings.js';
-import './actions/actions.js';
+import { A } from './actions/actions.js';
 import './actions/events.js';
 import { flushImportNotice } from './actions/workspace-data.js';
 import './actions/keyboard.js';
@@ -52,9 +52,6 @@ import './actions/subtasks.js';
 import './actions/archive.js';
 import { initSync, isSyncEnabled, registerSyncUi } from './core/sync/engine.js';
 import { registerNeedsInboxRenderer } from './features/needs-inbox.js';
-import { S, D, getPendingSave, getSyncedBase, loadCache, setColdWorkspace, setOnPersistError } from './core/store.js';
-import { A } from './actions/actions.js';
-import { applyHashRoute, go, registerRenderer, render, renderSync, syncHashToState } from './shell/render.js';
 
 registerRenderer({
   renderShell,
@@ -67,12 +64,15 @@ registerRenderer({
 registerSyncUi({ openModal, render: renderSync, applyHashRoute, syncHashToState, toast });
 registerNeedsInboxRenderer(render);
 
+/** @type {(() => void) | null} */
 let stopSync = null;
 
 (async function init() {
   await loadCache();
   const cold = isSyncEnabled() && !getSyncedBase() && !getPendingSave();
-  if (cold) setColdWorkspace();
+  if (cold) {
+    setColdWorkspace();
+  }
   document.documentElement.lang = 'en';
   if (!document.getElementById('sr-live')) {
     const l = document.createElement('div');
@@ -83,13 +83,16 @@ let stopSync = null;
   }
   S.ui.loading = cold;
   const parsed = applyHashRoute({ initial: true });
-  if (!parsed.unresolved) syncHashToState(true);
-  setOnPersistError(render);
+  if (parsed.unresolved !== true) {
+    syncHashToState(true);
+  }
+  setOnPersistError(() => {
+    render();
+  });
   render();
   flushImportNotice();
-  stopSync?.();
   stopSync = initSync();
-})().catch(err => {
+})().catch((/** @type {unknown} */ err) => {
   console.error('Failed to initialize Gr8r Studio:', err);
   S.ui.loading = false;
   S.ui.syncError = err instanceof Error ? err.message : String(err);
@@ -112,25 +115,33 @@ document.addEventListener(
 );
 
 document.addEventListener('click', e => {
-  if (e.button !== 0) return;
-  const a = e.target.closest?.('.rte-body a[href], .md-prose a[href]');
-  if (!a) return;
-  const inEditor = !!a.closest('[contenteditable="true"]');
+  if (e.button !== 0 || !(e.target instanceof Element)) {
+    return;
+  }
+  const a = e.target.closest('.rte-body a[href], .md-prose a[href]');
+  if (a === null) {
+    return;
+  }
+  const inEditor = a.closest('[contenteditable="true"]') !== null;
   const modified = e.metaKey || e.ctrlKey || e.shiftKey || e.altKey;
-  if (!inEditor && modified) return;
-  const href = a.getAttribute('href') || '';
+  if (!inEditor && modified) {
+    return;
+  }
+  const href = a.getAttribute('href') ?? '';
   if (!/^https?:\/\//i.test(href)) {
     e.preventDefault();
     return;
   }
-  const sel = window.getSelection?.();
-  if (sel && !sel.isCollapsed) return;
+  const sel = window.getSelection();
+  if (sel !== null && !sel.isCollapsed) {
+    return;
+  }
   e.preventDefault();
   window.open(href, '_blank', 'noopener,noreferrer');
 });
 
 // Dev-only handle for debugging and screenshot tooling; stripped from production builds.
-if (import.meta.env.DEV) {
+if (import.meta.env?.DEV === true) {
   window.__gr8r = {
     S,
     D,
