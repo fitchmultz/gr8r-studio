@@ -28,6 +28,7 @@
     "src/features/mission-control.js",
     "src/features/needs-inbox.js",
     "src/features/workspace-api.js",
+    "src/main.js",
     "src/overlays/popover-interaction.js",
     "src/pages/activity.js",
     "src/pages/home.js",
@@ -37,7 +38,8 @@
     "src/shell/router.js",
     "src/ui/execution.js",
     "src/ui/helpers.js",
-    "src/views/docs.js"
+    "src/views/docs.js",
+    "types/css-modules.d.ts"
   ],
   "exclude": ["dist", "node_modules"]
 }

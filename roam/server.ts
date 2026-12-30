@@ -23,7 +23,6 @@ import {
   type Context,
   type JsonValue,
   type MessageData,
-  type PiRoamPrincipal,
   type Self,
   type Static,
 } from '@earendil-works/pi-roam/v1';
@@ -63,7 +62,7 @@ import {
 const vaultedToken = obj({ secretId: str(), tokenOrigin: str() });
 const stored = obj({ value: settings, token: union([vaultedToken, nul()]), pushed: opt(changes) });
 type Stored = Static<typeof stored>;
-type SettingsPatch = { [K in keyof Gr8rSettings]?: Gr8rSettings[K] | undefined };
+type SettingsPatch = Partial<Gr8rSettings>;
 const initial: Stored = { value: defaults, token: null };
 const Configurations = gr8rPlugin.document('configuration', {
   version: 1,
@@ -149,7 +148,7 @@ function convertPolicy(inputs: Partial<Record<keyof Gr8rSettings, FieldInput>>) 
   };
 }
 
-function settingsFile(self: Pick<Self<PiRoamPrincipal>, 'registry' | 'get' | 'derive'>) {
+function settingsFile(self: Parameters<typeof policySnapshot>[0] & Pick<Self, 'get' | 'derive'>) {
   const policy = policySnapshot(self);
   const kinds = self.registry(ThingKinds);
   const seed = self.get(OneThing, { kind: Gr8rSettingsKind.name }).thing;
@@ -174,7 +173,7 @@ function effectiveSettings(saved: Stored, file: SettingsPatch): Gr8rSettings {
   return { enabled: effective('enabled'), url: effective('url'), agent: effective('agent'), timeoutMs: effective('timeoutMs') };
 }
 
-function patchedSettings(saved: Stored, patch: SettingsPatch, file: SettingsPatch, fromFile = false): Stored {
+function patchedSettings(saved: Stored, patch: SettingsPatch, file: SettingsPatch, fromFile = false): Stored & { pushed: SettingsPatch } {
   const pushed: SettingsPatch = { ...saved.pushed };
   function markPushed<K extends keyof Gr8rSettings>(field: K, changed: Gr8rSettings[K] | undefined): void {
     if (changed === undefined) {

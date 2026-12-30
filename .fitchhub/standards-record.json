@@ -30,7 +30,7 @@
       "scope": "roam/tsconfig.json",
       "approvedBy": "standards-audit-primitives-update",
       "approvedAt": "2026-12-30",
-      "reason": "@earendil-works/pi-roam@1.12.0 declares PiRoamPrincipal.signIn?: SignInId | undefined which fails @earendil-works/chord Principal ({ [key: string]: JsonValue }) under exactOptionalPropertyTypes: true.",
+      "reason": "Upstream declarations in @earendil-works/chord (contracts/evolve, node/http router/upgrades) and @earendil-works/pi-roam@1.12.0 (including PiRoamPrincipal.signIn?: SignInId | undefined vs Principal) fail tsc --exactOptionalPropertyTypes true while all fork-owned roam/ and server/test/roam-*.test.tsx sources pass cleanly.",
       "compensatingCheck": "roam/tsconfig.json enforces skipLibCheck: false plus all other v6.4 tsconfig.base.json strictness flags (strict, noUncheckedIndexedAccess, noPropertyAccessFromIndexSignature, noImplicitReturns, noFallthroughCasesInSwitch, noImplicitOverride, verbatimModuleSyntax, erasableSyntaxOnly, checkJs) alongside React 19 and jsx-a11y Oxlint rules.",
       "expiresOn": "2027-06-30",
       "removalCommand": "test -x ./node_modules/.bin/tsc || exit 2; if ./node_modules/.bin/tsc -p roam/tsconfig.json --noEmit --exactOptionalPropertyTypes true >/dev/null 2>&1; then exit 0; else exit 1; fi"

@@ -2,10 +2,10 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { LineCounter, isAlias, isMap, isScalar, isSeq, parseDocument } from 'yaml';
 
 const SHA_RE = /^[0-9a-f]{40}$/u;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/u;
-const USES_LINE_RE = /^\s*(?:-\s*)?uses:\s*(.+)$/u;
 const DOCKER_REF_RE = /^docker:\/\/([^@\s]+)@(sha256:[0-9a-f]{64})$/u;
 const ACTION_REF_RE = /^([^@\s]+)@([0-9a-f]{40})$/u;
 const FROM_LINE_RE = /^\s*FROM\s+(.+)$/iu;
@@ -16,6 +16,7 @@ const IMAGE_DIGEST_RE = /^([^@\s]+)@(sha256:[0-9a-f]{64})$/u;
  *   actions: Record<string, string>;
  *   dockerImages: Record<string, string>;
  * }} PinLock
+ * @typedef {import('yaml').Document.Parsed} ParsedYamlDocument
  */
 
 /**
@@ -55,7 +56,7 @@ function parseStringMap(raw, label, pattern, errors) {
  * @param {string[]} errors
  * @returns {PinLock | null}
  */
-function loadLockfile(lockPath, errors) {
+export function loadLockfile(lockPath, errors) {
   /** @type {unknown} */
   let parsed;
   try {
@@ -72,25 +73,6 @@ function loadLockfile(lockPath, errors) {
   const actions = parseStringMap(parsed['actions'], 'actions', SHA_RE, errors);
   const dockerImages = parseStringMap(parsed['dockerImages'], 'dockerImages', DIGEST_RE, errors);
   return { actions, dockerImages };
-}
-
-/**
- * @param {string} rawValue
- * @returns {string}
- */
-function parseYamlScalar(rawValue) {
-  const trimmed = rawValue.trim();
-  if (trimmed.startsWith('"')) {
-    const endQuote = trimmed.indexOf('"', 1);
-    return endQuote > 0 ? trimmed.slice(1, endQuote).trim() : trimmed;
-  }
-  if (trimmed.startsWith("'")) {
-    const endQuote = trimmed.indexOf("'", 1);
-    return endQuote > 0 ? trimmed.slice(1, endQuote).trim() : trimmed;
-  }
-  const commentIdx = trimmed.indexOf('#');
-  const withoutComment = commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed;
-  return withoutComment.trim();
 }
 
 /**
@@ -141,6 +123,220 @@ function validateUsesRef(ref, location, lock, errors) {
 }
 
 /**
+ * @param {string} imageSpec
+ * @param {string} location
+ * @param {string} kind
+ * @param {PinLock} lock
+ * @param {string[]} errors
+ * @returns {void}
+ */
+function validateImageDigest(imageSpec, location, kind, lock, errors) {
+  const digestMatch = IMAGE_DIGEST_RE.exec(imageSpec);
+  if (digestMatch === null) {
+    errors.push(`${location}: ${kind} "${imageSpec}" must be pinned with @sha256:<64 hex>.`);
+    return;
+  }
+  assertLockedValue(lock.dockerImages, digestMatch[1] ?? '', digestMatch[2] ?? '', location, kind, errors);
+}
+
+/**
+ * @param {ParsedYamlDocument} doc
+ * @param {unknown} node
+ * @returns {unknown}
+ */
+function resolveYamlNode(doc, node) {
+  let current = node;
+  for (let depth = 0; depth < 16 && isAlias(current); depth += 1) {
+    current = current.resolve(doc);
+  }
+  return current;
+}
+
+/**
+ * @param {LineCounter} lineCounter
+ * @param {unknown} node
+ * @returns {number}
+ */
+function lineOfNode(lineCounter, node) {
+  if (isRecord(node) && Array.isArray(node['range'])) {
+    /** @type {unknown} */
+    const start = node['range'][0];
+    if (typeof start === 'number') {
+      return lineCounter.linePos(start).line;
+    }
+  }
+  return 1;
+}
+
+/**
+ * @param {ParsedYamlDocument} doc
+ * @param {unknown} rawNode
+ * @param {string} relPath
+ * @param {LineCounter} lineCounter
+ * @param {string} kind
+ * @param {PinLock} lock
+ * @param {string[]} errors
+ * @returns {void}
+ */
+function validateContainerSpec(doc, rawNode, relPath, lineCounter, kind, lock, errors) {
+  const node = resolveYamlNode(doc, rawNode);
+  const location = `${relPath}:${String(lineOfNode(lineCounter, rawNode))}`;
+  if (isScalar(node) && typeof node.value === 'string') {
+    validateImageDigest(node.value.trim(), location, kind, lock, errors);
+    return;
+  }
+  if (isMap(node)) {
+    const rawImage = node.get('image', true);
+    const imageNode = resolveYamlNode(doc, rawImage);
+    const imageLocation = rawImage === undefined ? location : `${relPath}:${String(lineOfNode(lineCounter, rawImage))}`;
+    if (isScalar(imageNode) && typeof imageNode.value === 'string') {
+      validateImageDigest(imageNode.value.trim(), imageLocation, kind, lock, errors);
+      return;
+    }
+    errors.push(`${imageLocation}: ${kind} mapping must contain a pinned string "image".`);
+    return;
+  }
+  errors.push(`${location}: ${kind} must be a pinned image string or mapping with "image".`);
+}
+
+/**
+ * @param {ParsedYamlDocument} doc
+ * @param {unknown} rawUses
+ * @param {string} relPath
+ * @param {LineCounter} lineCounter
+ * @param {PinLock} lock
+ * @param {string[]} errors
+ * @returns {void}
+ */
+function validateUsesNode(doc, rawUses, relPath, lineCounter, lock, errors) {
+  const usesNode = resolveYamlNode(doc, rawUses);
+  const location = `${relPath}:${String(lineOfNode(lineCounter, rawUses))}`;
+  if (!isScalar(usesNode) || typeof usesNode.value !== 'string') {
+    errors.push(`${location}: "uses" must be a string scalar.`);
+    return;
+  }
+  validateUsesRef(usesNode.value.trim(), location, lock, errors);
+}
+
+/**
+ * @param {ParsedYamlDocument} doc
+ * @param {unknown} rawServices
+ * @param {string} relPath
+ * @param {LineCounter} lineCounter
+ * @param {PinLock} lock
+ * @param {string[]} errors
+ * @returns {void}
+ */
+function checkJobServices(doc, rawServices, relPath, lineCounter, lock, errors) {
+  const services = resolveYamlNode(doc, rawServices);
+  if (!isMap(services)) {
+    errors.push(`${relPath}:${String(lineOfNode(lineCounter, rawServices))}: "services" must be a YAML mapping.`);
+    return;
+  }
+  for (const servicePair of services.items) {
+    validateContainerSpec(doc, servicePair.value, relPath, lineCounter, 'service image', lock, errors);
+  }
+}
+
+/**
+ * @param {ParsedYamlDocument} doc
+ * @param {unknown} rawSteps
+ * @param {string} relPath
+ * @param {LineCounter} lineCounter
+ * @param {PinLock} lock
+ * @param {string[]} errors
+ * @returns {void}
+ */
+function checkJobSteps(doc, rawSteps, relPath, lineCounter, lock, errors) {
+  const steps = resolveYamlNode(doc, rawSteps);
+  if (!isSeq(steps)) {
+    errors.push(`${relPath}:${String(lineOfNode(lineCounter, rawSteps))}: "steps" must be a YAML sequence.`);
+    return;
+  }
+  for (const rawStep of steps.items) {
+    const step = resolveYamlNode(doc, rawStep);
+    if (!isMap(step)) {
+      continue;
+    }
+    const stepUses = step.get('uses', true);
+    if (stepUses !== undefined) {
+      validateUsesNode(doc, stepUses, relPath, lineCounter, lock, errors);
+    }
+  }
+}
+
+/**
+ * @param {ParsedYamlDocument} doc
+ * @param {import('yaml').YAMLMap<unknown, unknown>} jobMap
+ * @param {string} relPath
+ * @param {LineCounter} lineCounter
+ * @param {PinLock} lock
+ * @param {string[]} errors
+ * @returns {void}
+ */
+function checkJobMap(doc, jobMap, relPath, lineCounter, lock, errors) {
+  const jobUses = jobMap.get('uses', true);
+  if (jobUses !== undefined) {
+    validateUsesNode(doc, jobUses, relPath, lineCounter, lock, errors);
+  }
+
+  const containerNode = jobMap.get('container', true);
+  if (containerNode !== undefined) {
+    validateContainerSpec(doc, containerNode, relPath, lineCounter, 'container image', lock, errors);
+  }
+
+  const rawServices = jobMap.get('services', true);
+  if (rawServices !== undefined) {
+    checkJobServices(doc, rawServices, relPath, lineCounter, lock, errors);
+  }
+
+  const rawSteps = jobMap.get('steps', true);
+  if (rawSteps !== undefined) {
+    checkJobSteps(doc, rawSteps, relPath, lineCounter, lock, errors);
+  }
+}
+
+/**
+ * @param {string} content
+ * @param {string} relPath
+ * @param {PinLock} lock
+ * @param {string[]} errors
+ * @returns {void}
+ */
+export function checkWorkflowContent(content, relPath, lock, errors) {
+  const lineCounter = new LineCounter();
+  const doc = parseDocument(content, { lineCounter });
+
+  if (doc.errors.length > 0) {
+    for (const err of doc.errors) {
+      const line = err.linePos?.[0]?.line ?? 1;
+      errors.push(`${relPath}:${String(line)}: YAML parse error: ${err.message}`);
+    }
+    return;
+  }
+
+  const root = resolveYamlNode(doc, doc.contents);
+  if (!isMap(root)) {
+    errors.push(`${relPath}:1: workflow root must be a YAML mapping.`);
+    return;
+  }
+
+  const rawJobs = root.get('jobs', true);
+  const jobs = resolveYamlNode(doc, rawJobs);
+  if (!isMap(jobs)) {
+    errors.push(`${relPath}:1: workflow must define a "jobs" mapping.`);
+    return;
+  }
+
+  for (const jobPair of jobs.items) {
+    const jobMap = resolveYamlNode(doc, jobPair.value);
+    if (isMap(jobMap)) {
+      checkJobMap(doc, jobMap, relPath, lineCounter, lock, errors);
+    }
+  }
+}
+
+/**
  * @param {string} repoRoot
  * @param {PinLock} lock
  * @param {string[]} errors
@@ -155,19 +351,8 @@ function checkWorkflows(repoRoot, lock, errors) {
   }
   for (const name of entries) {
     const relPath = path.join('.github', 'workflows', name);
-    const lines = readFileSync(path.join(workflowsDir, name), 'utf8').split(/\r?\n/u);
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i] ?? '';
-      if (/^\s*#/u.test(line)) {
-        continue;
-      }
-      const match = USES_LINE_RE.exec(line);
-      if (match === null) {
-        continue;
-      }
-      const ref = parseYamlScalar(match[1] ?? '');
-      validateUsesRef(ref, `${relPath}:${String(i + 1)}`, lock, errors);
-    }
+    const content = readFileSync(path.join(workflowsDir, name), 'utf8');
+    checkWorkflowContent(content, relPath, lock, errors);
   }
 }
 
@@ -189,14 +374,13 @@ function parseFromClause(argsText) {
 }
 
 /**
- * @param {string} repoRoot
+ * @param {string} content
  * @param {PinLock} lock
  * @param {string[]} errors
  * @returns {void}
  */
-function checkDockerfile(repoRoot, lock, errors) {
-  const dockerfilePath = path.join(repoRoot, 'Dockerfile');
-  const lines = readFileSync(dockerfilePath, 'utf8').split(/\r?\n/u);
+export function checkDockerfileContent(content, lock, errors) {
+  const lines = content.split(/\r?\n/u);
   /** @type {Set<string>} */
   const stages = new Set();
   let fromCount = 0;
@@ -217,17 +401,23 @@ function checkDockerfile(repoRoot, lock, errors) {
       continue;
     }
     const location = `Dockerfile:${String(i + 1)}`;
-    const digestMatch = IMAGE_DIGEST_RE.exec(imageSpec);
-    if (digestMatch === null) {
-      errors.push(`${location}: FROM image "${imageSpec}" must be pinned with @sha256:<64 hex>.`);
-      continue;
-    }
-    assertLockedValue(lock.dockerImages, digestMatch[1] ?? '', digestMatch[2] ?? '', location, 'FROM image', errors);
+    validateImageDigest(imageSpec, location, 'FROM image', lock, errors);
   }
 
   if (fromCount === 0) {
     errors.push('Dockerfile: no FROM instructions found.');
   }
+}
+
+/**
+ * @param {string} repoRoot
+ * @param {PinLock} lock
+ * @param {string[]} errors
+ * @returns {void}
+ */
+function checkDockerfile(repoRoot, lock, errors) {
+  const dockerfilePath = path.join(repoRoot, 'Dockerfile');
+  checkDockerfileContent(readFileSync(dockerfilePath, 'utf8'), lock, errors);
 }
 
 /**
@@ -254,4 +444,6 @@ function main() {
   return 0;
 }
 
-process.exitCode = main();
+if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = main();
+}

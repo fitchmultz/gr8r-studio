@@ -195,6 +195,7 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
     };
     reportAction(runSave());
   }
+  const errorText = parsed.error === undefined ? action.error : t(parsed.error);
   return (
     <Stack align="stretch" gap="small" data-gr8r-settings="">
       <RowList>
@@ -229,7 +230,7 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
             <Field.Description>{tokenOrigin === undefined ? t('tokenNeedsHttps') : t('tokenDestination', tokenOrigin)}</Field.Description>
           </Field.Root>
           <AuthStatus configured={tokenConfigured} saved={tokenSaved} />
-          <ErrorLine text={parsed.error === undefined ? action.error : t(parsed.error)} />
+          {errorText === undefined ? null : <ErrorLine text={errorText} />}
           <Stack direction="row" align="center" gap="small">
             <Button type="submit" disabled={(!dirty && !hasToken) || parsed.error !== undefined} pending={action.pending}>
               {t(saveLabel(dirty, hasToken, tokenConfigured))}
@@ -287,7 +288,7 @@ function MakeSettings({ start, prefill, blocked, onState }: SettingsMakeProps & 
         <CheckRow checked={enabled} disabled={blocked} label={t('enable')} onChange={setEnabled} />
       </RowList>
       <ConnectionFields pending={blocked} values={draft} invalidField={parsed.field} change={(key, value) => setDraft(state => ({ ...state, [key]: value }))} />
-      <ErrorLine text={parsed.error === undefined ? undefined : t(parsed.error)} />
+      {parsed.error === undefined ? null : <ErrorLine text={t(parsed.error)} />}
       <RowNote>{t('tokenAfterMake')}</RowNote>
     </Stack>
   );
