@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import test from 'node:test';
-import { createDefaultState, deleteTasks, diffWorkspacePatch } from '../../src/core/domain.js';
+import test, { after } from 'node:test';
+import { todayDate } from '../../src/core/dates.js';
+import { createDefaultState } from '../../src/core/domain/base.js';
+import { diffWorkspacePatch } from '../../src/core/domain/diff.js';
+import { createProject } from '../../src/core/domain/projects.js';
+import { createTask, deleteTasks } from '../../src/core/domain/tasks.js';
 import {
   S,
+  TODAY,
   adoptSyncedState,
   appendFeedPage,
   captureTaskRemoval,
@@ -12,12 +17,14 @@ import {
   getSyncedBase,
   hydrate,
   loadCache,
+  refreshToday,
   rebasePendingSave,
   save,
   saveViewState,
   setOnPersistError,
   setOnSave,
 } from '../../src/core/store.js';
+import { decodeSyncResponse, isWorkspaceDelta, isWorkspaceState } from '../../src/core/sync/wire.js';
 
 /** @returns {string} */
 function requestUrl(/** @type {string | URL | Request} */ input) {
@@ -52,6 +59,16 @@ function restoreProp(target, key, desc) {
   }
 }
 
+/** @template {object} T @param {T} target */
+function idbTarget(target) {
+  return Object.assign(target, {
+    /** @param {string} event @param {() => void} listener */
+    addEventListener(event, listener) {
+      setProp(target, `on${event}`, listener);
+    },
+  });
+}
+
 /** @returns {Promise<void>} */
 function flushImmediate() {
   return new Promise(resolve => {
@@ -79,6 +96,8 @@ const fakeDocument = {
   }),
   createElement: () => ({ setAttribute() {}, querySelector: () => ({}), classList: { add() {} }, remove() {}, addEventListener() {}, contains: () => false }),
 };
+const globalKeys = ['document', 'location', 'localStorage'];
+const originalGlobals = globalKeys.map(key => Object.getOwnPropertyDescriptor(globalThis, key));
 setProp(globalThis, 'document', fakeDocument);
 setProp(globalThis, 'location', { hash: '' });
 /** @type {Storage} */
@@ -103,7 +122,7 @@ const hooks = registerHooks({
         render as renderSync, render as focusKey, render as tryFocus, render as fxSet, render as go, render as syncHashToState, render as applyHashRoute, render as fxc, render as reduceMotion };`);
     }
     const loaded = next(url, ctx);
-    if (url.endsWith('/core/sync.js') || url.endsWith('/features/workspace-api.js')) {
+    if (url.endsWith('/core/sync/auth.js')) {
       const source = typeof loaded.source === 'string' ? loaded.source : new TextDecoder().decode(loaded.source);
       return stub(`import.meta.env = { VITE_SYNC_URL: '/api' };\n${source}`);
     }
@@ -114,22 +133,21 @@ const { A, IN } = await import('../../src/actions/actions.js');
 const workspaceDataUrl = new URL('../../src/actions/workspace-data.js', import.meta.url).href;
 await import(workspaceDataUrl);
 const { renderShell } = await import('../../src/shell/layout.js');
-const { initSync, loadMoreFeed, markAllInboxReadRemote, uploadBlobToServer } = await import('../../src/core/sync.js');
+const { initSync, markAllInboxReadRemote, registerSyncUi, uploadBlobToServer } = await import('../../src/core/sync/engine.js');
+const { loadMoreFeed } = await import('../../src/core/sync/feed.js');
+const { createSyncAuth } = await import('../../src/core/sync/auth.js');
 const { workspaceHeaders } = await import('../../src/features/workspace-api.js');
-const { readCache, writeCache } = await import('../../src/core/idb.js');
-const { mutate } = await import('../../src/ui/toast.js');
+const { hasActiveFeedFilter } = await import('../../src/features/needs-inbox.js');
+const { groupTasks } = await import('../../src/shell/view-engine.js');
+const { closeCache, readCache, writeCache } = await import('../../src/core/idb.js');
+const { mutate, toast } = await import('../../src/ui/toast.js');
+const { openModal } = await import('../../src/overlays/modals.js');
+const { applyHashRoute, renderSync, syncHashToState } = await import('../../src/shell/render.js');
+registerSyncUi({ openModal, render: renderSync, applyHashRoute, syncHashToState, toast });
 hooks.deregister();
 
-/**
- * @param {string} name
- * @param {unknown} [el]
- * @param {unknown} [ev]
- */
-function callAction(name, el, ev) {
-  const fn = A[name];
-  assert.ok(typeof fn === 'function', `Expected action A.${name}`);
-  return fn(el, ev);
-}
+const exportWorkspace = A.exportWorkspace;
+assert.ok(exportWorkspace);
 
 await test('sync retry preserves rejected edits, reports push and pull failures, and only confirms a completed round trip', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -163,7 +181,7 @@ await test('sync retry preserves rejected edits, reports push and pull failures,
     remoteTask1.title = 'Remote change';
     return Response.json({ rev: 3, state });
   });
-  await callAction('retryOnline');
+  await A.retryOnline();
   assert.deepEqual(requests, ['/api/workspace?lite=1']);
   assert.match(S.ui.syncError, /422/);
   assert.ok(getPendingSave());
@@ -174,12 +192,12 @@ await test('sync retry preserves rejected edits, reports push and pull failures,
   assert.ok(pending);
   assert.equal(pending.data.tasks[0]?.title, 'Second change');
   status = 503;
-  await callAction('retryOnline');
+  await A.retryOnline();
   assert.equal(getPendingSave(), null);
   assert.match(S.ui.syncError, /503/);
   assert.doesNotMatch(messages.join(''), /synced/i);
   status = 200;
-  await callAction('retryOnline');
+  await A.retryOnline();
   assert.deepEqual(requests, ['/api/workspace?lite=1', '/api/workspace?lite=1', '/api/state?lite=1', '/api/state?lite=1']);
   assert.equal(getRev(), 3);
   assert.equal(S.data.tasks[1]?.title, 'Remote change');
@@ -202,10 +220,10 @@ await test('sync retry shares a pending initial upload and keeps its snapshot af
     assert.ok(match);
     return match[0];
   };
-  const attempts = [callAction('retryOnline')];
+  const attempts = [A.retryOnline()];
   assert.match(button(), /disabled/);
   assert.match(button(), /aria-busy="true"/);
-  attempts.push(callAction('retryOnline'));
+  attempts.push(A.retryOnline());
   assert.equal(request.mock.callCount(), 1);
   assert.equal(request.mock.calls[0]?.arguments[0], '/api/sync');
   upload.reject(new Error('Connection lost'));
@@ -377,7 +395,7 @@ await test('successful background save after a sync error triggers a follow-up p
 await test('sync retry waits for a stale background pull and active upload before checking the new revision', async t => {
   const { requests, stale, upload, state } = startOverlappingSync(t);
   const before = messages.length;
-  const attempt = callAction('retryOnline');
+  const attempt = A.retryOnline();
   stale.resolve(Response.json({ rev: 8, state }));
   await flushImmediate();
   upload.resolve(Response.json({ rev: 9 }));
@@ -397,23 +415,23 @@ await test('new task guards an empty project choice and preserves an explicit co
   assert.ok(project0);
   project0.status = 'complete';
   adoptSyncedState(4, state);
-  callAction('newTask');
+  A.newTask();
   assert.equal(S.ui.modals.length, 0);
   assert.match(lastMessage(), /Create project/i);
   const activeProject = S.data.projects[0];
   const activeTask = S.data.tasks[0];
   assert.ok(activeProject && activeTask);
-  callAction('newTask', { dataset: { project: activeProject.id, parent: activeTask.id } });
+  A.newTask({ dataset: { project: activeProject.id, parent: activeTask.id } });
   assert.ok(S.ui.form);
   assert.equal(S.ui.form.project, activeProject.id);
   assert.equal(S.ui.form.parent, activeTask.id);
   assert.equal(S.ui.modals.pop()?.type, 'task');
   activeProject.archived = true;
-  callAction('newTask', { dataset: { project: activeProject.id } });
+  A.newTask({ dataset: { project: activeProject.id } });
   assert.equal(S.ui.modals.pop()?.type, 'task');
   assert.equal(S.ui.form.project, activeProject.id);
   S.data.projects = [];
-  callAction('newTask');
+  A.newTask();
   assert.equal(S.ui.modals.length, 0);
 });
 
@@ -532,6 +550,7 @@ await test('workspaceHeaders tolerates throwing localStorage and falls back to /
 await test('idb retries after transient open failure or block and closes abandoned late connections', async t => {
   const prevIdbDesc = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
   t.after(() => {
+    closeCache();
     restoreProp(globalThis, 'indexedDB', prevIdbDesc);
     setOnPersistError(null);
     S.ui.persistError = '';
@@ -558,7 +577,7 @@ await test('idb retries after transient open failure or block and closes abandon
     open() {
       calls++;
       /** @type {FakeOpenRequest} */
-      const req = { onupgradeneeded: null, onblocked: null, onerror: null, onsuccess: null, error: null, result: null };
+      const req = idbTarget({ onupgradeneeded: null, onblocked: null, onerror: null, onsuccess: null, error: null, result: null });
       if (calls === 1) {
         queueMicrotask(() => {
           req.error = new Error('transient');
@@ -572,20 +591,20 @@ await test('idb retries after transient open failure or block and closes abandon
       } else {
         /** @type {Map<string, unknown>} */
         const storeMap = new Map();
-        lastDb = {
+        lastDb = idbTarget({
           objectStoreNames: { contains: () => true },
           onversionchange: null,
           close() {},
           transaction() {
             /** @type {FakeTx} */
-            const tx = {
+            const tx = idbTarget({
               oncomplete: null,
               onabort: null,
               error: null,
               objectStore: () => ({
                 get: k => {
                   /** @type {FakeGetRequest} */
-                  const g = { result: storeMap.get(k), onsuccess: null, onerror: null };
+                  const g = idbTarget({ result: storeMap.get(k), onsuccess: null, onerror: null });
                   queueMicrotask(() => {
                     g.onsuccess?.();
                   });
@@ -598,10 +617,10 @@ await test('idb retries after transient open failure or block and closes abandon
                   });
                 },
               }),
-            };
+            });
             return tx;
           },
-        };
+        });
         req.result = lastDb;
         queueMicrotask(() => {
           req.onsuccess?.();
@@ -610,7 +629,7 @@ await test('idb retries after transient open failure or block and closes abandon
       return req;
     },
   });
-  assert.equal(await writeCache({ rev: 1 }), false);
+  assert.equal(await writeCache({ ...createDefaultState(), rev: 1 }), false);
   save();
   await flushImmediate();
   assert.match(S.ui.persistError ?? '', /unavailable/i);
@@ -626,8 +645,9 @@ await test('idb retries after transient open failure or block and closes abandon
   };
   lateReq.onsuccess?.();
   assert.equal(lateClosed, true);
-  assert.equal(await writeCache({ rev: 2 }), true);
-  assert.deepEqual(await readCache(), { rev: 2 });
+  const snapshot = { ...createDefaultState(), rev: 2 };
+  assert.equal(await writeCache(snapshot), true);
+  assert.deepEqual(await readCache(), snapshot);
   assert.equal(calls, 3);
   save();
   await flushImmediate();
@@ -729,6 +749,7 @@ await test('exportWorkspace and importWorkspace allow legacy server snapshots wi
     restoreProp(globalThis, 'HTMLInputElement', origInputCtor);
   });
   URL.createObjectURL = blob => {
+    assert.ok(blob instanceof Blob);
     blobs.push(blob);
     return 'blob:test-export';
   };
@@ -741,7 +762,7 @@ await test('exportWorkspace and importWorkspace allow legacy server snapshots wi
       clicked = true;
     },
   });
-  await callAction('exportWorkspace');
+  await exportWorkspace();
   assert.equal(clicked, true);
   assert.equal(blobs.length, 1);
   assert.equal(messages.length, 0);
@@ -831,8 +852,8 @@ await test('appearance preferences stay on device while shared preferences sync'
   const prefsPatch = sharedPatch.prefs;
   assert.ok(prefsPatch);
   assert.ok(prefsPatch.set);
-  assert.equal(prefsPatch.set.name, 'Changed Name');
-  assert.equal(prefsPatch.set.theme, undefined);
+  assert.equal(prefsPatch.set['name'], 'Changed Name');
+  assert.equal(prefsPatch.set['theme'], undefined);
 
   await writeCache({ rev: 3, pending: false, data: server.data, prefs: { ...server.prefs, theme: 'light' }, views: {}, collapsed: false, base: server });
   storage.data.set('gr8r.ui', JSON.stringify({ prefs: { theme: 'dark' }, views: {}, collapsed: false }));
@@ -846,7 +867,7 @@ await test('unreadable IndexedDB cache is surfaced and never overwritten', async
   /** @type {{ onversionchange?: (() => void) | null; objectStoreNames: { contains: () => boolean }; close: () => void; transaction: () => unknown } | undefined} */
   let openedDb;
   t.after(() => {
-    openedDb?.onversionchange?.();
+    closeCache();
     restoreProp(globalThis, 'indexedDB', prevIdbDesc);
     setOnPersistError(null);
     setOnSave(null);
@@ -864,26 +885,26 @@ await test('unreadable IndexedDB cache is surfaced and never overwritten', async
   setProp(globalThis, 'indexedDB', {
     open() {
       /** @type {{ onupgradeneeded: (() => void) | null; onblocked: (() => void) | null; onerror: (() => void) | null; onsuccess: (() => void) | null; error: Error | null; result: unknown }} */
-      const req = { onupgradeneeded: null, onblocked: null, onerror: null, onsuccess: null, error: null, result: null };
+      const req = idbTarget({ onupgradeneeded: null, onblocked: null, onerror: null, onsuccess: null, error: null, result: null });
       queueMicrotask(() => {
         if (openFails) {
           req.error = new Error('blocked');
           req.onerror?.();
           return;
         }
-        openedDb = {
+        openedDb = idbTarget({
           objectStoreNames: { contains: () => true },
           close() {},
           transaction() {
             /** @type {{ oncomplete: (() => void) | null; onabort: (() => void) | null; error: Error | null; objectStore: () => { get: (key: string) => { result: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null }; put: (value: unknown, key: string) => void } }} */
-            const tx = {
+            const tx = idbTarget({
               oncomplete: null,
               onabort: null,
               error: null,
               objectStore: () => ({
                 get: key => {
                   /** @type {{ result: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null }} */
-                  const getReq = { result: storeMap.get(key), onsuccess: null, onerror: null };
+                  const getReq = idbTarget({ result: storeMap.get(key), onsuccess: null, onerror: null });
                   queueMicrotask(() => getReq.onsuccess?.());
                   return getReq;
                 },
@@ -892,10 +913,10 @@ await test('unreadable IndexedDB cache is surfaced and never overwritten', async
                   queueMicrotask(() => tx.oncomplete?.());
                 },
               }),
-            };
+            });
             return tx;
           },
-        };
+        });
         req.result = openedDb;
         req.onsuccess?.();
       });
@@ -913,6 +934,14 @@ await test('unreadable IndexedDB cache is surfaced and never overwritten', async
   await flushImmediate();
   assert.equal(storeMap.get('snapshot'), saved);
   openFails = false;
+  const corrupt = { ...saved, data: { ...saved.data, tasks: {} } };
+  storeMap.set('snapshot', corrupt);
+  await loadCache();
+  assert.match(S.ui.persistError ?? '', /could not be read/i);
+  save();
+  await flushImmediate();
+  assert.equal(storeMap.get('snapshot'), corrupt);
+  storeMap.set('snapshot', saved);
   await loadCache();
   assert.equal(S.ui.persistError, '');
   assert.equal(S.data.tasks[0]?.title, 'Saved cache task');
@@ -952,18 +981,18 @@ await test('local view filters drop deleted ids and survive cold and synced hydr
   };
   saveViewState();
   adoptSyncedState(2, server);
-  assert.deepEqual(S.views.tasks?.filters, [
+  assert.deepEqual(S.views['tasks']?.['filters'], [
     { f: 'labels', op: 'is', v: ['keep-label'] },
     { f: 'assignee', op: 'is', v: [member.id, 'none'] },
     { f: 'project', op: 'is', v: [project.id] },
   ]);
   const savedView = S.data.savedViews[0];
   assert.ok(savedView);
-  assert.deepEqual(savedView.filters, S.views.tasks.filters);
-  S.views.tasks.filters = [{ f: 'project', op: 'is', v: ['future-project'] }];
+  assert.deepEqual(savedView.filters, S.views['tasks']['filters']);
+  S.views['tasks']['filters'] = [{ f: 'project', op: 'is', v: ['future-project'] }];
   saveViewState();
   hydrate(null);
-  assert.deepEqual(S.views.tasks.filters, [{ f: 'project', op: 'is', v: ['future-project'] }]);
+  assert.deepEqual(S.views['tasks']['filters'], [{ f: 'project', op: 'is', v: ['future-project'] }]);
 });
 
 await test('undoing task removal restores discoveredFrom links', t => {
@@ -1019,7 +1048,7 @@ await test('rebasing onto a lite state keeps pending edits to loaded older notif
   assert.equal(getPendingSave()?.data.notifs.find(row => row.id === 'old2')?.read, true);
   assert.equal(getSyncedBase()?.data.notifs.find(row => row.id === 'old2')?.read, false);
   const patch = diffWorkspacePatch(getSyncedBase(), getPendingSave());
-  assert.ok(patch.notifs?.updated?.old2);
+  assert.ok(patch.notifs?.updated?.['old2']);
   assert.equal(patch.notifs.created, undefined);
   assert.equal(patch.notifs.deleted, undefined);
 });
@@ -1037,7 +1066,7 @@ await test('blob uploads refresh a rejected token before failing', async t => {
   const calls = [];
   t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path, /** @type {RequestInit | undefined} */ opts) => {
     const url = requestUrl(path);
-    const authorization = opts?.headers && 'authorization' in opts.headers ? opts.headers.authorization : undefined;
+    const authorization = opts?.headers && 'authorization' in opts.headers ? opts.headers['authorization'] : undefined;
     calls.push([url, authorization]);
     if (url === '/api/blobs') {
       if (authorization === 'Bearer refreshed-token') {
@@ -1192,7 +1221,7 @@ await test('acknowledged PATCH is not re-uploaded when fallback state refresh fa
     }
     return Response.json({ rev: 1, noop: true });
   });
-  await callAction('retryOnline');
+  await A.retryOnline();
   await flushImmediate();
   await flushImmediate();
   assert.equal(patchBodies.length, 1);
@@ -1201,7 +1230,7 @@ await test('acknowledged PATCH is not re-uploaded when fallback state refresh fa
   assert.doesNotMatch(S.ui.syncError, /waiting to upload/i);
   assert.match(S.ui.syncError, /503/);
   stateStatus = 200;
-  await callAction('retryOnline');
+  await A.retryOnline();
   assert.equal(patchBodies.length, 1);
   assert.equal(getRev(), 3);
   assert.equal(S.ui.syncError, '');
@@ -1273,13 +1302,14 @@ await test('exportWorkspace falls back to client state when a fresh server has n
   /** @type {Blob[]} */
   const blobs = [];
   URL.createObjectURL = blob => {
+    assert.ok(blob instanceof Blob);
     blobs.push(blob);
     return 'blob:null-state';
   };
   URL.revokeObjectURL = () => {};
   fakeDocument.createElement = () => ({ setAttribute() {}, querySelector: () => ({}), click() {} });
   adoptSyncedState(0, createDefaultState());
-  await callAction('exportWorkspace');
+  await exportWorkspace();
   assert.equal(blobs.length, 1);
   const blob = blobs[0];
   assert.ok(blob);
@@ -1359,7 +1389,7 @@ await test('synced import explains replacement and stores droppedFiles notice fo
   assert.match(modal.body, /entire shared workspace/);
   assert.match(modal.body, /Attachment files are not included/);
   assert.equal(modal.typeName, undefined);
-  callAction('confirmOk');
+  A.confirmOk();
   for (let i = 0; i < 8; i++) {
     await flushImmediate();
     if (reloaded > 0) {
@@ -1370,4 +1400,187 @@ await test('synced import explains replacement and stores droppedFiles notice fo
   const noticeRaw = sessionData.get('gr8r.importNotice');
   assert.ok(typeof noticeRaw === 'string');
   assert.deepEqual(JSON.parse(noticeRaw), ['spec.pdf', 'logo.png']);
+});
+
+await test('refreshToday keeps the shared Date reference and updates it in the configured zone', t => {
+  const today = TODAY;
+  const original = today.getTime();
+  const prefs = S.prefs;
+  t.after(() => {
+    today.setTime(original);
+    S.prefs = prefs;
+  });
+  const now = Date.UTC(2026, 11, 30, 3);
+  t.mock.timers.enable({ apis: ['Date'], now });
+  S.prefs = { ...prefs, tz: 'America/Los_Angeles' };
+  refreshToday();
+  assert.equal(TODAY, today);
+  assert.equal(TODAY.getTime(), todayDate(now, S.prefs.tz).getTime());
+  assert.notEqual(TODAY.getTime(), todayDate(now, 'UTC').getTime());
+});
+
+await test('workspace wire decoders reject malformed collections, keys, positions, and revisions', async () => {
+  const state = createDefaultState();
+  assert.equal(isWorkspaceState(state), true);
+  assert.equal(isWorkspaceState({ ...state, data: { ...state.data, tasks: undefined } }), false);
+  assert.equal(isWorkspaceState({ ...state, data: { ...state.data, projects: [{ id: 'constructor' }] } }), false);
+  assert.equal(isWorkspaceState({ ...state, data: { ...state.data, notifTotal: -1 } }), false);
+  assert.equal(isWorkspaceDelta({ positions: { tasks: [['t1', 0]] }, liteFeeds: { counts: { notifTotal: 0 } } }), true);
+  assert.equal(isWorkspaceDelta({ upserts: { unknownTable: [{ id: 't1' }] } }), false);
+  assert.equal(
+    isWorkspaceDelta({
+      positions: {
+        tasks: [
+          ['t1', 0],
+          ['t2', 0],
+        ],
+      },
+    }),
+    false,
+  );
+  assert.equal(isWorkspaceDelta({ metaDeleted: ['state.data'] }), false);
+  assert.equal(isWorkspaceDelta({ liteFeeds: { counts: { notifTotal: Infinity } } }), false);
+  await assert.rejects(decodeSyncResponse(Response.json({ rev: -1, state })), /Invalid workspace response/);
+  await assert.rejects(decodeSyncResponse(new Response('<html>')), error => error instanceof Error && error.cause instanceof SyntaxError);
+});
+
+await test('sync teardown aborts pending uploads and feed loads, and cancels and unlocks the event stream', async t => {
+  setupSyncTest(t);
+  adoptSyncedState(4, createDefaultState());
+  const task = S.data.tasks[0];
+  assert.ok(task);
+  task.title = 'Keep this edit pending after teardown';
+  save();
+  const pending = getPendingSave();
+  /** @type {PromiseWithResolvers<Response>} */
+  const upload = Promise.withResolvers();
+  /** @type {PromiseWithResolvers<Response>} */
+  const feed = Promise.withResolvers();
+  let cancelled = false;
+  /** @type {ReadableStream<Uint8Array>} */
+  const stream = new ReadableStream({
+    cancel() {
+      cancelled = true;
+    },
+  });
+  /** @type {Map<string, AbortSignal>} */
+  const signals = new Map();
+  t.mock.method(globalThis, 'fetch', (/** @type {string | URL | Request} */ input, /** @type {RequestInit | undefined} */ init) => {
+    const url = requestUrl(input);
+    const signal = init?.signal;
+    assert.ok(signal);
+    signals.set(url, signal);
+    if (url === '/api/events') {
+      return Promise.resolve(new Response(stream));
+    }
+    if (url === '/api/workspace?lite=1') {
+      return upload.promise;
+    }
+    if (url.startsWith('/api/activity?')) {
+      return feed.promise;
+    }
+    throw new Error(`Unexpected sync request: ${url}`);
+  });
+  const stop = initSync();
+  t.after(stop);
+  const load = loadMoreFeed('activity');
+  await flushImmediate();
+  assert.equal(signals.size, 3);
+  assert.equal(stream.locked, true);
+  stop();
+  assert.ok([...signals.values()].every(signal => signal.aborted));
+  upload.resolve(Response.json({ rev: 5 }));
+  feed.resolve(Response.json({ rev: 4, total: 1, activity: [{ id: 'late' }] }));
+  assert.equal(await load, false);
+  await flushImmediate();
+  assert.equal(cancelled, true);
+  assert.equal(stream.locked, false);
+  assert.equal(getPendingSave(), pending);
+  assert.equal(getRev(), 4);
+  assert.equal(
+    S.data.activity.some(row => row.id === 'late'),
+    false,
+  );
+});
+
+await test('auth consumers share config bootstrap without cancelling each other', async t => {
+  const storage = installStorage({});
+  t.after(() => storage.restore());
+  const auth = createSyncAuth('/api');
+  /** @type {PromiseWithResolvers<Response>} */
+  const config = Promise.withResolvers();
+  const calls = t.mock.method(globalThis, 'fetch', (/** @type {string | URL | Request} */ input, /** @type {RequestInit | undefined} */ init) => {
+    if (requestUrl(input) === '/api/config') {
+      return config.promise;
+    }
+    assert.deepEqual(init?.headers, { authorization: 'Bearer shared-token' });
+    return Promise.resolve(Response.json({ rev: 1 }));
+  });
+  const caller = new AbortController();
+  const first = auth.headers(caller.signal);
+  const second = auth.request('/state', {});
+  caller.abort();
+  await assert.rejects(first, { name: 'AbortError' });
+  assert.equal(calls.mock.callCount(), 1);
+  assert.equal(calls.mock.calls[0]?.arguments[1]?.signal?.aborted, false);
+  config.resolve(Response.json({ token: 'shared-token' }));
+  assert.equal((await second)?.ok, true);
+  assert.deepEqual(await auth.headers(), { authorization: 'Bearer shared-token' });
+  assert.equal(calls.mock.callCount(), 2);
+});
+
+await test('groupTasks by due keeps closed tasks in Completed and hasActiveFeedFilter ignores stale activity filters', () => {
+  const state = createDefaultState();
+  const project = createProject(state.data, { name: 'Alpha', key: 'AL' });
+  const doneTask = createTask(state.data, { project: project.id, title: 'Finished', status: 'done', due: '2020-01-01' });
+  const openTask = createTask(state.data, { project: project.id, title: 'Open overdue', status: 'todo', due: '2020-01-01' });
+  adoptSyncedState(1, state);
+  const grouped = groupTasks([doneTask, openTask], 'due');
+  const overdueGroup = grouped.find(g => g.key === 'overdue');
+  const closedGroup = grouped.find(g => g.key === 'closed');
+  assert.deepEqual(
+    overdueGroup?.tasks.map(t => t.id),
+    [openTask.id],
+  );
+  assert.deepEqual(
+    closedGroup?.tasks.map(t => t.id),
+    [doneTask.id],
+  );
+
+  const prevRoute = S.ui.route;
+  const prevFilter = S.ui['actFilter'];
+  const prevAgent = S.ui['actAgent'];
+  const prevProject = S.ui['actProject'];
+  try {
+    S.ui.route = 'activity';
+    S.ui['actFilter'] = 'all';
+    S.ui['actAgent'] = 'missing-agent';
+    S.ui['actProject'] = 'missing-project';
+    assert.equal(hasActiveFeedFilter('activity'), false);
+    S.ui['actProject'] = project.id;
+    assert.equal(hasActiveFeedFilter('activity'), true);
+  } finally {
+    S.ui.route = prevRoute;
+    if (prevFilter === undefined) {
+      delete S.ui['actFilter'];
+    } else {
+      S.ui['actFilter'] = prevFilter;
+    }
+    if (prevAgent === undefined) {
+      delete S.ui['actAgent'];
+    } else {
+      S.ui['actAgent'] = prevAgent;
+    }
+    if (prevProject === undefined) {
+      delete S.ui['actProject'];
+    } else {
+      S.ui['actProject'] = prevProject;
+    }
+  }
+});
+
+after(() => {
+  for (const [index, key] of globalKeys.entries()) {
+    restoreProp(globalThis, key, originalGlobals[index]);
+  }
 });

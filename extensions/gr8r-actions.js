@@ -1,7 +1,5 @@
-import { Gr8rClient, resolveEffectiveApiBase, resolveSessionAgent } from '../cli/gr8r.js';
+import { Gr8rClient, resolveSessionAgent } from '../cli/client.js';
 import { activeTasksWithClient, executeGr8rAction, taskDetailsWithClient } from './gr8r-action-core.js';
-
-export { resolveEffectiveApiBase };
 
 /**
  * @typedef {import('../cli/transports.js').Gr8rTransports} Gr8rTransports
@@ -9,7 +7,7 @@ export { resolveEffectiveApiBase };
  * @typedef {import('./gr8r-action-core.js').ActionRow} ActionRow
  * @typedef {import('./gr8r-action-core.js').ActiveTaskSummary} ActiveTaskSummary
  * @typedef {import('./gr8r-action-core.js').ExecuteGr8rActionOptions} ExecuteGr8rActionOptions
- * @typedef {import('./gr8r-action-core.js').Gr8rActionArgs} Gr8rActionArgs
+ * @typedef {import('./gr8r-action-args.js').Gr8rActionArgs} Gr8rActionArgs
  * @typedef {import('./gr8r-action-core.js').RecordMutation} RecordMutation
  * @typedef {{
  *   getSessionId: () => string;
@@ -35,20 +33,22 @@ function sessionClient(manager, transports, signal, override) {
  * @param {string | undefined} project
  * @param {SessionManagerLike} manager
  * @param {Gr8rTransports} transports
+ * @param {AbortSignal} [signal]
  * @returns {Promise<ActiveTaskSummary[]>}
  */
-export async function activeTasks(project, manager, transports) {
-  return await activeTasksWithClient(project, sessionClient(manager, transports));
+export async function activeTasks(project, manager, transports, signal) {
+  return await activeTasksWithClient(project, sessionClient(manager, transports, signal));
 }
 
 /**
  * @param {string} key
  * @param {SessionManagerLike} manager
  * @param {Gr8rTransports} transports
+ * @param {AbortSignal} [signal]
  * @returns {Promise<string>}
  */
-export async function taskDetails(key, manager, transports) {
-  return await taskDetailsWithClient(key, sessionClient(manager, transports));
+export async function taskDetails(key, manager, transports, signal) {
+  return await taskDetailsWithClient(key, sessionClient(manager, transports, signal));
 }
 
 /**

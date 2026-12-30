@@ -5,7 +5,7 @@ import { VIEW_SORT_LABELS } from '../core/constants.js';
 import { S, isOver, mem, pColor, proj, task } from '../core/store.js';
 import { av, dueHtml, empty, lbl, prPill, stIcon, stPill } from '../ui/helpers.js';
 import { soloAssignee, taskSignals } from '../ui/execution.js';
-import { completedTime } from '../features/mission-control.js';
+import { completedTime } from '../core/domain/query.js';
 import { groupTasks, viewOf } from '../shell/view-engine.js';
 
 export const TCOLS = [

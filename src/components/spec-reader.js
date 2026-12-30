@@ -1,14 +1,16 @@
 import { ago, esc } from '../core/utils.js';
-import { canSeeProject, formatTaskForApi, isClaimActive } from '../core/domain.js';
-import { htmlToMarkdown, markdownToHtml } from '../core/markdown.js';
+import { canSeeProject, isClaimActive } from '../core/domain/lookups.js';
+import { formatTaskForApi } from '../core/domain/query.js';
+import { taskDescription } from '../core/domain/validation.js';
+import { markdownToHtml } from '../core/markdown/to-html.js';
 import { D, S, childrenOf, proj, task } from '../core/store.js';
 import { agentBadge } from '../ui/helpers.js';
-import { prLink, taskLink } from '../ui/execution.js';
+import { prLink, readTaskReceipt, taskLink } from '../ui/execution.js';
 
 /**
  * @typedef {import('../../types/fork-domain.js').WorkspaceTask} WorkspaceTask
+ * @typedef {import('../ui/execution.js').TaskReceiptView} TaskReceiptView
  * @typedef {{ id: string; value: string }} SpecEditState
- * @typedef {{ summary: string; commit: string; pr: string; verified: string; agent: string }} ReceiptView
  */
 
 /**
@@ -23,34 +25,25 @@ function readSpecEdit(value) {
 }
 
 /**
- * @param {Record<string, unknown> | null | undefined} raw
- * @returns {ReceiptView | null}
+ * @param {string[] | null | undefined} deps
+ * @returns {ReadonlyArray<string>}
  */
-function readReceipt(raw) {
-  if (!raw) {
-    return null;
-  }
-  return {
-    summary: typeof raw.summary === 'string' ? raw.summary : '',
-    commit: typeof raw.commit === 'string' ? raw.commit : '',
-    pr: typeof raw.pr === 'string' ? raw.pr : '',
-    verified: typeof raw.verified === 'string' ? raw.verified : '',
-    agent: typeof raw.agent === 'string' ? raw.agent : '',
-  };
+function safeDeps(deps) {
+  return Array.isArray(deps) ? deps : [];
 }
 
 /**
  * @param {WorkspaceTask} t
  * @returns {string}
  */
-export const specSource = t => t.descMd ?? htmlToMarkdown(t.desc ?? '');
+export const specSource = t => taskDescription(t);
 
 /**
  * @param {WorkspaceTask} t
  * @returns {string}
  */
 export function specHtml(t) {
-  const specEdit = readSpecEdit(S.ui.specEdit);
+  const specEdit = readSpecEdit(S.ui['specEdit']);
   const editing = specEdit !== null && specEdit.id === t.id;
   const tid = esc(t.id);
   const actions = editing
@@ -96,7 +89,7 @@ function execField(name, html) {
 }
 
 /**
- * @param {ReceiptView | null} receipt
+ * @param {TaskReceiptView | null} receipt
  * @returns {string}
  */
 function receiptFieldHtml(receipt) {
@@ -116,14 +109,14 @@ function receiptFieldHtml(receipt) {
  */
 export function executionHtml(t) {
   const info = formatTaskForApi(D(), t);
-  const receipt = readReceipt(t.receipt);
+  const receipt = readTaskReceipt(t.receipt);
   const origin = typeof info.discoveredFrom === 'string' && info.discoveredFrom.length > 0 ? task(info.discoveredFrom) : undefined;
   const originProj = origin ? proj(origin.project) : undefined;
   const claimHtml = isClaimActive(t)
     ? `Claimed by ${agentBadge(t.claimedBy)} ${typeof t.claimedAt === 'number' && t.claimedAt !== 0 ? `· ${ago(t.claimedAt)}` : ''} <button class="link" data-a="releaseTaskClaim" data-id="${esc(t.id)}">Release claim</button>`
     : '';
   const prsHtml = (t.prs ?? [])
-    .map(pr => `<div class="exec-pr">${prLink(pr, true)}<span>${esc(pr.title)}</span><code>${esc(pr.headRef)}</code></div>`)
+    .map(pr => `<div class="exec-pr">${prLink(pr, true)}<span>${esc(pr.title ?? '')}</span><code>${esc(pr.headRef ?? '')}</code></div>`)
     .join('');
   const originHtml = origin && originProj && canSeeProject(D(), originProj) ? taskLink(origin) : '';
   const fields = [
@@ -132,8 +125,8 @@ export function executionHtml(t) {
     execField('Completion receipt', receiptFieldHtml(receipt)),
     execField('Discovered from', originHtml),
     execField('Spawned follow-ups', visibleTaskLinks(info.spawnedTasks.map(other => task(other.id)))),
-    execField('Dependencies', visibleTaskLinks(t.deps.map(task))),
-    execField('Blocks', visibleTaskLinks(D().tasks.filter(other => other.archived !== true && other.deps.includes(t.id)))),
+    execField('Dependencies', visibleTaskLinks(safeDeps(t.deps).map(task))),
+    execField('Blocks', visibleTaskLinks(D().tasks.filter(other => other.archived !== true && safeDeps(other.deps).includes(t.id)))),
     execField('Sub-issues', visibleTaskLinks(childrenOf(t.id))),
   ].join('');
   return fields.length > 0 ? `<section class="execution"><h3>Execution &amp; provenance</h3>${fields}</section>` : '';

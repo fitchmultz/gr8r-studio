@@ -1,10 +1,10 @@
-import { canSeeProject, findTask, resolveProject, resolveTask } from '../core/domain.js';
+import { canSeeProject, findTask, resolveProject, resolveTask } from '../core/domain/lookups.js';
 
 /**
  * @typedef {import('../../types/fork-domain.js').WorkspaceData} WorkspaceData
  * @typedef {import('../../types/fork-domain.js').WorkspacePrefs} WorkspacePrefs
  * @typedef {{ id?: string; tab?: string; doc?: string; file?: string; sec?: string; [key: string]: unknown }} RouteParams
- * @typedef {{ gr8rDrawerDepth: number; underlyingRoute: string; underlyingParams: RouteParams }} RouteHistoryState
+ * @typedef {{ gr8rDrawerDepth: number; underlyingRoute: string; underlyingParams: Record<string, unknown> }} RouteHistoryState
  * @typedef {{
  *   empty?: boolean;
  *   route: string;
@@ -15,11 +15,11 @@ import { canSeeProject, findTask, resolveProject, resolveTask } from '../core/do
  * }} ParsedRoute
  * @typedef {{
  *   route: string;
- *   params: RouteParams;
+ *   params: Record<string, unknown>;
  *   drawer?: string | null;
  *   drawerFull?: boolean;
- *   drawerHistoryDepth?: number;
- *   docSel?: Record<string, string>;
+ *   drawerHistoryDepth?: unknown;
+ *   docSel?: unknown;
  *   specEdit?: unknown;
  *   subOpen?: unknown;
  *   mnav?: boolean;
@@ -108,6 +108,24 @@ function isRecord(value) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {Record<string, string> | null}
+ */
+function readStringRecord(value) {
+  if (!isRecord(value)) {
+    return null;
+  }
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (typeof v === 'string') {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+/**
  * @param {string} s
  * @returns {string}
  */
@@ -132,19 +150,19 @@ function decodeSeg(seg) {
  */
 export function isValidUnderlyingRoute(route, params) {
   if (route === 'project') {
-    return isRecord(params) && typeof params.id === 'string' && params.id.length > 0;
+    return isRecord(params) && typeof params['id'] === 'string' && params['id'].length > 0;
   }
   return typeof route === 'string' && Object.hasOwn(ROUTE_NAMES, route);
 }
 
 /**
  * @param {string} route
- * @param {RouteParams | null} [params]
+ * @param {Record<string, unknown> | null} [params]
  * @param {number} [drawerDepth]
  * @returns {RouteHistoryState}
  */
 export function buildHistoryState(route, params = {}, drawerDepth = 0) {
-  /** @type {RouteParams} */
+  /** @type {Record<string, unknown>} */
   const safeParams = params && typeof params === 'object' ? { ...params } : {};
   return { gr8rDrawerDepth: drawerDepth, underlyingRoute: route, underlyingParams: safeParams };
 }
@@ -152,13 +170,13 @@ export function buildHistoryState(route, params = {}, drawerDepth = 0) {
 /**
  * @param {string} projRef
  * @param {string} pid
- * @param {RouteParams | null | undefined} params
+ * @param {Record<string, unknown> | null | undefined} params
  * @param {WorkspaceData | null | undefined} data
  * @param {Record<string, string> | null | undefined} docSel
  * @returns {string}
  */
 function buildProjectDocsHash(projRef, pid, params, data, docSel) {
-  const paramDoc = typeof params?.doc === 'string' ? params.doc : '';
+  const paramDoc = typeof params?.['doc'] === 'string' ? params['doc'] : '';
   const docRef = paramDoc.length > 0 ? paramDoc : (docSel?.[pid] ?? '');
   if (docRef.length === 0) {
     return `#/project/${safeSeg(projRef)}/docs`;
@@ -170,25 +188,35 @@ function buildProjectDocsHash(projRef, pid, params, data, docSel) {
 }
 
 /**
- * @param {RouteParams | null | undefined} params
+ * @param {unknown} value
+ * @returns {string}
+ */
+function readNonEmptyString(value) {
+  return typeof value === 'string' && value.length > 0 ? value : '';
+}
+
+/**
+ * @param {Record<string, unknown> | null | undefined} params
  * @param {WorkspaceData | null | undefined} data
  * @param {Record<string, string> | null | undefined} docSel
  * @param {string} [defaultTab]
  * @returns {string}
  */
 function buildProjectHash(params, data, docSel, defaultTab = 'board') {
-  if (typeof params?.id !== 'string' || params.id.length === 0) {
+  const paramId = readNonEmptyString(params?.['id']);
+  if (paramId.length === 0) {
     return '#/projects';
   }
-  const paramId = params.id;
   const p = data ? resolveProject(data, paramId) : null;
   const projRef = p ? p.key.toLowerCase() : paramId;
-  const tab = typeof params.tab === 'string' && params.tab.length > 0 ? params.tab : 'board';
+  const rawTab = readNonEmptyString(params?.['tab']);
+  const tab = rawTab.length > 0 ? rawTab : 'board';
   if (tab === 'docs') {
     return buildProjectDocsHash(projRef, p ? p.id : paramId, params, data, docSel);
   }
-  if (tab === 'files' && typeof params.file === 'string' && params.file.length > 0) {
-    return `#/project/${safeSeg(projRef)}/files/${safeSeg(params.file)}`;
+  const rawFile = readNonEmptyString(params?.['file']);
+  if (tab === 'files' && rawFile.length > 0) {
+    return `#/project/${safeSeg(projRef)}/files/${safeSeg(rawFile)}`;
   }
   return tab === defaultTab ? `#/project/${safeSeg(projRef)}` : `#/project/${safeSeg(projRef)}/${safeSeg(tab)}`;
 }
@@ -210,8 +238,8 @@ function resolveDrawerSegment(drawerRef, data) {
 }
 
 /**
- * @param {string} route
- * @param {RouteParams | null} [params]
+ * @param {string | null | undefined} route
+ * @param {Record<string, unknown> | null} [params]
  * @param {string | { id?: string; key?: string } | null} [drawerRef]
  * @param {WorkspaceData | null} [data]
  * @param {Record<string, string> | null} [docSel]
@@ -222,14 +250,16 @@ export function buildRouteHash(route, params = {}, drawerRef = null, data = null
   if (drawerRef !== null && (typeof drawerRef !== 'string' || drawerRef.length > 0)) {
     return `#/task/${safeSeg(resolveDrawerSegment(drawerRef, data))}`;
   }
-  if (route === 'project') {
+  const targetRoute = readNonEmptyString(route);
+  if (targetRoute === 'project') {
     return buildProjectHash(params, data, docSel, defaultTab);
   }
-  if (route === 'settings' && typeof params?.sec === 'string' && params.sec.length > 0) {
-    return `#/settings/${safeSeg(params.sec)}`;
+  const sec = readNonEmptyString(params?.['sec']);
+  if (targetRoute === 'settings' && sec.length > 0) {
+    return `#/settings/${safeSeg(sec)}`;
   }
-  if (Object.hasOwn(ROUTE_NAMES, route)) {
-    return `#/${route}`;
+  if (Object.hasOwn(ROUTE_NAMES, targetRoute)) {
+    return `#/${targetRoute}`;
   }
   return '#/home';
 }
@@ -256,7 +286,10 @@ function parseProjectRoute(arg1, arg2, arg3, data, defaultTab) {
   if (arg3 !== undefined) {
     if (tab === 'docs') {
       const doc = data?.docs.find(d => d.project === p.id && (d.id === arg3 || d.slug === arg3));
-      params.doc = doc?.id ?? arg3;
+      if (!doc) {
+        return { route: '404', params: {}, drawer: null, unresolved: true };
+      }
+      params.doc = doc.id;
     } else if (tab === 'files') {
       if (data?.files.some(f => f.project === p.id && f.id === arg3) !== true) {
         return { route: '404', params: {}, drawer: null, unresolved: true };
@@ -335,25 +368,25 @@ function clearDrawer(ui) {
 
 /**
  * @param {unknown} state
- * @returns {{ underlyingRoute?: unknown; underlyingParams?: RouteParams; gr8rDrawerDepth?: unknown }}
+ * @returns {{ underlyingRoute?: unknown; underlyingParams?: Record<string, unknown>; gr8rDrawerDepth?: unknown }}
  */
 function readHistoryMeta(state) {
   if (!isRecord(state)) {
     return {};
   }
-  /** @type {RouteParams | undefined} */
-  const underlyingParams = isRecord(state.underlyingParams) ? state.underlyingParams : undefined;
+  const rawParams = state['underlyingParams'];
+  const underlyingParams = isRecord(rawParams) ? rawParams : undefined;
   return {
-    underlyingRoute: state.underlyingRoute,
+    underlyingRoute: state['underlyingRoute'],
     ...(underlyingParams ? { underlyingParams } : {}),
-    gr8rDrawerDepth: state.gr8rDrawerDepth,
+    gr8rDrawerDepth: state['gr8rDrawerDepth'],
   };
 }
 
 /**
  * @param {HistoryLike} hist
  * @param {string} route
- * @param {RouteParams} params
+ * @param {Record<string, unknown>} params
  * @param {WorkspaceData} data
  * @returns {boolean}
  */
@@ -384,7 +417,7 @@ function maybeSeedPageEntry(hist, ui, data, pageChanged, depth, replace, default
   }
   // Keep a real page entry below the drawer. A cold task URL already occupies
   // the current entry; an in-app desktop navigation instead adds a new page.
-  const pageHash = buildRouteHash(ui.route, ui.params, null, data, ui.docSel, defaultTab);
+  const pageHash = buildRouteHash(ui.route, ui.params, null, data, readStringRecord(ui.docSel), defaultTab);
   const pageState = buildHistoryState(ui.route, ui.params);
   if (pageChanged) {
     hist.pushState(pageState, '', pageHash);
@@ -397,7 +430,7 @@ function maybeSeedPageEntry(hist, ui, data, pageChanged, depth, replace, default
 /**
  * @param {HistoryLike} hist
  * @param {string} route
- * @param {RouteParams} params
+ * @param {Record<string, unknown>} params
  * @param {number} depth
  * @param {string} nextHash
  * @param {boolean} replace
@@ -424,10 +457,11 @@ export function syncRouteHistory(ui, data, { replace = false, pageChanged = fals
   if (!hist) {
     return;
   }
-  const { route, params, drawer, docSel } = ui;
+  const { route, params, drawer } = ui;
+  const docSel = readStringRecord(ui.docSel);
   const hasDrawer = typeof drawer === 'string' && drawer.length > 0;
   const nextHash = buildRouteHash(route, params, hasDrawer ? drawer : null, data, docSel, defaultTab);
-  let depth = hasDrawer ? (ui.drawerHistoryDepth ?? 0) : 0;
+  let depth = hasDrawer && typeof ui.drawerHistoryDepth === 'number' ? ui.drawerHistoryDepth : 0;
   const nextPageChanged = pageChanged || (depth > 0 && hasUnderlyingPageChanged(hist, route, params, data));
   let nextReplace = replace;
 
@@ -444,13 +478,13 @@ export function syncRouteHistory(ui, data, { replace = false, pageChanged = fals
  * @param {Record<string, unknown>} fx
  * @returns {boolean}
  */
-export const shouldReplayShellTransition = fx => Boolean(fx.route) || Boolean(fx.tab) || Boolean(fx.tabs);
+export const shouldReplayShellTransition = fx => Boolean(fx['route']) || Boolean(fx['tab']) || Boolean(fx['tabs']);
 
 /**
  * @param {RouterUiState} ui
  * @param {WorkspaceData} data
  * @param {string} route
- * @param {RouteParams} params
+ * @param {Record<string, unknown>} params
  * @param {{ mobile: boolean; changed: boolean }} options
  */
 export function navigatePageRoute(ui, data, route, params, { mobile, changed }) {
@@ -468,7 +502,7 @@ export function navigatePageRoute(ui, data, route, params, { mobile, changed }) 
  * @returns {boolean}
  */
 export function dismissDrawerInHistory(ui, data) {
-  const depth = ui.drawerHistoryDepth ?? 0;
+  const depth = typeof ui.drawerHistoryDepth === 'number' ? ui.drawerHistoryDepth : 0;
   clearDrawer(ui);
   const hist = readHistoryFrom(globalThis);
   if (depth > 0 && hist) {
@@ -483,8 +517,8 @@ export function dismissDrawerInHistory(ui, data) {
  * @param {RouterUiState} ui
  * @param {ParsedRoute} parsed
  * @param {ApplyHashOptions} opt
- * @param {{ underlyingRoute?: unknown; underlyingParams?: RouteParams; gr8rDrawerDepth?: unknown }} histMeta
- * @returns {{ route: string; params: RouteParams; nextDepth: number }}
+ * @param {{ underlyingRoute?: unknown; underlyingParams?: Record<string, unknown>; gr8rDrawerDepth?: unknown }} histMeta
+ * @returns {{ route: string; params: Record<string, unknown>; nextDepth: number }}
  */
 function resolveTargetRoute(ui, parsed, opt, histMeta) {
   const rawDepth = histMeta.gr8rDrawerDepth;
@@ -537,7 +571,8 @@ function applyDrawerAndOverlayState(ui, prefs, parsed, nextDepth, fromHash) {
  * @returns {string}
  */
 function defaultProjectTab(prefs) {
-  return typeof prefs.defaultTab === 'string' && prefs.defaultTab.length > 0 ? prefs.defaultTab : 'board';
+  const raw = prefs['defaultTab'];
+  return typeof raw === 'string' && raw.length > 0 ? raw : 'board';
 }
 
 /**
@@ -569,13 +604,14 @@ export function applyParsedHashToUi(ui, prefs, data, hash, opt = {}) {
   ui.params = target.params;
   if (
     target.route === 'project' &&
-    target.params.tab === 'docs' &&
-    typeof target.params.doc === 'string' &&
-    target.params.doc.length > 0 &&
-    typeof target.params.id === 'string'
+    target.params['tab'] === 'docs' &&
+    typeof target.params['doc'] === 'string' &&
+    target.params['doc'].length > 0 &&
+    typeof target.params['id'] === 'string'
   ) {
-    ui.docSel ??= {};
-    ui.docSel[target.params.id] = target.params.doc;
+    const docSel = isRecord(ui.docSel) ? ui.docSel : {};
+    docSel[target.params['id']] = target.params['doc'];
+    ui.docSel = docSel;
   }
   applyDrawerAndOverlayState(ui, prefs, parsed, target.nextDepth, fromHash);
   return parsed;

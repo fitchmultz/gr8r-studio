@@ -1,9 +1,9 @@
 import { PR, ST, isClosedStatus } from '../constants.js';
 import { isIsoDate } from '../dates.js';
-import { htmlToMarkdown, normalizeDescriptionMarkdown } from '../markdown.js';
-import { DomainError, RECUR_DAYS, DEFAULT_CLAIM_TTL_MS, MAX_SUMMARY_CHARS, isPlainObject, nonEmpty, hasText, rowsOf } from './base.js';
+import { htmlToMarkdown, normalizeDescriptionMarkdown } from '../markdown/to-markdown.js';
+import { DomainError, RECUR_DAYS, DEFAULT_CLAIM_TTL_MS, MAX_SUMMARY_CHARS, isPlainObject, nonEmpty, hasText, rowsOf, optionalString } from './base.js';
 import { isArchived, findTask, ensureLabels, resolveLabel, requireTask } from './lookups.js';
-/** @import { Milestone, WorkspaceProject, WorkspaceTask, WorkspaceData, TaskRef, TaskInput } from '../../../types/fork-domain.js' */
+/** @import { WorkspaceProject, WorkspaceTask, WorkspaceData, TaskRef, TaskInput } from '../../../types/fork-domain.js' */
 
 /** @param {unknown} status */
 export function validateStatus(status) {
@@ -50,10 +50,13 @@ export function validateOptionalDate(val, field) {
   }
   return val;
 }
-/** @param {Partial<Milestone>|null|undefined} m */
+/** @param {unknown} m */
 export function validateMilestone(m) {
-  const name = (m?.name ?? '').trim();
-  const date = validateOptionalDate(m?.date, 'milestone.date');
+  if (!isPlainObject(m) || typeof m['name'] !== 'string') {
+    throw new DomainError('Each milestone requires name and YYYY-MM-DD date');
+  }
+  const name = m['name'].trim();
+  const date = validateOptionalDate(m['date'], 'milestone.date');
   if (name === '' || !hasText(date)) {
     throw new DomainError('Each milestone requires name and YYYY-MM-DD date');
   }
@@ -243,19 +246,19 @@ export function activeProjectParent(data, projectId, rawParentId, selfId = null,
 /** @param {TaskInput} fields */
 export function resolveDescInput(fields) {
   if (fields.descMd !== undefined) {
-    return fields.descMd ?? '';
+    return optionalString(fields.descMd, 'descMd must be a string') ?? '';
   }
   if (fields.descHtml !== undefined) {
-    return htmlToMarkdown(fields.descHtml);
+    return htmlToMarkdown(optionalString(fields.descHtml, 'descHtml must be a string') ?? '');
   }
   if (fields.descMarkdown !== undefined) {
-    return fields.descMarkdown ?? '';
+    return optionalString(fields.descMarkdown, 'descMarkdown must be a string') ?? '';
   }
   if (fields.description !== undefined) {
-    return normalizeDescriptionMarkdown(fields.description);
+    return normalizeDescriptionMarkdown(optionalString(fields.description, 'description must be a string') ?? '');
   }
   if (fields.desc !== undefined) {
-    return normalizeDescriptionMarkdown(fields.desc);
+    return normalizeDescriptionMarkdown(optionalString(fields.desc, 'desc must be a string') ?? '');
   }
   return;
 }
@@ -273,9 +276,10 @@ export function resolveTaskReceipt(previous, input, { completed, comment, agent,
   if (rawReceipt !== null && rawReceipt !== undefined && !isPlainObject(rawReceipt)) {
     throw new DomainError('receipt must be an object');
   }
+  const commentText = optionalString(comment, 'comment must be a string') ?? '';
   const receipt = rawReceipt;
   const shortcuts = RECEIPT_SHORTCUTS.filter(key => input[key] !== undefined);
-  const summary = (comment ?? '').trim().split(/\r?\n/, 1)[0]?.slice(0, MAX_SUMMARY_CHARS) ?? '';
+  const summary = commentText.trim().split(/\r?\n/, 1)[0]?.slice(0, MAX_SUMMARY_CHARS) ?? '';
   if (!receipt && shortcuts.length === 0 && !(completed && summary !== '')) {
     return receipt === null ? null : undefined;
   }
@@ -296,15 +300,15 @@ export function resolveTaskReceipt(previous, input, { completed, comment, agent,
     addCompletion();
   }
   function addCompletion() {
-    next.at = now;
-    if (receipt?.agent ?? agent) {
-      next.agent = receipt?.agent ?? agent;
+    next['at'] = now;
+    if (receipt?.['agent'] ?? agent) {
+      next['agent'] = receipt?.['agent'] ?? agent;
     }
-    if ((next.sessionId === null || next.sessionId === undefined) && hasText(sessionId)) {
-      next.sessionId = sessionId;
+    if ((next['sessionId'] === null || next['sessionId'] === undefined) && hasText(sessionId)) {
+      next['sessionId'] = sessionId;
     }
-    if (receipt?.summary === undefined && summary !== '') {
-      next.summary = summary;
+    if (receipt?.['summary'] === undefined && summary !== '') {
+      next['summary'] = summary;
     }
   }
   return next;
@@ -358,10 +362,11 @@ export function clearClaim(task, agent = null, previousClaim = task.claimedBy) {
 
 /** @param {WorkspaceTask} task @param {string} agent @param {number} now @param {string|null|undefined} sessionId */
 export function setClaim(task, agent, now, sessionId, expiresAt = now + DEFAULT_CLAIM_TTL_MS) {
+  const normalizedSessionId = optionalString(sessionId, 'sessionId must be a string');
   Object.assign(task, {
     claimedBy: agent,
     claimedAt: now,
-    claimedSessionId: sessionId === null || sessionId === undefined ? null : (nonEmpty(sessionId.trim()) ?? null),
+    claimedSessionId: normalizedSessionId === undefined ? null : (nonEmpty(normalizedSessionId.trim()) ?? null),
     claimExpiresAt: expiresAt,
   });
 }

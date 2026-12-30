@@ -1,14 +1,23 @@
 import { ago, esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
-import { isClaimActive } from '../core/domain.js';
+import { isClaimActive } from '../core/domain/lookups.js';
+import { completedTime } from '../core/domain/query.js';
 import { pColor, proj } from '../core/store.js';
 import { agentBadge, av, dueHtml, prPill, stPill } from '../ui/helpers.js';
-import { prLink } from '../ui/execution.js';
-import { completedTime } from '../features/mission-control.js';
+import { prLink, readTaskReceipt } from '../ui/execution.js';
 
 /**
+ * @typedef {import('../../types/fork-domain.js').Subtask} Subtask
  * @typedef {import('../../types/fork-domain.js').WorkspaceTask} WorkspaceTask
  */
+
+/**
+ * @param {Subtask[] | null | undefined} subtasks
+ * @returns {ReadonlyArray<Subtask>}
+ */
+function safeSubtasks(subtasks) {
+  return Array.isArray(subtasks) ? subtasks : [];
+}
 
 /**
  * @param {WorkspaceTask} t
@@ -19,14 +28,13 @@ import { completedTime } from '../features/mission-control.js';
 function workMetaHtml(t, lane, agent) {
   const active = lane === 'active';
   const shipped = lane === 'shipped';
+  const subtasks = safeSubtasks(t.subtasks);
   const claimedAtHtml =
     active && agent !== null && agent.length > 0 && typeof t.claimedAt === 'number' && t.claimedAt !== 0 ? `<time>claimed ${ago(t.claimedAt)}</time>` : '';
   const statusHtml = active ? `<span class="work-status">${stPill(t.status)}</span>` : '';
   const prsHtml = (t.prs ?? []).map(pr => prLink(pr)).join('');
   const subtasksHtml =
-    active && t.subtasks.length > 0
-      ? `<span class="work-status">${ic('list-checks', 12)} ${t.subtasks.filter(s => s.done).length}/${t.subtasks.length}</span>`
-      : '';
+    active && subtasks.length > 0 ? `<span class="work-status">${ic('list-checks', 12)} ${subtasks.filter(s => s.done).length}/${subtasks.length}</span>` : '';
   const shippedAtHtml = shipped ? `<time>${ago(completedTime(t))}</time>` : '';
   const readyHtml =
     lane === 'ready'
@@ -44,8 +52,9 @@ function workMetaHtml(t, lane, agent) {
 export function workRow(t, lane, extra = '') {
   const p = proj(t.project);
   const shipped = lane === 'shipped';
-  const receiptAgent = typeof t.receipt?.agent === 'string' ? t.receipt.agent : null;
-  const receiptSummary = typeof t.receipt?.summary === 'string' ? t.receipt.summary : '';
+  const receipt = readTaskReceipt(t.receipt);
+  const receiptAgent = receipt !== null && receipt.agent.length > 0 ? receipt.agent : null;
+  const receiptSummary = receipt?.summary ?? '';
   /** @type {string | null} */
   let agent = null;
   if (shipped) {

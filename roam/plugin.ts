@@ -1,5 +1,5 @@
 import { plugin } from '@earendil-works/pi-roam/v1';
 
-// Roam's manifest checker reads a double-quoted plugin name.
 // oxfmt-ignore
+// oxfmt-ignore -- pi-roam plugin-manifest.js requires double-quoted plugin name
 export const gr8rPlugin = plugin("fitchmultz.gr8r");

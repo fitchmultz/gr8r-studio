@@ -2,7 +2,7 @@
 import { esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { PR, STATUSES, isClosedStatus } from '../core/constants.js';
-import { openDepsOfTask } from '../core/domain.js';
+import { openDepsOfTask } from '../core/domain/lookups.js';
 import { D, S, canSee, childrenOf, commentsOf, pColor, proj, task, visibleProjects } from '../core/store.js';
 import { av, dueHtml, lbl, prIcon, progBar, stIcon } from '../ui/helpers.js';
 import { boardColumn } from '../features/mission-control.js';

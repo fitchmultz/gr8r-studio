@@ -1,6 +1,8 @@
 import { asRecord, errorMessage, errorPayload, errorStatus, isOutcomeUnknown, optStr, str, strList } from '../../cli/json.js';
 import { isClosedStatus } from '../../src/core/constants.js';
-import { buildErrorResult, executeGr8rAction, formatPageBadge, parseToolArgs, selectCandidateRows, truncateHeadPure } from '../gr8r-action-core.js';
+import { parseToolArgs } from '../gr8r-action-args.js';
+import { executeGr8rAction } from '../gr8r-action-core.js';
+import { buildErrorResult, formatPageBadge, selectCandidateRows, truncateHeadPure } from '../gr8r-action-format.js';
 import {
   ACTIVE_RECOVERY_ACTIONS,
   DEFAULT_LINE_LIMIT,
@@ -56,15 +58,15 @@ const encoder = new TextEncoder();
 /** @param {unknown} rawArgs */
 function gr8rToolSubject(rawArgs) {
   const args = asRecord(rawArgs);
-  const action = short(args.action);
+  const action = short(args['action']);
   const keys = keysOf(args);
   /** @type {Record<string, string | number | boolean | string[]>} */
   const subject = { action };
   if (keys.length > 0) {
     if (JSON.stringify({ ...subject, keys }).length <= 1024) {
-      subject.keys = keys;
+      subject['keys'] = keys;
     } else {
-      subject.keyCount = keys.length;
+      subject['keyCount'] = keys.length;
     }
   }
   for (const field of actionFields[action] ?? []) {

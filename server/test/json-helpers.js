@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { isPlainObject } from '../../src/core/domain.js';
+import { isPlainObject } from '../../src/core/domain/base.js';
 
 /** @template T @param {T | null | undefined} value */
 export function required(value) {

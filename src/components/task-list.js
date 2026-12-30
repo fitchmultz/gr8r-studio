@@ -4,7 +4,7 @@
 import { ago, esc, fmtDate, relDate } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { PR, ST, VIEW_SORT_LABELS, isClosedStatus } from '../core/constants.js';
-import { openDepsOfTask } from '../core/domain.js';
+import { openDepsOfTask } from '../core/domain/lookups.js';
 import { D, S, canSee, childrenOf, commentsOf, isOver, mem, pColor, proj, task, visibleProjects } from '../core/store.js';
 import { agentBadge, av, dueHtml, empty, lbl, prIcon, prPill, stIcon, stPill } from '../ui/helpers.js';
 import { soloAssignee, taskSignals } from '../ui/execution.js';

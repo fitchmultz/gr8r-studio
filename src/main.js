@@ -10,10 +10,10 @@ import './data/seed.js';
 import './core/store.js';
 import './ui/helpers.js';
 import './core/theme.js';
-import './ui/toast.js';
+import { toast } from './ui/toast.js';
 import './ui/select.js';
 import './shell/render.js';
-import './shell/layout.js';
+import { renderShell } from './shell/layout.js';
 import './shell/skeletons.js';
 import './shell/view-engine.js';
 import './components/task-list.js';
@@ -28,32 +28,46 @@ import './pages/projects.js';
 import './pages/activity.js';
 import './pages/search.js';
 import './pages/errors.js';
-import './pages/project.js';
+import { projectViewLabel } from './pages/project.js';
 import './views/project-overview.js';
 import './views/board.js';
 import './views/table.js';
 import './views/calendar.js';
-import './views/timeline.js';
+import { tlAfter } from './views/timeline.js';
 import './views/files.js';
-import './overlays/drawer.js';
-import './overlays/modals.js';
-import './overlays/popovers.js';
+import { renderLayer } from './overlays/drawer.js';
+import { openModal } from './overlays/modals.js';
+import { placePop } from './overlays/popovers.js';
 import './overlays/context-menu.js';
 import './overlays/palette.js';
 import './pages/settings.js';
 import './actions/actions.js';
 import './actions/events.js';
-import './actions/workspace-data.js';
+import { flushImportNotice } from './actions/workspace-data.js';
 import './actions/keyboard.js';
 import './actions/drag-drop.js';
 import './features/subtasks.js';
 import './features/archive.js';
 import './actions/subtasks.js';
 import './actions/archive.js';
-import { initSync, isSyncEnabled } from './core/sync.js';
+import { initSync, isSyncEnabled, registerSyncUi } from './core/sync/engine.js';
+import { registerNeedsInboxRenderer } from './features/needs-inbox.js';
 import { S, D, getPendingSave, getSyncedBase, loadCache, setColdWorkspace, setOnPersistError } from './core/store.js';
 import { A } from './actions/actions.js';
-import { applyHashRoute, go, render, syncHashToState } from './shell/render.js';
+import { applyHashRoute, go, registerRenderer, render, renderSync, syncHashToState } from './shell/render.js';
+
+registerRenderer({
+  renderShell,
+  renderLayer,
+  projectViewLabel,
+  openModal,
+  placePop,
+  tlAfter,
+});
+registerSyncUi({ openModal, render: renderSync, applyHashRoute, syncHashToState, toast });
+registerNeedsInboxRenderer(render);
+
+let stopSync = null;
 
 (async function init() {
   await loadCache();
@@ -72,8 +86,15 @@ import { applyHashRoute, go, render, syncHashToState } from './shell/render.js';
   if (!parsed.unresolved) syncHashToState(true);
   setOnPersistError(render);
   render();
-  initSync();
-})();
+  flushImportNotice();
+  stopSync?.();
+  stopSync = initSync();
+})().catch(err => {
+  console.error('Failed to initialize Gr8r Studio:', err);
+  S.ui.loading = false;
+  S.ui.syncError = err instanceof Error ? err.message : String(err);
+  render();
+});
 
 window.addEventListener('popstate', () => {
   applyHashRoute({ fromHash: true });
@@ -109,4 +130,16 @@ document.addEventListener('click', e => {
 });
 
 // Dev-only handle for debugging and screenshot tooling; stripped from production builds.
-if (import.meta.env.DEV) window.__gr8r = { S, D, A, go, render };
+if (import.meta.env.DEV) {
+  window.__gr8r = {
+    S,
+    D,
+    A,
+    go,
+    render,
+    stopSync: () => {
+      stopSync?.();
+      stopSync = null;
+    },
+  };
+}

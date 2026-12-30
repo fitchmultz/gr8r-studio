@@ -1,15 +1,12 @@
-import { normalizeApiBase, normalizeTaskStatus } from '../cli/client-helpers.js';
 import { Gr8rClient, resolveEffectiveApiBase } from '../cli/client.js';
-import { isRecord, optStr, parseJson, str } from '../cli/json.js';
-import { isClosedStatus, ST } from '../src/core/constants.js';
-import { ACTIVE_RECOVERY_ACTIONS, REMOVE_RECOVERY_ACTIONS } from './gr8r-schema.js';
-import { keyPattern, short, uncheckedPreview } from './gr8r-shared.js';
+import { errorStatus, isRecord, optStr, str } from '../cli/json.js';
+import { short, uncheckedPreview } from './gr8r-shared.js';
+import { closed, commandArgs, parseCustomChanges, receiptApiBase, toolReceipt } from './gr8r-recovery-parse.js';
 
 /**
  * @typedef {Record<string, unknown>} JsonRecord
  * @typedef {import('../cli/transports.js').Gr8rTransports} Gr8rTransports
- * @typedef {'create' | 'claim' | 'update' | 'close' | 'release' | 'delete' | 'comment' | 'subtask'} CliActionKind
- * @typedef {{ key: string; remove: boolean }} MutationChange
+ * @import { MutationChange } from './gr8r-recovery-parse.js'
  * @typedef {{ entryId: string; callId?: string | undefined }} ActiveAnchor
  * @typedef {{
  *   loading?: boolean | undefined;
@@ -45,13 +42,14 @@ import { keyPattern, short, uncheckedPreview } from './gr8r-shared.js';
  */
 
 const mutationEntry = 'gr8r-recovery:mutation';
+const maxRecordedCallScopes = 1024;
 
-/** @returns {string} */
+/** @returns {string | undefined} */
 function safeResolveEffectiveApiBase() {
   try {
     return resolveEffectiveApiBase();
   } catch {
-    return normalizeApiBase(process.env.GR8R_URL);
+    return;
   }
 }
 
@@ -64,11 +62,11 @@ function isCallable(value) {
 }
 
 /**
- * @param {JsonRecord} task
- * @returns {boolean}
+ * @param {unknown} value
+ * @returns {value is JsonRecord & { toolName: 'bash' | 'gr8r' }}
  */
-function closed(task) {
-  return isClosedStatus(task.status) || task.archived === true || task.projectArchived === true || task.deleted === true;
+function isRecoveryToolEvent(value) {
+  return isRecord(value) && (value['toolName'] === 'bash' || value['toolName'] === 'gr8r');
 }
 
 /**
@@ -99,409 +97,6 @@ export function branchEntries(manager) {
   }
 }
 
-/** @type {Record<string, CliActionKind>} */
-const cliActions = {
-  'task create': 'create',
-  'task claim': 'claim',
-  'task update': 'update',
-  'task edit': 'update',
-  'task set': 'update',
-  'task start': 'update',
-  'task reopen': 'update',
-  'task done': 'close',
-  'task close': 'close',
-  'task complete': 'close',
-  'task finish': 'close',
-  'task cancel': 'close',
-  'task release': 'release',
-  'task delete': 'delete',
-  'task rm': 'delete',
-  'task del': 'delete',
-  'comment add': 'comment',
-  'task comment': 'comment',
-  'subtask done': 'subtask',
-  'subtask check': 'subtask',
-};
-
-/** @type {Record<Exclude<CliActionKind, 'close'>, RegExp>} */
-const receipts = {
-  create: /^Created (\S+): .+ \[rev \d+\]$/,
-  claim: /^Claimed (\S+) \[.+\] -> (\w+): .+ \[rev \d+\]$/,
-  update: /^Updated (\S+) -> (\w+)((?: \((?:task|project) archived\))*): .+ \[rev \d+\]$/,
-  release: /^Released (\S+) -> (\w+): .+ \[rev \d+\]$/,
-  delete: /^Deleted (\S+) \(\S+\) \[rev \d+\]$/,
-  comment: /^Posted comment \S+ on (\S+) \[rev \d+\]$/,
-  subtask: /^(?:Subtask \S+ \[x\]|Completed subtask \S+) on (\S+) \(\d+\/\d+\) \[rev \d+\]$/,
-};
-
-/**
- * @param {string} command
- * @returns {string[] | undefined}
- */
-function tokenizeCommand(command) {
-  const token = /[ \t]*((?:[\w-]+=)?)(?:'([^']*)'|"([^"`$\\]*)"|([^\s'"`$\\;|&<>()#]+))(?=\s|$)/y;
-  /** @type {string[]} */
-  const words = [];
-  const trimmed = command.trim();
-  while (token.lastIndex < trimmed.length) {
-    const match = token.exec(trimmed);
-    if (!match) {
-      return;
-    }
-    words.push((match[1] ?? '') + (match[2] ?? match[3] ?? match[4] ?? ''));
-  }
-  return words;
-}
-
-/**
- * @param {string[]} words
- * @returns {{ apiBase: string | undefined } | undefined}
- */
-function consumeEnvAndBinary(words) {
-  let apiBase;
-  if (words[0] === 'env') {
-    words.shift();
-  }
-  while (words[0] !== undefined && /^\w+=/.test(words[0])) {
-    const [name = '', value = ''] = words[0].split(/=(.*)/s);
-    words.shift();
-    if (name === 'GR8R_URL') {
-      apiBase = value.trim() !== '' ? normalizeApiBase(value) : undefined;
-    }
-    if (['GR8R_CONFIG', 'HOME', 'XDG_CONFIG_HOME'].includes(name) && value !== process.env[name]) {
-      return;
-    }
-  }
-  const binary = words.shift();
-  if (binary === undefined) {
-    return;
-  }
-  if (/(?:^|\/)gr8r$/.test(binary)) {
-    return { apiBase };
-  }
-  if (/(?:^|\/)node$/.test(binary)) {
-    const script = words.shift();
-    if (script !== undefined && /(?:^|[\\/])cli[\\/]gr8r\.js$/.test(script)) {
-      return { apiBase };
-    }
-  }
-  return;
-}
-
-/**
- * @param {string[]} words
- * @param {string | undefined} envApiBase
- * @returns {{ args: string[]; json: boolean; apiBase: string | undefined } | undefined}
- */
-function parseCliFlags(words, envApiBase) {
-  let apiBase = envApiBase;
-  /** @type {string[]} */
-  const args = [];
-  let json = false;
-  for (let i = 0; i < words.length; i++) {
-    const word = words[i];
-    if (word === undefined || word === '--help' || word === '-h') {
-      return;
-    }
-    if (word === '--json') {
-      json = true;
-    } else if (/^--url(?:=|$)/.test(word)) {
-      const url = word === '--url' ? words[++i] : word.slice(6);
-      if (url === undefined || url.trim() === '') {
-        return;
-      }
-      apiBase = normalizeApiBase(url);
-    } else if (/^--(?:agent|proxy|token)$/.test(word)) {
-      i += 1;
-    } else if (!/^--(?:agent|proxy|token)=/.test(word)) {
-      args.push(word);
-    }
-  }
-  return { args, json, apiBase };
-}
-
-/**
- * @param {CliActionKind} action
- * @param {string[]} argsAfterVerb
- * @returns {Set<string> | undefined}
- */
-function expectedKeysForArgs(action, argsAfterVerb) {
-  /** @type {string[]} */
-  const refs = [];
-  for (const arg of argsAfterVerb) {
-    if (arg.startsWith('-')) {
-      break;
-    }
-    refs.push(arg.toUpperCase());
-    if (action !== 'update' && action !== 'close') {
-      break;
-    }
-  }
-  const moving = action === 'update' && argsAfterVerb.some(arg => /^(?:-p|--project(?:=|$))/.test(arg));
-  const matchKeys = action !== 'create' && !moving && refs.length > 0 && refs.every(ref => keyPattern.test(ref));
-  return matchKeys ? new Set(refs) : undefined;
-}
-
-/**
- * Accept a single literal invocation. Shell pipelines, substitutions and compound
- * commands cannot reliably attribute stdout to the gr8r process.
- * @param {unknown} command
- * @returns {{ action: CliActionKind; json: boolean; expected: Set<string> | undefined; apiBase: string | undefined } | undefined}
- */
-function commandArgs(command) {
-  if (typeof command !== 'string' || !command.includes('gr8r')) {
-    return;
-  }
-  const words = tokenizeCommand(command);
-  const env = words && consumeEnvAndBinary(words);
-  if (!words || !env) {
-    return;
-  }
-  const parsed = parseCliFlags(words, env.apiBase);
-  if (!parsed) {
-    return;
-  }
-  const [noun = '', verb = '', ...argsAfterVerb] = parsed.args;
-  const actionKey = `${noun} ${verb}`;
-  const action = Object.hasOwn(cliActions, actionKey) ? cliActions[actionKey] : undefined;
-  if (action === undefined) {
-    return;
-  }
-  return { action, json: parsed.json, apiBase: parsed.apiBase, expected: expectedKeysForArgs(action, argsAfterVerb) };
-}
-
-/**
- * @param {JsonRecord} item
- * @returns {MutationChange | undefined}
- */
-function parseJsonDeleteItem(item) {
-  const key = optStr(item, 'key');
-  const isDeleted = item.deleted !== undefined && item.deleted !== null && item.deleted !== false && item.deleted !== '';
-  return isDeleted && key !== undefined ? { key, remove: true } : undefined;
-}
-
-/**
- * @param {Exclude<CliActionKind, 'delete'>} action
- * @param {JsonRecord} item
- * @returns {MutationChange | undefined}
- */
-function parseJsonTaskItem(action, item) {
-  const task = isRecord(item.task) ? item.task : undefined;
-  const status = task ? optStr(task, 'status') : undefined;
-  const key = task ? optStr(task, 'key') : undefined;
-  if (!task || status === undefined || key === undefined || !Object.hasOwn(ST, status)) {
-    return;
-  }
-  if (action === 'comment' && (!isRecord(item.comment) || item.comment.taskKey !== key)) {
-    return;
-  }
-  if (action === 'subtask' && (!isRecord(item.subtask) || item.subtask.done !== true)) {
-    return;
-  }
-  return { key, remove: closed(task) };
-}
-
-/**
- * @param {CliActionKind} action
- * @param {unknown} item
- * @returns {MutationChange | undefined}
- */
-function parseJsonCliResultItem(action, item) {
-  if (!isRecord(item) || !Number.isInteger(item.rev)) {
-    return;
-  }
-  return action === 'delete' ? parseJsonDeleteItem(item) : parseJsonTaskItem(action, item);
-}
-
-/**
- * @param {CliActionKind} action
- * @param {string} output
- * @returns {MutationChange[] | undefined}
- */
-function parseJsonCliChanges(action, output) {
-  /** @type {unknown} */
-  let body;
-  try {
-    body = parseJson(output);
-  } catch {
-    return;
-  }
-  if (!isRecord(body) || !Number.isInteger(body.rev)) {
-    return;
-  }
-  const results = body.results ?? [body];
-  if (!Array.isArray(results)) {
-    return;
-  }
-  /** @type {MutationChange[]} */
-  const changes = [];
-  for (const item of results) {
-    const parsed = parseJsonCliResultItem(action, item);
-    if (!parsed) {
-      return;
-    }
-    changes.push(parsed);
-  }
-  return changes;
-}
-
-/**
- * @param {CliActionKind} action
- * @param {string} output
- * @returns {MutationChange[] | undefined}
- */
-function parseTextCliChanges(action, output) {
-  const pattern = receipts[action === 'close' ? 'update' : action];
-  /** @type {MutationChange[]} */
-  const changes = [];
-  for (const line of output.trimEnd().split(/\r?\n/)) {
-    if ((action === 'update' || action === 'close') && changes.length > 0 && /^(?:Spawned next occurrence \S+ \(due .+\)|Unblocked: \S+ \(.+\))$/.test(line)) {
-      continue;
-    }
-    const match = pattern.exec(line);
-    if (!match) {
-      return;
-    }
-    const [, key = '', status, archived] = match;
-    if (status !== undefined && status !== '' && !Object.hasOwn(ST, status)) {
-      return;
-    }
-    changes.push({ key, remove: isClosedStatus(status) || (archived !== undefined && archived !== '') });
-  }
-  return changes;
-}
-
-/**
- * @param {JsonRecord} event
- * @returns {boolean}
- */
-function isFailedOrTruncatedBashEvent(event) {
-  const data = isRecord(event.structuredContent) ? event.structuredContent : undefined;
-  const details = isRecord(event.details) ? event.details : undefined;
-  const truncation = details && isRecord(details.truncation) ? details.truncation : undefined;
-  const exitCode = data?.exit_code;
-  const hasExitFailure = typeof exitCode === 'number' && exitCode !== 0;
-  const dataOutput = data ? optStr(data, 'output') : undefined;
-  const missingOutputAndTruncated = (dataOutput === undefined || dataOutput === '') && truncation?.truncated === true;
-  return event.isError === true || hasExitFailure || data?.truncated === true || missingOutputAndTruncated;
-}
-
-/**
- * @param {JsonRecord} event
- * @returns {string | undefined}
- */
-function extractBashOutput(event) {
-  if (isFailedOrTruncatedBashEvent(event)) {
-    return;
-  }
-  const data = isRecord(event.structuredContent) ? event.structuredContent : undefined;
-  const dataOutput = data ? optStr(data, 'output') : undefined;
-  if (dataOutput !== undefined) {
-    return dataOutput;
-  }
-  if (Array.isArray(event.content) && event.content.length === 1) {
-    /** @type {unknown} */
-    const first = event.content[0];
-    if (isRecord(first) && typeof first.text === 'string') {
-      return first.text;
-    }
-  }
-  return;
-}
-
-/**
- * @param {CliActionKind} action
- * @param {MutationChange[]} changes
- * @param {Set<string> | undefined} expected
- * @returns {MutationChange[]}
- */
-function finalizeCliChanges(action, changes, expected) {
-  if (changes.some(({ key }) => !keyPattern.test(key) || (expected !== undefined && !expected.has(key)))) {
-    return [];
-  }
-  const firstKey = changes[0]?.key;
-  if (action !== 'update' && action !== 'close' && firstKey !== undefined && changes.some(change => change.key !== firstKey)) {
-    return [];
-  }
-  if (action === 'close' || action === 'release' || action === 'delete') {
-    for (const change of changes) {
-      change.remove = true;
-    }
-  }
-  return action === 'subtask' ? changes.slice(-1) : changes;
-}
-
-/**
- * @param {JsonRecord} event
- * @param {ReturnType<typeof commandArgs>} command
- * @returns {MutationChange[]}
- */
-function cliChanges(event, command) {
-  const output = extractBashOutput(event);
-  if (output === undefined || !command) {
-    return [];
-  }
-  const { action, json, expected } = command;
-  const changes = json ? parseJsonCliChanges(action, output) : parseTextCliChanges(action, output);
-  return changes ? finalizeCliChanges(action, changes, expected) : [];
-}
-
-/**
- * @param {JsonRecord | undefined} details
- * @returns {{ action: string; keys: unknown[] } | undefined}
- */
-function parseGr8rDetails(details) {
-  const action = details ? optStr(details, 'action') : undefined;
-  const count = details?.count;
-  const keys = details?.keys;
-  const rev = details?.rev;
-  if (typeof count !== 'number' || count === 0 || !Number.isInteger(rev) || !Array.isArray(keys) || action === undefined) {
-    return;
-  }
-  return { action, keys };
-}
-
-/**
- * @param {JsonRecord} rawEvent
- * @param {JsonRecord | undefined} input
- * @returns {MutationChange[]}
- */
-function gr8rToolMutations(rawEvent, input) {
-  // Failed batches still carry the confirmed prefix in details, never in input.keys.
-  const details = isRecord(rawEvent.details) ? rawEvent.details : undefined;
-  const parsed = parseGr8rDetails(details);
-  if (!parsed) {
-    return [];
-  }
-  const { action, keys } = parsed;
-  const inputAction = input ? optStr(input, 'action') : undefined;
-  if (
-    (inputAction !== undefined && inputAction !== '' && inputAction !== action) ||
-    (!ACTIVE_RECOVERY_ACTIONS.has(action) && !REMOVE_RECOVERY_ACTIONS.has(action))
-  ) {
-    return [];
-  }
-  const remove = REMOVE_RECOVERY_ACTIONS.has(action) || isClosedStatus(normalizeTaskStatus(input ? optStr(input, 'status') : undefined));
-  return keys.filter(key => typeof key === 'string' && keyPattern.test(key)).map(key => ({ key: String(key), remove }));
-}
-
-/**
- * @param {JsonRecord} event
- * @param {unknown} [rawInput]
- * @returns {{ changes: MutationChange[]; apiBase: string | undefined }}
- */
-function toolReceipt(event, rawInput = event.input) {
-  const input = isRecord(rawInput) ? rawInput : undefined;
-  if (event.toolName === 'bash') {
-    const command = commandArgs(input?.command);
-    return { changes: cliChanges(event, command), apiBase: command?.apiBase };
-  }
-  if (event.toolName === 'gr8r') {
-    return { changes: gr8rToolMutations(event, input), apiBase: receiptApiBase(event.details) };
-  }
-  return { changes: [], apiBase: undefined };
-}
-
 /**
  * @param {JsonRecord} task
  * @param {unknown} rev
@@ -509,12 +104,12 @@ function toolReceipt(event, rawInput = event.input) {
  */
 function taskLine(task, rev) {
   const parts = [`${str(task, 'key')} [${str(task, 'status')}] ${short(str(task, 'title'))}`];
-  const subtaskCount = typeof task.subtaskCount === 'number' ? task.subtaskCount : 0;
-  const subtaskDoneCount = typeof task.subtaskDoneCount === 'number' ? task.subtaskDoneCount : 0;
+  const subtaskCount = typeof task['subtaskCount'] === 'number' ? task['subtaskCount'] : 0;
+  const subtaskDoneCount = typeof task['subtaskDoneCount'] === 'number' ? task['subtaskDoneCount'] : 0;
   if (subtaskCount > 0) {
     parts.push(`subtasks ${subtaskDoneCount}/${subtaskCount}`);
   }
-  const openDepKeys = Array.isArray(task.openDepKeys) ? task.openDepKeys.filter(k => typeof k === 'string') : [];
+  const openDepKeys = Array.isArray(task['openDepKeys']) ? task['openDepKeys'].filter(k => typeof k === 'string') : [];
   if (openDepKeys.length > 0) {
     parts.push(`blocked by ${short(openDepKeys.join(', '), 80)}`);
   }
@@ -527,11 +122,11 @@ function taskLine(task, rev) {
  * @returns {import('./gr8r-shared.js').PreviewTask}
  */
 function toPreviewTask(task) {
-  if (!Array.isArray(task.subtasks)) {
+  if (!Array.isArray(task['subtasks'])) {
     return {};
   }
   return {
-    subtasks: task.subtasks.filter(isRecord).map(s => ({ title: str(s, 'title'), done: s.done === true })),
+    subtasks: task['subtasks'].filter(isRecord).map(s => ({ title: str(s, 'title'), done: s['done'] === true })),
   };
 }
 
@@ -540,25 +135,25 @@ function toPreviewTask(task) {
  * @returns {RecoveryEvidenceRequest | undefined}
  */
 function parseRecoveryRequest(value) {
-  if (!isRecord(value) || value.version !== 1) {
+  if (!isRecord(value) || value['version'] !== 1) {
     return;
   }
-  const addSection = value.addSection;
+  const addSection = value['addSection'];
   if (
-    typeof value.sessionId !== 'string' ||
-    typeof value.branchLeafId !== 'string' ||
-    (value.chainStartId !== null && typeof value.chainStartId !== 'string') ||
-    typeof value.maxChars !== 'number' ||
+    typeof value['sessionId'] !== 'string' ||
+    typeof value['branchLeafId'] !== 'string' ||
+    (value['chainStartId'] !== null && typeof value['chainStartId'] !== 'string') ||
+    typeof value['maxChars'] !== 'number' ||
     !isCallable(addSection)
   ) {
     return;
   }
   return {
     version: 1,
-    sessionId: value.sessionId,
-    branchLeafId: value.branchLeafId,
-    chainStartId: value.chainStartId,
-    maxChars: value.maxChars,
+    sessionId: value['sessionId'],
+    branchLeafId: value['branchLeafId'],
+    chainStartId: value['chainStartId'],
+    maxChars: value['maxChars'],
     addSection: text => {
       addSection.call(value, text);
     },
@@ -572,10 +167,10 @@ function parseRecoveryRequest(value) {
  */
 function findToolResultEntryId(branch, targetToolCallId) {
   const found = branch.findLast(entry => {
-    if (!isRecord(entry) || !isRecord(entry.message)) {
+    if (!isRecord(entry) || !isRecord(entry['message'])) {
       return false;
     }
-    return entry.message.role === 'toolResult' && entry.message.toolCallId === targetToolCallId;
+    return entry['message']['role'] === 'toolResult' && entry['message']['toolCallId'] === targetToolCallId;
   });
   return isRecord(found) ? optStr(found, 'id') : undefined;
 }
@@ -588,38 +183,20 @@ function findToolResultEntryId(branch, targetToolCallId) {
  */
 function findAnchorEntryId(branch, toolCallId, callId) {
   const found = branch.findLast(entry => {
-    if (!isRecord(entry) || !isRecord(entry.message)) {
+    if (!isRecord(entry) || !isRecord(entry['message'])) {
       return false;
     }
-    const message = entry.message;
-    if (message.role === 'toolResult') {
-      return message.toolCallId === toolCallId;
+    const message = entry['message'];
+    if (message['role'] === 'toolResult') {
+      return message['toolCallId'] === toolCallId;
     }
     return (
-      message.role === 'assistant' &&
-      Array.isArray(message.content) &&
-      message.content.some(part => isRecord(part) && part.type === 'toolCall' && part.id === callId)
+      message['role'] === 'assistant' &&
+      Array.isArray(message['content']) &&
+      message['content'].some(part => isRecord(part) && part['type'] === 'toolCall' && part['id'] === callId)
     );
   });
   return isRecord(found) ? optStr(found, 'id') : undefined;
-}
-
-/**
- * @param {unknown} rawChanges
- * @returns {MutationChange[]}
- */
-function parseCustomChanges(rawChanges) {
-  if (!Array.isArray(rawChanges)) {
-    return [];
-  }
-  /** @type {MutationChange[]} */
-  const out = [];
-  for (const item of rawChanges) {
-    if (isRecord(item) && typeof item.key === 'string' && keyPattern.test(item.key)) {
-      out.push({ key: item.key, remove: item.remove === true });
-    }
-  }
-  return out;
 }
 
 /**
@@ -691,23 +268,14 @@ function buildRecoverySection(candidates, active, positions, start, leaf, maxCha
  * @returns {void}
  */
 function recordAssistantToolCalls(message, calls) {
-  if (!Array.isArray(message.content)) {
+  if (!Array.isArray(message['content'])) {
     return;
   }
-  for (const part of message.content) {
-    if (isRecord(part) && part.type === 'toolCall' && (part.name === 'gr8r' || part.name === 'bash') && typeof part.id === 'string') {
-      calls.set(part.id, part.arguments);
+  for (const part of message['content']) {
+    if (isRecord(part) && part['type'] === 'toolCall' && (part['name'] === 'gr8r' || part['name'] === 'bash') && typeof part['id'] === 'string') {
+      calls.set(part['id'], part['arguments']);
     }
   }
-}
-
-/**
- * @param {unknown} data
- * @returns {string | undefined}
- */
-function receiptApiBase(data) {
-  const raw = isRecord(data) ? optStr(data, 'apiBase') : undefined;
-  return raw !== undefined && raw.trim() !== '' ? normalizeApiBase(raw) : undefined;
 }
 
 /**
@@ -717,12 +285,12 @@ function receiptApiBase(data) {
  */
 function collectCustomApiBases(entries, customApiBaseByCallId) {
   for (const entry of entries) {
-    if (!isRecord(entry) || entry.type !== 'custom' || entry.customType !== mutationEntry || !isRecord(entry.data)) {
+    if (!isRecord(entry) || entry['type'] !== 'custom' || entry['customType'] !== mutationEntry || !isRecord(entry['data'])) {
       continue;
     }
-    const callId = optStr(entry.data, 'toolCallId');
-    const apiBase = receiptApiBase(entry.data);
-    if (callId !== undefined && callId !== '' && apiBase !== undefined) {
+    const callId = optStr(entry['data'], 'toolCallId');
+    const apiBase = receiptApiBase(entry['data']);
+    if (callId !== undefined && callId !== '' && typeof apiBase === 'string') {
       customApiBaseByCallId.set(callId, apiBase);
     }
   }
@@ -745,8 +313,8 @@ function collectBranchScoping(branch, allEntries, recordedApiBaseByCallId) {
     if (!isRecord(entry)) {
       continue;
     }
-    const message = isRecord(entry.message) ? entry.message : undefined;
-    if (message?.role === 'toolResult') {
+    const message = isRecord(entry['message']) ? entry['message'] : undefined;
+    if (message?.['role'] === 'toolResult') {
       const callId = optStr(message, 'toolCallId');
       if (callId !== undefined && callId !== '') {
         toolResultCallIds.add(callId);
@@ -808,6 +376,18 @@ export function registerRecovery(pi, transports) {
   /** @type {(() => void) | undefined} */
   let unsubscribeRecovery;
 
+  /** @param {string} callId @param {string} origin */
+  function recordCallScope(callId, origin) {
+    recordedApiBaseByCallId.delete(callId);
+    recordedApiBaseByCallId.set(callId, origin);
+    if (recordedApiBaseByCallId.size > maxRecordedCallScopes) {
+      const oldest = recordedApiBaseByCallId.keys().next();
+      if (oldest.done !== true) {
+        recordedApiBaseByCallId.delete(oldest.value);
+      }
+    }
+  }
+
   /**
    * @param {string} key
    * @param {CandidateItem} item
@@ -831,12 +411,12 @@ export function registerRecovery(pi, transports) {
    */
   function applyFetchedTask(key, item, fetched) {
     const record = isRecord(fetched) ? fetched : {};
-    const task = isRecord(record.task) ? record.task : {};
-    if (closed(task) || task.key !== key) {
+    const task = isRecord(record['task']) ? record['task'] : {};
+    if (closed(task) || task['key'] !== key) {
       discard(key);
       return;
     }
-    item.line = taskLine(task, record.rev);
+    item.line = taskLine(task, record['rev']);
     item.preview = uncheckedPreview(toPreviewTask(task));
     item.checked = new Date().toISOString();
   }
@@ -863,8 +443,7 @@ export function registerRecovery(pi, transports) {
       applyFetchedTask(key, item, fetched);
     } catch (err) {
       // Keep the last successful check on transient failures.
-      const status = err instanceof Error && 'status' in err ? err.status : undefined;
-      if (status === 404 && !wasChanged(item) && candidates.get(key) === item) {
+      if (errorStatus(err) === 404 && !wasChanged(item) && candidates.get(key) === item) {
         discard(key);
       }
     } finally {
@@ -956,51 +535,55 @@ export function registerRecovery(pi, transports) {
   /**
    * @param {JsonRecord} rawEntry
    * @param {Set<string>} toolResultCallIds
+   * @param {Map<string, string>} callScopes
    * @returns {void}
    */
-  function replayCustomEntry(rawEntry, toolResultCallIds) {
-    if (rawEntry.type !== 'custom' || rawEntry.customType !== mutationEntry || !isRecord(rawEntry.data)) {
+  function replayCustomEntry(rawEntry, toolResultCallIds, callScopes) {
+    if (rawEntry['type'] !== 'custom' || rawEntry['customType'] !== mutationEntry || !isRecord(rawEntry['data'])) {
       return;
     }
-    const data = rawEntry.data;
+    const data = rawEntry['data'];
     const callId = optStr(data, 'toolCallId');
     if (callId !== undefined && toolResultCallIds.has(callId)) {
       return;
     }
     const entryId = optStr(data, 'entryId');
-    const origin = receiptApiBase(data) ?? recordedApiBaseByCallId.get(callId ?? '');
-    if (entryId === undefined || !positions.has(entryId) || origin !== currentApiBase) {
+    const apiBase = receiptApiBase(data);
+    const origin = apiBase === undefined ? callScopes.get(callId ?? '') : apiBase;
+    if (entryId === undefined || !positions.has(entryId) || typeof origin !== 'string' || origin !== currentApiBase) {
       return;
     }
-    apply(parseCustomChanges(data.changes), entryId);
+    apply(parseCustomChanges(data['changes']), entryId);
   }
 
   /**
    * @param {unknown} rawEntry
    * @param {Map<string, unknown>} calls
    * @param {Set<string>} toolResultCallIds
+   * @param {Map<string, string>} callScopes
    * @returns {void}
    */
-  function replayBranchEntry(rawEntry, calls, toolResultCallIds) {
+  function replayBranchEntry(rawEntry, calls, toolResultCallIds, callScopes) {
     if (!isRecord(rawEntry)) {
       return;
     }
-    const message = isRecord(rawEntry.message) ? rawEntry.message : undefined;
-    if (message?.role === 'assistant') {
+    const message = isRecord(rawEntry['message']) ? rawEntry['message'] : undefined;
+    if (message?.['role'] === 'assistant') {
       recordAssistantToolCalls(message, calls);
       return;
     }
     const id = optStr(rawEntry, 'id');
-    if (message?.role === 'toolResult' && id !== undefined) {
+    if (message?.['role'] === 'toolResult' && id !== undefined) {
       const callId = optStr(message, 'toolCallId') ?? '';
-      const { changes, apiBase } = toolReceipt(message, calls.get(callId));
+      const { changes, apiBase } = toolReceipt(message, process.env, calls.get(callId));
+      const origin = apiBase ?? callScopes.get(callId);
       // A resumed branch may have been written against an entirely different workspace.
-      if ((apiBase ?? recordedApiBaseByCallId.get(callId)) === currentApiBase) {
+      if (origin !== undefined && origin === currentApiBase) {
         apply(changes, id);
       }
       return;
     }
-    replayCustomEntry(rawEntry, toolResultCallIds);
+    replayCustomEntry(rawEntry, toolResultCallIds, callScopes);
   }
 
   /**
@@ -1009,11 +592,12 @@ export function registerRecovery(pi, transports) {
    */
   function replayBranch(manager) {
     const branch = index(manager);
-    const toolResultCallIds = collectBranchScoping(branch, safeSessionEntries(manager), recordedApiBaseByCallId);
+    const callScopes = new Map(recordedApiBaseByCallId);
+    const toolResultCallIds = collectBranchScoping(branch, safeSessionEntries(manager), callScopes);
     /** @type {Map<string, unknown>} */
     const calls = new Map();
     for (const entry of branch) {
-      replayBranchEntry(entry, calls, toolResultCallIds);
+      replayBranchEntry(entry, calls, toolResultCallIds, callScopes);
     }
   }
 
@@ -1114,15 +698,20 @@ export function registerRecovery(pi, transports) {
     const parentToolCallId = optStr(rawEvent, 'parentToolCallId');
     const isNested = parentToolCallId !== undefined && parentToolCallId !== '';
     const callId = isNested ? parentToolCallId : toolCallId;
-    const { changes, apiBase } = toolReceipt(rawEvent);
+    const { changes, apiBase } = toolReceipt(rawEvent, process.env);
     const origin = apiBase ?? recordedApiBaseByCallId.get(toolCallId) ?? currentApiBase;
-    if (toolCallId !== '') {
-      recordedApiBaseByCallId.set(toolCallId, origin);
+    if (origin === undefined || changes.length === 0) {
+      recordedApiBaseByCallId.delete(toolCallId);
+      scheduleIfSwitched(syncApiBase(manager, false));
+      return;
     }
-    const anchorId = changes.length > 0 ? findAnchorEntryId(index(manager), toolCallId, callId) : undefined;
+    if (toolCallId !== '') {
+      recordCallScope(toolCallId, origin);
+    }
+    const anchorId = findAnchorEntryId(index(manager), toolCallId, callId);
     // Bash lacks receipt details and nested results never enter the transcript.
     // Tag them before a URL switch can replay an already-appended result.
-    if (anchorId !== undefined && (rawEvent.toolName === 'bash' || isNested)) {
+    if (anchorId !== undefined && (rawEvent['toolName'] === 'bash' || isNested)) {
       persistMutationScope(anchorId, toolCallId, isNested, origin, changes);
     }
     const switched = syncApiBase(manager, false);
@@ -1164,10 +753,13 @@ export function registerRecovery(pi, transports) {
   }
   pi.on('session_shutdown', async () => {
     controller?.abort();
+    controller = undefined;
     unsubscribeRecovery?.();
     unsubscribeRecovery = undefined;
     sessionId = undefined;
     sessionManager = undefined;
+    indexedLeaf = undefined;
+    positions.clear();
     active.clear();
     candidates.clear();
     recordedApiBaseByCallId.clear();
@@ -1177,24 +769,30 @@ export function registerRecovery(pi, transports) {
     }
   });
   pi.on('tool_call', (rawEvent, ctx) => {
-    if (!isCurrentSession(ctx.sessionManager) || !isRecord(rawEvent) || (rawEvent.toolName !== 'bash' && rawEvent.toolName !== 'gr8r')) {
+    if (!isCurrentSession(ctx.sessionManager) || !isRecoveryToolEvent(rawEvent)) {
       return;
     }
     const toolCallId = optStr(rawEvent, 'toolCallId');
     if (toolCallId === undefined || toolCallId === '') {
       return;
     }
-    const input = isRecord(rawEvent.input) ? rawEvent.input : undefined;
-    const command = rawEvent.toolName === 'bash' ? commandArgs(input?.command) : undefined;
+    const input = isRecord(rawEvent['input']) ? rawEvent['input'] : undefined;
+    const command = rawEvent.toolName === 'bash' ? commandArgs(input?.['command'], process.env) : undefined;
+    if (rawEvent.toolName === 'bash' && command === undefined) {
+      return;
+    }
     const startApiBase = command?.apiBase ?? safeResolveEffectiveApiBase();
-    recordedApiBaseByCallId.set(toolCallId, startApiBase);
+    if (startApiBase === undefined) {
+      return;
+    }
+    recordCallScope(toolCallId, startApiBase);
     if (command && typeof pi.appendEntry === 'function') {
       // Tag the origin workspace as an ancestor before toolResult is appended to any branch.
       pi.appendEntry(mutationEntry, { toolCallId, apiBase: startApiBase });
     }
   });
   pi.on('tool_result', (rawEvent, ctx) => {
-    if (!isCurrentSession(ctx.sessionManager) || !isRecord(rawEvent) || (rawEvent.toolName !== 'bash' && rawEvent.toolName !== 'gr8r')) {
+    if (!isCurrentSession(ctx.sessionManager) || !isRecoveryToolEvent(rawEvent)) {
       return;
     }
     handleToolResult(rawEvent, ctx.sessionManager);

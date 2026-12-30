@@ -4,6 +4,7 @@ import {
   allow,
   BACKGROUND_CONTEXT,
   bool,
+  checkValue,
   constant,
   defineFacet,
   deny,
@@ -41,7 +42,7 @@ import {
 } from '@earendil-works/pi-roam/v1/server';
 import { Secrets, MAX_SECRET_VALUE_BYTES, valueUnavailable, withSecret } from '@earendil-works/pi-roam/v1/server/secrets';
 import { parseApiBase, DEFAULT_TIMEOUT_MS } from '../cli/client-helpers.js';
-import { asRecord, errorCode, isRecord, optStr, parseJson } from '../cli/json.js';
+import { errorCode, isRecord, optStr, parseJson } from '../cli/json.js';
 import { settingsMessages } from './messages.ts';
 import { contributeSkills } from './own.ts';
 import { gr8rPlugin } from './plugin.ts';
@@ -85,6 +86,13 @@ const SettingsStore = gr8rPlugin.local('configuration', {
   },
 });
 const written: Applied = { kind: 'written' };
+const MAX_PROXY_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+class ProxyResponseTooLargeError extends Error {
+  constructor() {
+    super('The Gr8r server response exceeded the maximum allowed size.');
+  }
+}
 
 function policyUrl(value: JsonValue | undefined): string | null | undefined {
   return value === null || (typeof value === 'string' && parseApiBase(value) !== undefined) ? value : undefined;
@@ -186,21 +194,38 @@ function patchedSettings(saved: Stored, patch: SettingsPatch, file: SettingsPatc
 }
 
 function fallbackConfigPath(home: string): string {
-  const configuredPath = process.env.GR8R_CONFIG ?? '';
-  const configHome = process.env.XDG_CONFIG_HOME ?? '';
+  const configuredPath = process.env['GR8R_CONFIG'] ?? '';
+  const configHome = process.env['XDG_CONFIG_HOME'] ?? '';
   return configuredPath === '' ? join(configHome === '' ? join(home, '.config') : configHome, 'gr8r', 'config.json') : configuredPath;
 }
 
-function configuredApiBase(url: string | null, home: string): string | undefined {
-  let target = url ?? process.env.GR8R_URL;
-  if (target === undefined || target === '') {
-    try {
-      target = optStr(asRecord(parseJson(readFileSync(fallbackConfigPath(home), 'utf8'))), 'url');
-    } catch (error) {
-      if (errorCode(error) !== 'ENOENT') {
-        throw invalid('args', 'Could not read the Gr8r server URL. Set it in Roam Global Settings.');
-      }
+function readFallbackConfig(home: string): Record<string, unknown> | undefined {
+  let raw: string;
+  try {
+    raw = readFileSync(fallbackConfigPath(home), 'utf8');
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') {
+      return undefined;
     }
+    throw invalid('args', 'Could not read the Gr8r server URL. Set it in Roam Global Settings.');
+  }
+  let parsed: unknown;
+  try {
+    parsed = parseJson(raw);
+  } catch {
+    throw invalid('args', 'Could not read the Gr8r server URL. Set it in Roam Global Settings.');
+  }
+  if (!isRecord(parsed)) {
+    throw invalid('args', 'Could not read the Gr8r server URL. Set it in Roam Global Settings.');
+  }
+  return parsed;
+}
+
+function configuredApiBase(url: string | null, home: string): string | undefined {
+  let target = url ?? process.env['GR8R_URL'];
+  if (target === undefined || target === '') {
+    const config = readFallbackConfig(home);
+    target = config === undefined ? undefined : optStr(config, 'url');
   }
   return target === undefined ? undefined : parseApiBase(target);
 }
@@ -239,7 +264,7 @@ function safeResponse(text: string, token: string, config: boolean): string {
   }
   if (config && isRecord(decoded)) {
     // The Gr8r /config response may include a bootstrap token. Only capabilities are needed here.
-    return JSON.stringify({ idempotencyKeys: decoded.idempotencyKeys === true, idempotencyReplayOnly: decoded.idempotencyReplayOnly === true });
+    return JSON.stringify({ idempotencyKeys: decoded['idempotencyKeys'] === true, idempotencyReplayOnly: decoded['idempotencyReplayOnly'] === true });
   }
   const serializedToken = JSON.stringify(token).slice(1, -1);
   return text.includes(token) || (decoded !== undefined && JSON.stringify(decoded).includes(serializedToken)) ? '' : text;
@@ -259,17 +284,52 @@ function changedTokenOrigin() {
 }
 
 function requestTarget(apiBase: string, path: string) {
+  if (!path.startsWith('/') || path.includes('\\') || /%(?:2f|5c)/iu.test(path)) {
+    throw invalid('args', 'Invalid Gr8r API path.');
+  }
   const base = new URL(apiBase);
   const target = new URL(apiBase + path);
-  if (!path.startsWith('/') || target.origin !== base.origin || !target.pathname.startsWith(`${base.pathname}/`) || target.hash !== '') {
+  if (target.origin !== base.origin || !target.pathname.startsWith(`${base.pathname}/`) || target.hash !== '') {
     throw invalid('args', 'Invalid Gr8r API path.');
   }
   try {
-    const route = posix.normalize(decodeURIComponent(target.pathname.slice(base.pathname.length)));
+    const relativePath = target.pathname.slice(base.pathname.length);
+    for (const segment of relativePath.split('/')) {
+      const decoded = decodeURIComponent(segment);
+      if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+        throw invalid('args', 'Invalid Gr8r API path.');
+      }
+    }
+    const route = posix.normalize(decodeURIComponent(relativePath));
     return { target, config: route === '/config' || route === '/config/' };
-  } catch {
+  } catch (error) {
+    if (isChordError(error, 'invalid')) {
+      throw error;
+    }
     throw invalid('args', 'Invalid Gr8r API path.');
   }
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  const contentLength = response.headers.get('content-length');
+  if (contentLength !== null && /^\d+$/u.test(contentLength.trim()) && Number(contentLength.trim()) > maxBytes) {
+    await response.body?.cancel();
+    throw new ProxyResponseTooLargeError();
+  }
+  if (response.body === null) {
+    return '';
+  }
+  let total = 0;
+  const limiter = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        throw new ProxyResponseTooLargeError();
+      }
+      controller.enqueue(chunk);
+    },
+  });
+  return new Response(response.body.pipeThrough(limiter)).text();
 }
 
 export default defineFacet((host, facet) => {
@@ -285,7 +345,10 @@ export default defineFacet((host, facet) => {
         await cleanUpSupersededTokens(async () => {
           // A stored token can be inactive without being superseded.
           for await (const key of configurations.keys(ctx)) {
-            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Every write keys this document by a ThingId.
+            if (checkValue(ThingId, key) !== undefined) {
+              continue;
+            }
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- checkValue(ThingId, key) === undefined establishes the ThingId brand.
             const thing = key as ThingId;
             const saved = await configurations.get(thing, ctx);
             if (saved !== undefined) {
@@ -299,7 +362,7 @@ export default defineFacet((host, facet) => {
             fallbackTokenOrigin.set(vaultTarget(null, runtime.value.home)?.origin ?? null);
           }
         };
-        const path = (process.env.GR8R_URL ?? '') === '' ? fallbackConfigPath(runtime.value.home) : undefined;
+        const path = (process.env['GR8R_URL'] ?? '') === '' ? fallbackConfigPath(runtime.value.home) : undefined;
         if (path !== undefined) {
           // Observe the path even if the file has not been created or is replaced by a rename.
           watchFile(path, { interval: 250, persistent: false }, refresh);
@@ -574,7 +637,7 @@ export default defineFacet((host, facet) => {
                 return {
                   status: response.status,
                   contentType: contentType?.includes(token) === true ? null : contentType,
-                  text: safeResponse(await response.text(), token, config),
+                  text: safeResponse(await readBoundedText(response, MAX_PROXY_RESPONSE_BYTES), token, config),
                 };
               },
               ctx,
@@ -598,6 +661,9 @@ export default defineFacet((host, facet) => {
             ctx.abortSignal?.throwIfAborted();
             if (timeout.aborted) {
               throw new DOMException('The Gr8r server request timed out.', 'TimeoutError');
+            }
+            if (error instanceof ProxyResponseTooLargeError) {
+              throw error;
             }
             // oxlint-disable-next-line eslint/preserve-caught-error -- The original error may include credentials.
             throw new Error('Could not reach the Gr8r server.');

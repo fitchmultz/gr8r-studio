@@ -83,6 +83,12 @@ export function watchPopoverViewport(viewport, { place, close }) {
   let lastWidth = viewport.innerWidth;
   let disposed = false;
   const visual = viewport.visualViewport;
+  const onPlace = () => {
+    if (disposed) {
+      return;
+    }
+    place();
+  };
   const onResize = () => {
     if (disposed) {
       return;
@@ -96,15 +102,15 @@ export function watchPopoverViewport(viewport, { place, close }) {
     }
   };
   viewport.addEventListener('resize', onResize);
-  visual?.addEventListener('resize', place);
-  visual?.addEventListener('scroll', place);
+  visual?.addEventListener('resize', onPlace);
+  visual?.addEventListener('scroll', onPlace);
   return () => {
     if (disposed) {
       return;
     }
     disposed = true;
     viewport.removeEventListener?.('resize', onResize);
-    visual?.removeEventListener?.('resize', place);
-    visual?.removeEventListener?.('scroll', place);
+    visual?.removeEventListener?.('resize', onPlace);
+    visual?.removeEventListener?.('scroll', onPlace);
   };
 }

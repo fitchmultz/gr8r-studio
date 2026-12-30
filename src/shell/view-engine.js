@@ -1,6 +1,6 @@
 /* ---------- filter engine ---------- */
 import { DAY, TODAY, dOff, diffD, esc, parse } from '../core/utils.js';
-import { sortTasksBy } from '../core/domain.js';
+import { sortTasksBy } from '../core/domain/query.js';
 import { ic } from '../core/icons.js';
 import { PRIOS, STATUSES, VIEW_GROUP_LABELS, VIEW_SORT_LABELS, isClosedStatus } from '../core/constants.js';
 import { D, S, canSee, isOver, labelsList, pColor, visibleProjects } from '../core/store.js';
@@ -123,9 +123,11 @@ export function groupTasks(ts, g) {
       { key: 'week', name: 'Next 7 days', noAdd: true },
       { key: 'later', name: 'Later', noAdd: true },
       { key: 'nodate', name: 'No due date' },
+      { key: 'closed', name: 'Completed', noAdd: true },
     ].map(x => ({ ...x, html: ic('calendar', 14) }));
   const dueGroup = t => {
     if (!t.due) return 'nodate';
+    if (isClosedStatus(t.status)) return 'closed';
     const n = diffD(parse(t.due), TODAY);
     return n < 0 ? 'overdue' : n === 0 ? 'today' : n <= 7 ? 'week' : 'later';
   };

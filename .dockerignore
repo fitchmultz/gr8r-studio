@@ -11,3 +11,11 @@ docs
 .env*
 *.log
 README.md
+scripts/
+roam/
+cli/
+extensions/
+skills/
+tools/
+.fitchhub/
+*.tsbuildinfo

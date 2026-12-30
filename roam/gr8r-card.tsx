@@ -28,8 +28,11 @@ function usePreview(text: string, visible: boolean, open: boolean) {
     }
     const observer = new ResizeObserver(() => setWrapped(element.scrollHeight > element.clientHeight));
     observer.observe(element);
+    if (element.firstElementChild !== null) {
+      observer.observe(element.firstElementChild);
+    }
     return () => observer.disconnect();
-  }, [visible, open, preview, text]);
+  }, [visible, open, preview]);
   return { box, foldable: preview !== undefined || wrapped, code: open ? text : (preview ?? text) };
 }
 
@@ -41,13 +44,13 @@ function Section({ name, text, previewOnly = false }: SectionProps) {
   const output = name === 'output' || name === 'error';
   const labelText = previewOnly ? t('previewSection', t(name)) : t(name);
   return (
-    <section className={styles.section} data-gr8r-section={name} data-gr8r-preview={previewOnly ? '' : undefined} aria-label={labelText}>
-      <Stack direction="row" align="center" gap="auto" className={styles.head}>
+    <section className={styles['section']} data-gr8r-section={name} data-gr8r-preview={previewOnly ? '' : undefined} aria-label={labelText}>
+      <Stack direction="row" align="center" gap="auto" className={styles['head']}>
         {output ? (
-          <Text className={styles.label}>{labelText}</Text>
+          <Text className={styles['label']}>{labelText}</Text>
         ) : (
           <Button
-            className={styles.disclosure}
+            className={styles['disclosure']}
             hierarchy="tertiary"
             density="compact"
             iconEnd={visible ? <ExpandLessIcon /> : <ExpandMoreIcon />}
@@ -57,16 +60,16 @@ function Section({ name, text, previewOnly = false }: SectionProps) {
             {labelText}
           </Button>
         )}
-        <CopyButton className={styles.copy} value={text} aria-label={t('copy', labelText)} density="compact" />
+        <CopyButton className={styles['copy']} value={text} aria-label={t('copy', labelText)} density="compact" />
       </Stack>
-      <div ref={box} hidden={!visible} className={styles.box} data-gr8r-cut={foldable && !open ? '' : undefined} data-gr8r-open={open}>
-        <CodeSnippet className={styles.snippet} data-gr8r-output={output ? '' : undefined}>
+      <div ref={box} hidden={!visible} className={styles['box']} data-gr8r-cut={foldable && !open ? '' : undefined} data-gr8r-open={open}>
+        <CodeSnippet className={styles['snippet']} data-gr8r-output={output ? '' : undefined}>
           <CodeText code={code} language={undefined} />
         </CodeSnippet>
       </div>
       {!visible || !foldable ? null : (
         <Button
-          className={styles.toggle}
+          className={styles['toggle']}
           hierarchy="tertiary"
           density="compact"
           iconEnd={open ? <ExpandLessIcon /> : <ExpandMoreIcon />}
@@ -92,7 +95,7 @@ function Gr8rCard({ call }: { readonly call: ToolCall | NestedCall }) {
     <Stack
       align="stretch"
       gap="small"
-      className={styles.card}
+      className={styles['card']}
       data-gr8r-card=""
       data-gr8r-action={data.action}
       data-gr8r-uncertain={data.uncertain ? '' : undefined}
@@ -102,7 +105,7 @@ function Gr8rCard({ call }: { readonly call: ToolCall | NestedCall }) {
           <Chip.Label>{t('actionTitle', data.action)}</Chip.Label>
         </Chip.Root>
         {data.targets.map(target => (
-          <Chip.Root className={styles.target} density="compact" variant="soft" key={target}>
+          <Chip.Root className={styles['target']} density="compact" variant="soft" key={target}>
             <Chip.Label>{target}</Chip.Label>
           </Chip.Root>
         ))}
@@ -112,7 +115,7 @@ function Gr8rCard({ call }: { readonly call: ToolCall | NestedCall }) {
           </Chip.Root>
         )}
         {data.filters === undefined ? null : (
-          <Chip.Root className={styles.filter} density="compact" variant="soft" data-gr8r-filters="">
+          <Chip.Root className={styles['filter']} density="compact" variant="soft" data-gr8r-filters="">
             <Chip.Label>{t.render(data.filters)}</Chip.Label>
           </Chip.Root>
         )}
@@ -122,19 +125,19 @@ function Gr8rCard({ call }: { readonly call: ToolCall | NestedCall }) {
           </Chip.Root>
         ) : null}
       </Stack>
-      {isRunningCall(call.status, data.output) ? <Text className={styles.muted}>{t('runningStatus')}</Text> : null}
+      {isRunningCall(call.status, data.output) ? <Text className={styles['muted']}>{t('runningStatus')}</Text> : null}
       {data.uncertain ? (
         <Notice.Root semantic="warning" live={false} defaultOpen>
           <Notice.Icon />
           <Notice.Title>{t('verify')}</Notice.Title>
-          {data.apiBase === '' ? null : <Notice.Detail className={styles.workspace}>{t('originalWorkspace', data.apiBase)}</Notice.Detail>}
+          {data.apiBase === '' ? null : <Notice.Detail className={styles['workspace']}>{t('originalWorkspace', data.apiBase)}</Notice.Detail>}
         </Notice.Root>
       ) : null}
       {data.sections.map(section => (
         <Section key={section.key} name={section.key} text={section.text} previewOnly={section.preview} />
       ))}
       {data.output === '' ? null : <Section name={data.error ? 'error' : 'output'} text={data.output} />}
-      {data.outputNotKept ? <Text className={styles.muted}>{t('outputNotKept')}</Text> : null}
+      {data.outputNotKept ? <Text className={styles['muted']}>{t('outputNotKept')}</Text> : null}
     </Stack>
   );
 }

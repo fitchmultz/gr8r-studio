@@ -22,11 +22,12 @@ function clearDropMarks() {
 }
 function between(prev, next, dir) {
   if (prev && next) return (prev.order + next.order) / 2;
-  return prev ? prev.order + dir : next.order - dir;
+  return prev ? prev.order + dir : next ? next.order - dir : 0;
 }
 function moveCard(d, target) {
   const t = task(d.id);
   const { key, dropCol: status } = target.dataset;
+  if (!t || !Object.hasOwn(ST, status)) return;
   const moved = t.status !== status;
   const patch = moved ? { status } : {};
   if (manualColumn(key, status)) {
@@ -45,6 +46,7 @@ document.addEventListener('dragstart', e => {
   const el = card || row || cal;
   if (!el) return;
   const source = row ? row.closest('.trow') : el;
+  if (!source || !e.dataTransfer) return;
   DRAG = { source, type: card ? 'card' : row ? 'row' : 'cal', id: source.dataset.id };
   e.dataTransfer.effectAllowed = 'move';
   try {
@@ -80,7 +82,7 @@ document.addEventListener('dragover', e => {
   if (DRAG.type === 'card') {
     const col = e.target.closest('[data-drop-col]');
     const body = col?.querySelector('[data-col-body]');
-    if (!body || !DRAG.source.closest('.board')?.contains(col)) return clearTarget();
+    if (!col || !body || !DRAG.source.closest('.board')?.contains(col)) return clearTarget();
     const manual = manualColumn(col.dataset.key, col.dataset.dropCol);
     if (!manual && col.contains(DRAG.source)) return clearTarget();
     e.preventDefault();
@@ -148,6 +150,7 @@ document.addEventListener('drop', e => {
     moveCard(d, target);
   } else if (d.type === 'row') {
     const t = task(d.id);
+    if (!t) return;
     const { lkey, group, taskRow } = target.dataset;
     const v = viewOf(lkey);
     const dir = v.sort.f === 'manual' ? v.sort.dir : 1;
@@ -178,7 +181,7 @@ document.addEventListener('drop', e => {
   } else if (d.type === 'cal') {
     const day = target.dataset.dropDay;
     const t = task(d.id);
-    if (t.due === day) return;
+    if (!t || !day || t.due === day) return;
     const len = t.start && t.due ? diffD(parse(t.due), parse(t.start)) : null;
     fxSet({ moved: t.id });
     updateTask(t.id, { due: day, ...(len != null ? { start: iso(addD(parse(day), -len)) } : {}) });
@@ -196,20 +199,32 @@ document.addEventListener('pointerdown', e => {
     const c = rz.dataset.rsz,
       key = rz.dataset.key,
       v = viewOf(key);
-    const col = $(`col[data-col="${c}"]`);
     const tbl = rz.closest('table');
+    const col = tbl?.querySelector(`col[data-col="${c}"]`);
+    if (!col || !tbl) return;
     const w0 = col.getBoundingClientRect().width || parseFloat(col.style.width);
     const tw0 = tbl.getBoundingClientRect().width;
+    const colWidth = col.style.width;
+    const tableWidth = tbl.style.width;
     const x0 = e.clientX;
     rz.classList.add('on');
     const mv = ev => {
+      if (ev.pointerId !== e.pointerId) return;
       const w = Math.max(64, w0 + ev.clientX - x0);
       col.style.width = w + 'px';
       tbl.style.width = tw0 + w - w0 + 'px';
     };
     const up = ev => {
+      if (ev.pointerId !== e.pointerId) return;
       removeEventListener('pointermove', mv);
       removeEventListener('pointerup', up);
+      removeEventListener('pointercancel', up);
+      if (ev.type === 'pointercancel') {
+        rz.classList.remove('on');
+        col.style.width = colWidth;
+        tbl.style.width = tableWidth;
+        return;
+      }
       v.colW[c] = Math.max(64, Math.round(w0 + ev.clientX - x0));
       save();
       S.ui.justResized = true;
@@ -220,6 +235,7 @@ document.addEventListener('pointerdown', e => {
     };
     addEventListener('pointermove', mv);
     addEventListener('pointerup', up);
+    addEventListener('pointercancel', up);
     return;
   }
   const b = e.target.closest?.('[data-bar]');
@@ -229,6 +245,7 @@ document.addEventListener('pointerdown', e => {
   const dw = +b.dataset.dw;
   let moved = false;
   const mv = ev => {
+    if (ev.pointerId !== e.pointerId) return;
     const dx = ev.clientX - x0;
     if (Math.abs(dx) > 4) {
       moved = true;
@@ -237,16 +254,23 @@ document.addEventListener('pointerdown', e => {
     if (moved) b.style.left = l0 + Math.round(dx / dw) * dw + 'px';
   };
   const up = ev => {
+    if (ev.pointerId !== e.pointerId) return;
     removeEventListener('pointermove', mv);
     removeEventListener('pointerup', up);
+    removeEventListener('pointercancel', up);
     if (!moved) return;
+    if (ev.type === 'pointercancel') {
+      b.classList.remove('dragging');
+      b.style.left = l0 + 'px';
+      return;
+    }
     S.ui.suppressClick = true;
     setTimeout(() => {
       S.ui.suppressClick = false;
     }, 60);
     const days = Math.round((ev.clientX - x0) / dw);
     const t = task(b.dataset.bar);
-    if (!days) {
+    if (!days || !t) {
       render();
       return;
     }
@@ -258,4 +282,5 @@ document.addEventListener('pointerdown', e => {
   };
   addEventListener('pointermove', mv);
   addEventListener('pointerup', up);
+  addEventListener('pointercancel', up);
 });

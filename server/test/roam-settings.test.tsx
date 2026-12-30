@@ -36,13 +36,22 @@ for (const viewport of [DESKTOP, PHONE]) {
     await user.clear(timeout);
     await user.type(timeout, '0');
     await screen.findByText('Enter a positive whole number of milliseconds (up to 2,147,483,647).');
+    assert.equal(timeout.getAttribute('aria-invalid'), 'true');
     assert.ok(screen.getByLabelText('API token') === input, 'invalid timeout does not remount the password field');
     assert.equal(input.value, 'original-vault-token');
     assert.equal(input.disabled, false);
     const save = screen.getByRole('button', { name: 'Save settings and token' });
     assert.ok(save instanceof HTMLButtonElement && save.disabled);
+    for (const invalidTimeout of ['1e3', '0x10']) {
+      await user.clear(timeout);
+      await user.type(timeout, invalidTimeout);
+      await screen.findByText('Enter a positive whole number of milliseconds (up to 2,147,483,647).');
+      assert.equal(timeout.getAttribute('aria-invalid'), 'true');
+      assert.ok(save.disabled);
+    }
     await user.clear(timeout);
     await user.type(timeout, '2500');
+    assert.equal(timeout.getAttribute('aria-invalid'), null);
     await user.click(save);
     await screen.findByText('Configured', { exact: true });
     assert.equal(input.type, 'password');

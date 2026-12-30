@@ -35,7 +35,9 @@ await test('Roam facets and shared action modules have no runtime or loader depe
     'roam/card-data.ts',
     'roam/gr8r-card.tsx',
     'extensions/gr8r-schema.js',
+    'extensions/gr8r-action-args.js',
     'extensions/gr8r-action-core.js',
+    'extensions/gr8r-action-format.js',
     'extensions/gr8r-shared.js',
     'cli/client-helpers.js',
     'cli/task-format.js',
@@ -134,9 +136,9 @@ await test('Roam can distinguish a missing task from an unconfirmed write in a D
   await submission.wait(context);
   const result = await lastToolResult(root);
   assert.equal(result.isError, true);
-  assert.equal(result.details.httpStatus, 404);
-  assert.equal(result.details.apiBase, client.apiBase);
-  assert.equal(result.details.outcomeUnknown, undefined);
+  assert.equal(result.details['httpStatus'], 404);
+  assert.equal(result.details['apiBase'], client.apiBase);
+  assert.equal(result.details['outcomeUnknown'], undefined);
 });
 
 await test('a real Durable conversation manages tasks, claims, comments, subtasks, docs, and bounded pages', async t => {
@@ -148,26 +150,26 @@ await test('a real Durable conversation manages tasks, claims, comments, subtask
   assert.match((await run({ action: 'projects' })).text, /Project AA/u);
   const keys = ['AA-201'];
   const created = await run({ action: 'task_create', project: 'AA', title: 'First task', subtasks: ['Design', 'Build'] });
-  assert.deepEqual(created.details.keys, keys);
-  assert.equal(created.details.apiBase, client.apiBase);
+  assert.deepEqual(created.details['keys'], keys);
+  assert.equal(created.details['apiBase'], client.apiBase);
   await run({ action: 'task_create', project: 'AA', title: 'Second task' });
   const first = await run({ action: 'tasks', project: 'AA', limit: 1 });
-  assert.equal(first.details.count, 2);
-  assert.deepEqual(first.details.page, { offset: 0, shownLines: 1, totalLines: 2 });
-  assert.equal(first.details.nextOffset, 1);
-  assert.equal(first.details.truncated, true);
+  assert.equal(first.details['count'], 2);
+  assert.deepEqual(first.details['page'], { offset: 0, shownLines: 1, totalLines: 2 });
+  assert.equal(first.details['nextOffset'], 1);
+  assert.equal(first.details['truncated'], true);
   assert.match(first.text, /Continue with gr8r\(.*"offset":1/u);
   const last = await run({ action: 'tasks', project: 'AA', offset: 1, limit: 1 });
   assert.match(last.text, /Second task/u);
-  assert.deepEqual(last.details.page, { offset: 1, shownLines: 1, totalLines: 2 });
-  assert.equal(last.details.nextOffset, undefined);
-  assert.equal(last.details.truncated, undefined);
+  assert.deepEqual(last.details['page'], { offset: 1, shownLines: 1, totalLines: 2 });
+  assert.equal(last.details['nextOffset'], undefined);
+  assert.equal(last.details['truncated'], undefined);
   assert.match((await run({ action: 'search', query: 'First task' })).text, /Task AA-201/u);
   await run({ action: 'task_claim', keys, ttlMs: 60000 });
   const session = await harness.snapshot(ProviderDoc, root.id, context);
   assert.ok(session?.sessionId !== undefined);
   const claimed = rec(await client.request('GET', '/tasks/AA-201'), 'task');
-  assert.equal(claimed.claimedSessionId, session.sessionId);
+  assert.equal(claimed['claimedSessionId'], session.sessionId);
   assert.match(str(claimed, 'claimedBy'), /^pi:/u);
   await run({ action: 'task_release', keys, status: 'todo' });
   assert.doesNotMatch(await prompt(harness, root), /AA-201/u);
@@ -180,12 +182,12 @@ await test('a real Durable conversation manages tasks, claims, comments, subtask
   assert.match((await run({ action: 'subtask_done', keys, targets: ['1'] })).text, /1\/2 done/u);
   assert.match((await run({ action: 'subtask_done', keys, all: true })).text, /2\/2 done/u);
   const batch = ['AA-201', 'AA-202'];
-  assert.deepEqual((await run({ action: 'task_update', keys: batch, priority: 'high' })).details.keys, batch);
+  assert.deepEqual((await run({ action: 'task_update', keys: batch, priority: 'high' })).details['keys'], batch);
   assert.match((await run({ action: 'task_done', keys })).text, /AA-201 \[done\]/u);
   assert.match((await run({ action: 'task_cancel', keys: ['AA-202'] })).text, /AA-202 \[canceled\]/u);
   const doc = await run({ action: 'doc_upsert', project: 'AA', title: 'Guide', body: 'Draft' });
   const edited = await run({ action: 'doc_upsert', project: 'AA', doc: 'guide', body: '🌲'.repeat(16000) + 'end' });
-  assert.deepEqual(edited.details.keys, doc.details.keys);
+  assert.deepEqual(edited.details['keys'], doc.details['keys']);
   const view = await run({ action: 'doc_view', project: 'AA', doc: 'guide' });
   assert.ok(Buffer.byteLength(view.text) < 48 * 1024);
   assert.match(view.text, /Continue with gr8r\(.*"offset":1/u);
@@ -233,7 +235,7 @@ await test('an oversized first row advances the page without splitting a UTF-8 c
   assert.ok(first.text.isWellFormed());
   assert.ok(Buffer.byteLength(first.text) < 48 * 1024);
   assert.match(first.text, /🌲… \[truncated\]\n\[Continue with gr8r\(.*"offset":1/u);
-  assert.deepEqual(first.details.keys, ['AA-201']);
+  assert.deepEqual(first.details['keys'], ['AA-201']);
   assert.match((await fixture.call(root, { action: 'tasks', offset: 1 })).text, /Second/u);
 });
 
@@ -324,7 +326,7 @@ async function restart(fixture, phase, beforeResume) {
   /** @param {string} pathname @param {Response} response @param {Parameters<typeof fetch>[1]} init */
   const handleWriteResponse = async (pathname, response, init) => {
     const task = rec(asRecord(parseJson(await response.clone().text())), 'task');
-    pushWrite(pathname, new Headers(init?.headers), response.status, task.key, response.headers.get('x-idempotent-replay'), init?.body);
+    pushWrite(pathname, new Headers(init?.headers), response.status, task['key'], response.headers.get('x-idempotent-replay'), init?.body);
     if (recovering) {
       return;
     }
@@ -445,14 +447,14 @@ await test('an interrupted keyed write recovers the original server receipt and 
   assert.equal(writes[0].pathname, '/api/tasks');
   assert.equal(writes[1]?.pathname, '/api/idempotency/replay');
   assert.equal(writes[1].key, writes[0].key);
-  assert.equal(writes[1].payload?.method, 'POST');
-  assert.equal(writes[1].payload.path, '/api/tasks');
+  assert.equal(writes[1].payload?.['method'], 'POST');
+  assert.equal(writes[1].payload['path'], '/api/tasks');
   assert.equal(writes[1].replay, 'true');
   assert.equal(writes[0].task, 'AA-201');
-  assert.deepEqual(result.details.keys, [writes[0].task]);
+  assert.deepEqual(result.details['keys'], [writes[0].task]);
   assert.match(await prompt(harness, root), /AA-201.*Exactly once/u);
   assert.deepEqual(
-    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task.key),
+    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task['key']),
     ['AA-201'],
   );
 });
@@ -461,7 +463,7 @@ await test('a failed recovery probe preserves the transport error and never repe
   const { result, writes, hasReceipt } = await restart(await workspace(t), 'probe-failure');
   assert.equal(writes.length, 1);
   assert.equal(hasReceipt, false);
-  assert.equal(result.details.status, 'uncertain');
+  assert.equal(result.details['status'], 'uncertain');
   assert.match(result.text, /Connection lost during recovery probe/u);
 });
 
@@ -529,10 +531,10 @@ await test('a lost subtask response preserves only the confirmed prefix in the r
   const result = await lastToolResult(root);
   assert.equal(writes, 2);
   assert.equal(result.isError, true);
-  assert.equal(result.details.status, 'uncertain');
-  assert.equal(result.details.outcomeUnknown, true);
-  assert.deepEqual(result.details.keys, ['AA-201']);
-  assert.equal(result.details.count, 1);
+  assert.equal(result.details['status'], 'uncertain');
+  assert.equal(result.details['outcomeUnknown'], true);
+  assert.deepEqual(result.details['keys'], ['AA-201']);
+  assert.equal(result.details['count'], 1);
   assert.match(result.text, /1 subtask already completed on AA-201/u);
   assert.match(result.text, /Lost second confirmation/u);
   assert.match(await prompt(harness, root), /AA-201.*Release/u);
@@ -544,9 +546,9 @@ for (const mode of /** @type {const} */ (['legacy', 'upgraded', 'downgraded', 'k
     const { result, writes, hasReceipt } = await restart(fixture, mode);
     assert.equal(writes.length, 1);
     assert.equal(result.isError, true);
-    assert.equal(result.details.status, 'uncertain');
-    assert.equal(result.details.outcomeUnknown, true);
-    assert.equal(result.details.idempotencyKey, writes[0]?.key);
+    assert.equal(result.details['status'], 'uncertain');
+    assert.equal(result.details['outcomeUnknown'], true);
+    assert.equal(result.details['idempotencyKey'], writes[0]?.key);
     assert.equal(hasReceipt, false);
     assert.ok(result.text.includes(`Inspect ${fixture.client.apiBase}`));
     assert.match(result.text, /outcome is uncertain.*gr8r action "search" or "tasks" before retrying/u);
@@ -556,11 +558,11 @@ for (const mode of /** @type {const} */ (['legacy', 'upgraded', 'downgraded', 'k
 await test('a lost first response leaves the write recoverable until the tool settles', async t => {
   const { result, results, writes, hasReceipt } = await restart(await workspace(t), 'dropped');
   assert.equal(results[0]?.isError, true);
-  assert.equal(asRecord(results[0].details).status, 'uncertain');
+  assert.equal(asRecord(results[0].details)['status'], 'uncertain');
   assert.equal(writes.length, 2);
   assert.equal(writes[1]?.replay, 'true');
   assert.equal(result.isError, false);
-  assert.deepEqual(result.details.keys, ['AA-201']);
+  assert.deepEqual(result.details['keys'], ['AA-201']);
   assert.equal(hasReceipt, true);
 });
 
@@ -572,7 +574,7 @@ await test('changing GR8R_AGENT prevents replaying an interrupted write under a 
   assert.equal(writes.length, 1);
   assert.equal(recoveryRequests, 0);
   assert.equal(result.isError, true);
-  assert.equal(result.details.status, 'uncertain');
+  assert.equal(result.details['status'], 'uncertain');
   assert.equal(hasReceipt, false);
 });
 
@@ -585,8 +587,8 @@ await test('rejected recovery credentials cannot turn a committed write into a n
   assert.equal(writes[0]?.task, 'AA-201');
   assert.equal(result.isError, true);
   assert.doesNotMatch(result.text, /No changes made/u);
-  assert.equal(result.details.status, 'uncertain');
-  assert.equal(result.details.apiBase, fixture.client.apiBase);
+  assert.equal(result.details['status'], 'uncertain');
+  assert.equal(result.details['apiBase'], fixture.client.apiBase);
   assert.ok(result.text.includes(`Inspect ${fixture.client.apiBase}`));
   assert.equal(hasReceipt, false);
 });
@@ -604,9 +606,9 @@ await test('an interrupted keyed write still recovers via replay-only after mult
   assert.equal(writes[1].replay, 'true');
   assert.equal(result.isError, false, result.text);
   assert.equal(hasReceipt, true);
-  assert.deepEqual(result.details.keys, ['AA-201']);
+  assert.deepEqual(result.details['keys'], ['AA-201']);
   assert.deepEqual(
-    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task.key),
+    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task['key']),
     ['AA-201'],
   );
 });
@@ -628,13 +630,13 @@ await test('an interrupted write fails closed without duplicating when replay-on
   assert.equal(evicted.writes[1].status, 404);
   assert.equal(evicted.writes[1].replay, null);
   assert.equal(evicted.result.isError, true);
-  assert.equal(evicted.result.details.status, 'uncertain');
-  assert.equal(evicted.result.details.outcomeUnknown, true);
+  assert.equal(evicted.result.details['status'], 'uncertain');
+  assert.equal(evicted.result.details['outcomeUnknown'], true);
   assert.equal(evicted.hasReceipt, false);
   assert.match(evicted.result.text, /no stored receipt/iu);
   assert.ok(evicted.result.text.includes(`Inspect ${evictedFixture.client.apiBase}`));
   assert.deepEqual(
-    recs(await evictedFixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task.key),
+    recs(await evictedFixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task['key']),
     ['AA-201'],
   );
 
@@ -648,8 +650,8 @@ await test('an interrupted write fails closed without duplicating when replay-on
   assert.equal(neverReached.writes[1].status, 404);
   assert.equal(neverReached.writes[1].replay, null);
   assert.equal(neverReached.result.isError, true);
-  assert.equal(neverReached.result.details.status, 'uncertain');
-  assert.equal(neverReached.result.details.outcomeUnknown, true);
+  assert.equal(neverReached.result.details['status'], 'uncertain');
+  assert.equal(neverReached.result.details['outcomeUnknown'], true);
   assert.equal(neverReached.hasReceipt, false);
   assert.match(neverReached.result.text, /no stored receipt/iu);
   assert.deepEqual(recs(await neverReachedFixture.client.request('GET', '/tasks?project=AA'), 'tasks'), []);
@@ -725,8 +727,8 @@ await test('after an endpoint change, interrupted writes direct verification to 
   assert.equal(writes.length, 1);
   assert.equal(recoveryRequests, 0);
   assert.equal(result.isError, true);
-  assert.equal(result.details.status, 'uncertain');
-  assert.equal(result.details.apiBase, alpha.client.apiBase);
+  assert.equal(result.details['status'], 'uncertain');
+  assert.equal(result.details['apiBase'], alpha.client.apiBase);
   assert.ok(result.text.includes(`changed from ${alpha.client.apiBase} to ${beta.client.apiBase}`));
   assert.ok(result.text.includes(`Inspect ${alpha.client.apiBase}`));
 });
@@ -739,9 +741,9 @@ await test('an invalid endpoint on resume preserves the uncertain write warning 
   assert.equal(writes.length, 1);
   assert.equal(recoveryRequests, 0);
   assert.equal(result.isError, true);
-  assert.equal(result.details.status, 'uncertain');
-  assert.equal(result.details.apiBase, fixture.client.apiBase);
-  assert.equal(result.details.idempotencyKey, writes[0]?.key);
+  assert.equal(result.details['status'], 'uncertain');
+  assert.equal(result.details['apiBase'], fixture.client.apiBase);
+  assert.equal(result.details['idempotencyKey'], writes[0]?.key);
   assert.match(result.text, /configuration is invalid.*GR8R_URL/u);
   assert.ok(result.text.includes(`Restore or use ${fixture.client.apiBase}`));
   assert.match(result.text, /verify state there.*before retrying/u);
@@ -839,7 +841,7 @@ await test('worker config fills missing URL and token independently without send
     context,
   );
   assert.equal(tokenOverride.apiBase, fixture.options.url + '/api');
-  assert.ok(Array.isArray((await tokenOverride.request('GET', '/projects')).projects));
+  assert.ok(Array.isArray((await tokenOverride.request('GET', '/projects'))['projects']));
 
   // A token without a URL in either source still must not be sent to DEFAULT_URL.
   const missingConfig = new NodeExecutionEnv({ cwd: fixture.directory });
@@ -990,6 +992,18 @@ await test('only a missing worker config falls back to the default server', asyn
   await assert.rejects(FetchGr8rClient.create(options, executionEnv, context), /Invalid JSON in Gr8r config at \/config\/gr8r.json/u);
 });
 
+await test('Durable authorized requests negotiate the same JSON response as direct fetch', async () => {
+  const client = new FetchGr8rClient({
+    url: 'https://proxy.invalid',
+    env: {},
+    authorizedRequest: ({ headers }) => {
+      assert.equal(new Headers(headers).get('accept'), 'application/json');
+      return Promise.resolve({ status: 200, contentType: 'application/json', text: '{"ok":true}' });
+    },
+  });
+  assert.deepEqual(await client.request('GET', '/tasks'), { ok: true });
+});
+
 await test('a proxy refusal before dispatch is a definitive write failure', async () => {
   for (const code of ['invalid', 'forbidden']) {
     const refusal = Object.assign(new Error('The Gr8r server URL changed. Start a new request.'), { code });
@@ -1010,19 +1024,19 @@ await test('gr8r tool subject keeps partial and oversized arguments clean and bo
     throw new Error('gr8r tool subject is missing');
   }
   const partial = tool.subject({ action: 'doc_upsert', project: 'AA', title: 'Guide', body: 'x'.repeat(500) });
-  assert.equal(partial.action, 'doc_upsert');
-  assert.equal(partial.project, 'AA');
-  assert.equal(partial.title, 'Guide');
-  assert.ok(typeof partial.body === 'string' && partial.body.length < 500);
+  assert.equal(partial['action'], 'doc_upsert');
+  assert.equal(partial['project'], 'AA');
+  assert.equal(partial['title'], 'Guide');
+  assert.ok(typeof partial['body'] === 'string' && partial['body'].length < 500);
   assert.equal('query' in partial, false);
   assert.ok(JSON.stringify(partial).length < 1024);
   const keys = Array.from({ length: 12 }, (_, index) => `AA-${index + 1}`);
-  assert.deepEqual(tool.subject({ action: 'task_update', keys, priority: 'high' }).keys, keys);
+  assert.deepEqual(tool.subject({ action: 'task_update', keys, priority: 'high' })['keys'], keys);
   const largeBatch = keys.map(key => key + '1'.repeat(100));
   const oversized = tool.subject({ action: 'task_update', keys: largeBatch, description: 'b'.repeat(5000) });
   assert.ok(JSON.stringify(oversized).length <= 1024);
-  assert.equal(oversized.action, 'task_update');
-  assert.equal(oversized.keyCount, largeBatch.length);
+  assert.equal(oversized['action'], 'task_update');
+  assert.equal(oversized['keyCount'], largeBatch.length);
 });
 
 await test('durable replay envelopes use the canonical /api path under prefixed base URLs', async () => {
@@ -1040,8 +1054,8 @@ await test('durable replay envelopes use the canonical /api path under prefixed 
   await client.request('PATCH', '/tasks/AA-201', { title: 'Updated' }, undefined, { idempotencyKey: 'idem-prefix', replayOnly: true });
   assert.ok(captured);
   assert.equal(captured.url, 'https://host.example/gr8r/api/idempotency/replay');
-  assert.equal(captured.body.path, '/api/tasks/AA-201');
-  assert.equal(captured.body.method, 'PATCH');
+  assert.equal(captured.body['path'], '/api/tasks/AA-201');
+  assert.equal(captured.body['method'], 'PATCH');
 });
 
 await test('prompt sections follow config changes and rethrow aborts', async t => {
@@ -1069,6 +1083,43 @@ await test('prompt sections follow config changes and rethrow aborts', async t =
     },
     { name: 'AbortError' },
   );
+});
+
+await test('aborting one Durable request does not cancel a shared token bootstrap', { timeout: 2000 }, async () => {
+  /** @type {PromiseWithResolvers<Response>} */
+  const bootstrap = Promise.withResolvers();
+  let bootstrapCount = 0;
+  const client = new FetchGr8rClient({
+    url: 'https://example.invalid',
+    env: {},
+    fetch: async (input, init) => {
+      if (typeof input === 'string' && input.endsWith('/config')) {
+        bootstrapCount += 1;
+        const signal = init?.signal;
+        assert.ok(signal);
+        signal.throwIfAborted();
+        const abort = () => bootstrap.reject(new Error('Token bootstrap aborted'));
+        signal.addEventListener('abort', abort, { once: true });
+        try {
+          return await bootstrap.promise;
+        } finally {
+          signal.removeEventListener('abort', abort);
+        }
+      }
+      return Response.json({ authorization: new Headers(init?.headers).get('authorization') });
+    },
+  });
+  const caller = new AbortController();
+  const first = client.request('GET', '/tasks', undefined, caller.signal);
+  const second = client.request('GET', '/tasks');
+  const results = Promise.allSettled([first, second]);
+  const cancelled = assert.rejects(first, { name: 'AbortError' });
+  caller.abort();
+  await cancelled;
+  bootstrap.resolve(Response.json({ token: 'shared-token' }));
+  await results;
+  assert.deepEqual(await second, { authorization: 'Bearer shared-token' });
+  assert.equal(bootstrapCount, 1);
 });
 
 await test('failed token refresh retains the explicit token and original authorization response', async () => {
@@ -1238,11 +1289,11 @@ await test('a rolled-back keys-only server with the same valid token fails close
   assert.equal(recoveryReplayCalls, 1);
   assert.equal(recoveryTaskPostCalls, 0);
   assert.equal(result.isError, true);
-  assert.equal(result.details.status, 'uncertain');
-  assert.equal(result.details.outcomeUnknown, true);
+  assert.equal(result.details['status'], 'uncertain');
+  assert.equal(result.details['outcomeUnknown'], true);
   assert.equal(hasReceipt, false);
   assert.deepEqual(
-    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task.key),
+    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task['key']),
     ['AA-201'],
   );
 });
@@ -1337,11 +1388,11 @@ await test('a 401 token refresh never retries POST /api/idempotency/replay when 
   assert.equal(recoveryReplayCalls, 1);
   assert.equal(recoveryTaskPostCalls, 0);
   assert.equal(result.isError, true);
-  assert.equal(result.details.status, 'uncertain');
-  assert.equal(result.details.outcomeUnknown, true);
+  assert.equal(result.details['status'], 'uncertain');
+  assert.equal(result.details['outcomeUnknown'], true);
   assert.equal(hasReceipt, false);
   assert.deepEqual(
-    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task.key),
+    recs(await fixture.client.request('GET', '/tasks?project=AA'), 'tasks').map(task => task['key']),
     ['AA-201'],
   );
 });

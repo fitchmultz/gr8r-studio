@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import test from 'node:test';
-import { createDefaultState } from '../../src/core/domain.js';
+import test, { after } from 'node:test';
+import { createDefaultState } from '../../src/core/domain/base.js';
 import { adoptSyncedState } from '../../src/core/store.js';
+import { createNeedsInboxController } from '../../src/features/mission-control.js';
 
 /** @returns {string} */
 function requestUrl(/** @type {string | URL | Request} */ input) {
@@ -17,6 +18,18 @@ function requestUrl(/** @type {string | URL | Request} */ input) {
 
 // Supply Vite's build-time inputs and skip DOM rendering so Mission Control's
 // inbox loader runs against the real store and needs-inbox modules.
+const globalKeys = ['document', 'location', 'localStorage'];
+const originalGlobals = globalKeys.map(key => Object.getOwnPropertyDescriptor(globalThis, key));
+after(() => {
+  globalKeys.forEach((key, i) => {
+    const previous = originalGlobals[i];
+    if (previous) {
+      Object.defineProperty(globalThis, key, previous);
+    } else {
+      Reflect.deleteProperty(globalThis, key);
+    }
+  });
+});
 Object.defineProperty(globalThis, 'document', {
   configurable: true,
   writable: true,
@@ -52,14 +65,14 @@ const hooks = registerHooks({
       return stub('export function render() {}');
     }
     const loaded = next(url, ctx);
-    if (url.endsWith('/features/workspace-api.js')) {
+    if (url.endsWith('/core/sync/auth.js')) {
       const source = typeof loaded.source === 'string' ? loaded.source : new TextDecoder().decode(loaded.source);
       return stub(`import.meta.env = { VITE_SYNC_URL: '/api' };\n${source}`);
     }
     return loaded;
   },
 });
-const { loadNeedsInbox, needsInboxData } = await import('../../src/features/needs-inbox.js');
+const { inboxCoverage, loadNeedsInbox, needsInboxData } = await import('../../src/features/needs-inbox.js');
 hooks.deregister();
 
 await test('Mission Control pages through older unread blockers', async t => {
@@ -100,4 +113,51 @@ await test('Mission Control pages through older unread blockers', async t => {
     ids,
     notifications.map(n => n.id),
   );
+});
+
+await test('dismissing an older inbox item invalidates a page already loading', async () => {
+  const { data } = createDefaultState();
+  data.notifs = [];
+  data.unreadInboxCount = 2;
+  /** @type {PromiseWithResolvers<import('../../types/fork-domain.js').WorkspaceNotif[]>} */
+  const page = Promise.withResolvers();
+  let rev = 1;
+  const controller = createNeedsInboxController({
+    getData: () => data,
+    getRev: () => rev,
+    getRoute: () => 'home',
+    isEnabled: () => true,
+    fetchOlder: () => (rev === 1 ? Promise.resolve([{ id: 'dismissed' }, { id: 'retained' }]) : page.promise),
+    patchRead: () => Promise.resolve(),
+  });
+  await controller.load();
+  rev = 2;
+  const loading = controller.load();
+  await controller.dismissOlder('dismissed');
+  page.resolve([{ id: 'dismissed' }, { id: 'stale' }]);
+  await loading;
+  assert.deepEqual(
+    controller.needsInboxData().notifs.map(notif => notif.id),
+    ['retained'],
+  );
+});
+
+await test('Mission Control rejects invalid inbox revision and total before adopting rows', async t => {
+  const state = createDefaultState();
+  state.data.notifs = [];
+  state.data.unreadInboxCount = 1;
+  for (const [rev, total] of /** @type {const} */ ([
+    [-1, 1],
+    [7, 1.5],
+  ])) {
+    adoptSyncedState(rev + 8, state);
+    t.mock.method(globalThis, 'fetch', () => Promise.resolve(Response.json({ rev, total, notifications: [{ id: 'invalid' }] })));
+    await loadNeedsInbox();
+    assert.equal(
+      needsInboxData().notifs.some(notif => notif.id === 'invalid'),
+      false,
+    );
+    assert.equal(inboxCoverage(), 'Showing recent inbox items');
+    t.mock.restoreAll();
+  }
 });

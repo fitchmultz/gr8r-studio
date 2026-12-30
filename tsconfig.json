@@ -6,6 +6,15 @@
     },
     {
       "path": "./tsconfig.fork-browser.json"
+    },
+    {
+      "path": "./tsconfig.fork-browser-tests.json"
+    },
+    {
+      "path": "./tsconfig.fork-types.json"
+    },
+    {
+      "path": "./roam/tsconfig.json"
     }
   ]
 }

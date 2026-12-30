@@ -1,7 +1,8 @@
 import { PR, ST, isClosedStatus } from '../constants.js';
 import { addD, formatDateWith, iso, parse, todayDate, uid } from '../dates.js';
-import { markdownToHtml, stripHtml } from '../markdown.js';
-import { DomainError, RECUR_DAYS, notificationPreferences, hasText, nonEmpty, rowsOf, nonZero } from './base.js';
+import { stripHtml } from '../markdown/plain-text.js';
+import { markdownToHtml } from '../markdown/to-html.js';
+import { DomainError, RECUR_DAYS, notificationPreferences, hasText, nonEmpty, rowsOf, nonZero, optionalString } from './base.js';
 import { findMember, findProject, findTask, isArchived, requireProject, resolveTask, requireTask, resolveMember, validMemberId } from './lookups.js';
 import {
   validateStatus,
@@ -371,12 +372,15 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
     const resolvedDesc = resolveDescInput(rawPatch);
     if (resolvedDesc !== undefined) {
       patch.descMd = resolvedDesc;
-    } else if ((rawPatch.appendDesc ?? '').trim() !== '') {
-      let separator = '';
-      if (previousDescription !== '' && !/\n[ \t]*\r?\n$/.test(previousDescription)) {
-        separator = previousDescription.endsWith('\n') ? '\n' : '\n\n';
+    } else {
+      const appendDesc = optionalString(rawPatch.appendDesc, 'appendDesc must be a string');
+      if (appendDesc !== undefined && appendDesc.trim() !== '') {
+        let separator = '';
+        if (previousDescription !== '' && !/\n[ \t]*\r?\n$/.test(previousDescription)) {
+          separator = previousDescription.endsWith('\n') ? '\n' : '\n\n';
+        }
+        patch.descMd = previousDescription + separator + appendDesc;
       }
-      patch.descMd = previousDescription + separator + String(rawPatch.appendDesc);
     }
     if (patch.descMd !== undefined) {
       patch.desc = markdownToHtml(patch.descMd);
@@ -436,7 +440,21 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
         }
       }
       if (rawPatch.removeDeps !== undefined) {
-        const rm = new Set(rawPatch.removeDeps.map(r => nonEmpty(resolveTask(data, r)?.id) ?? (typeof r === 'string' ? r : (r?.id ?? '')).trim()));
+        if (!Array.isArray(rawPatch.removeDeps)) {
+          throw new DomainError('removeDeps must be an array');
+        }
+        const rm = new Set(
+          rawPatch.removeDeps.map(r => {
+            const resolved = resolveTask(data, r);
+            if (resolved) {
+              return resolved.id;
+            }
+            if (typeof r === 'string') {
+              return r.trim();
+            }
+            return typeof r?.id === 'string' ? r.id.trim() : '';
+          }),
+        );
         next = next.filter(d => !rm.has(d));
       }
       assertAcyclicDeps(data, { ...t, project: targetProject, deps: next });
@@ -490,6 +508,9 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
       patch.project = requireProject(data, rawPatch.project).id;
     }
     if (rawPatch.title !== undefined) {
+      if (typeof rawPatch.title !== 'string') {
+        throw new DomainError('Task title must be a string');
+      }
       const title = rawPatch.title.trim();
       if (title === '') {
         throw new DomainError('Task title cannot be empty');

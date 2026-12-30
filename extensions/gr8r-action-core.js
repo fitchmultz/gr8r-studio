@@ -1,34 +1,16 @@
 import { annotateError, normalizeTaskStatus, taskReceiptOptions } from '../cli/client-helpers.js';
-import {
-  asRecord,
-  bool,
-  displayValue,
-  errorCode,
-  errorMessage,
-  errorStatus,
-  firstNonEmptyField,
-  isOutcomeUnknown,
-  isRecord,
-  nonEmptyStr,
-  num,
-  optNum,
-  optRec,
-  optStr,
-  rec,
-  recs,
-  str,
-  strList,
-} from '../cli/json.js';
-import { formatTaskDetail, projectArchiveNote, taskArchiveNote } from '../cli/task-format.js';
-import { searchMatcher } from '../src/core/domain.js';
-import { actionFields, DEFAULT_LINE_LIMIT, PAGE_SIZE } from './gr8r-schema.js';
-import { clip, PREVIEW_LENGTH, short, singleLine, TASK_BODY_FIELDS, uncheckedPreview } from './gr8r-shared.js';
+import { asRecord, bool, displayValue, firstNonEmptyField, nonEmptyStr, num, optRec, optStr, rec, recs, str, strList } from '../cli/json.js';
+import { formatTaskDetail, projectArchiveNote } from '../cli/task-format.js';
+import { searchMatcher } from '../src/core/domain/query.js';
+import { short, TASK_BODY_FIELDS, uncheckedPreview } from './gr8r-shared.js';
+import { pick, requireText, requireKeys, requireSingleKey, isBlank } from './gr8r-action-args.js';
+import { lines, pagedList, progress, row, searchExcerpt, taskLine, taskSearchLine, toPreviewTask } from './gr8r-action-format.js';
 
 /**
  * @import { MarkSubtasksDoneOptions, RequestWriteOptions } from '../cli/client-helpers.js'
  * @import { JsonRecord } from '../cli/json.js'
  * @import { WorkspaceTask } from '../types/fork-domain.js'
- * @import { PreviewTask } from './gr8r-shared.js'
+ * @import { Gr8rActionArgs } from './gr8r-action-args.js'
  */
 
 /**
@@ -45,47 +27,6 @@ import { clip, PREVIEW_LENGTH, short, singleLine, TASK_BODY_FIELDS, uncheckedPre
  *   patchTasks: (refs: string[], patch: JsonRecord, options?: RequestWriteOptions) => AsyncGenerator<JsonRecord, void, undefined>;
  *   markSubtasksDone: (ref: string, targets: string[] | undefined, options?: MarkSubtasksDoneOptions) => Promise<{ rev: unknown; task: JsonRecord; results: JsonRecord[] }>;
  * }} Gr8rActionClient
- * @typedef {{
- *   action: string;
- *   keys?: string[] | undefined;
- *   agent?: string | undefined;
- *   project?: string | undefined;
- *   title?: string | undefined;
- *   description?: string | undefined;
- *   appendDescription?: string | undefined;
- *   status?: string | undefined;
- *   priority?: string | undefined;
- *   assignee?: string | undefined;
- *   parent?: string | undefined;
- *   due?: string | undefined;
- *   labels?: string[] | undefined;
- *   deps?: string[] | undefined;
- *   discoveredFrom?: string | undefined;
- *   subtasks?: string[] | undefined;
- *   commit?: string | undefined;
- *   pr?: string | undefined;
- *   verified?: string | undefined;
- *   comment?: string | undefined;
- *   needsOwner?: boolean | undefined;
- *   ttlMs?: number | undefined;
- *   force?: boolean | undefined;
- *   text?: string | undefined;
- *   commentId?: string | undefined;
- *   targets?: string[] | undefined;
- *   all?: boolean | undefined;
- *   note?: string | undefined;
- *   doc?: string | undefined;
- *   slug?: string | undefined;
- *   body?: string | undefined;
- *   pinned?: boolean | undefined;
- *   query?: string | undefined;
- *   archived?: boolean | undefined;
- *   unread?: boolean | undefined;
- *   type?: string | undefined;
- *   ready?: boolean | undefined;
- *   offset?: number | undefined;
- *   limit?: number | undefined;
- * }} Gr8rActionArgs
  * @typedef {{ text: string; key?: string | undefined }} ActionRow
  * @typedef {{
  *   rev?: number | undefined;
@@ -100,7 +41,6 @@ import { clip, PREVIEW_LENGTH, short, singleLine, TASK_BODY_FIELDS, uncheckedPre
  *   count?: number | undefined;
  * }} ActionResult
  * @typedef {(rev: number, key: string, task?: JsonRecord) => void} RecordMutation
- * @typedef {{ value: string; from: number; to: number; field?: string | undefined; ref?: string | undefined }} SearchHit
  * @typedef {{ id: string; key: string; status: string; title: string; claimedBy: string }} ActiveTaskSummary
  * @typedef {{
  *   action: string;
@@ -125,146 +65,11 @@ import { clip, PREVIEW_LENGTH, short, singleLine, TASK_BODY_FIELDS, uncheckedPre
  * }} Gr8rToolResult
  */
 
-const utf8Encoder = new TextEncoder();
-
-/**
- * @param {JsonRecord} record
- * @param {string} key
- * @returns {boolean | undefined}
- */
-function optBool(record, key) {
-  const value = record[key];
-  return typeof value === 'boolean' ? value : undefined;
-}
-
-/**
- * @param {JsonRecord} record
- * @param {string} key
- * @returns {string[] | undefined}
- */
-function optStrArray(record, key) {
-  const value = record[key];
-  if (!Array.isArray(value)) {
-    return;
-  }
-  return value.filter(item => typeof item === 'string');
-}
-
-/**
- * @param {unknown} rawArgs
- * @returns {Gr8rActionArgs}
- */
-export function parseToolArgs(rawArgs) {
-  const args = isRecord(rawArgs) ? rawArgs : {};
-  const action = optStr(args, 'action') ?? '';
-  if (Object.hasOwn(actionFields, action)) {
-    const allowed = new Set(['action', 'agent', ...(actionFields[action] ?? [])]);
-    const unexpected = Object.keys(args).find(field => !allowed.has(field));
-    if (unexpected !== undefined) {
-      throw new Error(`${unexpected} does not apply to ${action}; omit it or choose another action.`);
-    }
-  }
-  return {
-    action,
-    keys: optStrArray(args, 'keys'),
-    agent: optStr(args, 'agent'),
-    project: optStr(args, 'project'),
-    title: optStr(args, 'title'),
-    description: optStr(args, 'description'),
-    appendDescription: optStr(args, 'appendDescription'),
-    status: optStr(args, 'status'),
-    priority: optStr(args, 'priority'),
-    assignee: optStr(args, 'assignee'),
-    parent: optStr(args, 'parent'),
-    due: optStr(args, 'due'),
-    labels: optStrArray(args, 'labels'),
-    deps: optStrArray(args, 'deps'),
-    discoveredFrom: optStr(args, 'discoveredFrom'),
-    subtasks: optStrArray(args, 'subtasks'),
-    commit: optStr(args, 'commit'),
-    pr: optStr(args, 'pr'),
-    verified: optStr(args, 'verified'),
-    comment: optStr(args, 'comment'),
-    needsOwner: optBool(args, 'needsOwner'),
-    ttlMs: optNum(args, 'ttlMs'),
-    force: optBool(args, 'force'),
-    text: optStr(args, 'text'),
-    commentId: optStr(args, 'commentId'),
-    targets: optStrArray(args, 'targets'),
-    all: optBool(args, 'all'),
-    note: optStr(args, 'note'),
-    doc: optStr(args, 'doc'),
-    slug: optStr(args, 'slug'),
-    body: optStr(args, 'body'),
-    pinned: optBool(args, 'pinned'),
-    query: optStr(args, 'query'),
-    archived: optBool(args, 'archived'),
-    unread: optBool(args, 'unread'),
-    type: optStr(args, 'type'),
-    ready: optBool(args, 'ready'),
-    offset: optNum(args, 'offset'),
-    limit: optNum(args, 'limit'),
-  };
-}
-
-/**
- * @param {Gr8rActionArgs} args
- * @param {readonly (keyof Gr8rActionArgs)[]} fields
- * @returns {JsonRecord}
- */
-function pick(args, fields) {
-  /** @type {JsonRecord} */
-  const out = {};
-  for (const field of fields) {
-    const value = args[field];
-    if (value !== undefined) {
-      out[field] = value;
-    }
-  }
-  return out;
-}
-
-/**
- * @param {unknown} value
- * @returns {boolean}
- */
-const isBlank = value => typeof value !== 'string' || value.trim() === '';
-
 /**
  * @param {string} key
  * @returns {string}
  */
 const taskPath = key => `/tasks/${encodeURIComponent(key)}`;
-
-/**
- * @param {SearchHit} hit
- * @returns {string}
- */
-function searchExcerpt({ value, from, to }) {
-  const text = singleLine(value);
-  if (text.length <= PREVIEW_LENGTH) {
-    return text;
-  }
-  const match = text.length - singleLine(value.slice(from)).length;
-  const width = singleLine(value.slice(from, to)).length;
-  // Leave early matches in place and center late ones between the two ellipses.
-  const context = Math.max(0, Math.floor((PREVIEW_LENGTH - 2 - width) / 2));
-  const start = match + width < PREVIEW_LENGTH ? 0 : Math.min(match - context, text.length - PREVIEW_LENGTH + 1);
-  const prefix = start > 0 ? '…' : '';
-  return prefix + clip(text.slice(start), PREVIEW_LENGTH - prefix.length);
-}
-
-/**
- * @param {string} field
- * @param {string | undefined} value
- * @returns {string}
- */
-function requireText(field, value) {
-  if (isBlank(value) || value === undefined) {
-    throw new Error(`${field} was ${value === undefined ? 'omitted' : JSON.stringify(value)}; send a non-empty ${field}.`);
-  }
-  return value.trim();
-}
 
 /**
  * @param {string} basePath
@@ -292,7 +97,7 @@ function taskInput(p, sessionId) {
   const body = pick(p, TASK_BODY_FIELDS);
   const rawStatus = optStr(body, 'status');
   if (rawStatus !== undefined) {
-    body.status = normalizeTaskStatus(rawStatus);
+    body['status'] = normalizeTaskStatus(rawStatus);
   }
   for (const field of ['assignee', 'parent', 'due', 'discoveredFrom']) {
     const val = optStr(body, field);
@@ -310,57 +115,6 @@ function taskInput(p, sessionId) {
     comment: p.comment === undefined ? undefined : requireText('comment', p.comment),
     ...taskReceiptOptions(p, sessionId, optStr(body, 'status')),
   };
-}
-
-/**
- * @param {JsonRecord} t
- * @returns {PreviewTask}
- */
-function toPreviewTask(t) {
-  const rawSubtasks = recs(t, 'subtasks');
-  return {
-    subtasks: rawSubtasks.map(s => ({ title: str(s, 'title'), done: bool(s, 'done') })),
-  };
-}
-
-/**
- * @param {JsonRecord} t
- * @param {string} [title]
- * @returns {string}
- */
-function taskLine(t, title = short(str(t, 'title'))) {
-  const openDepKeys = strList(t, 'openDepKeys');
-  const blockedSuffix = bool(t, 'blocked') ? ` (blocked by ${short(openDepKeys.join(', '))})` : '';
-  return `${str(t, 'key')} [${str(t, 'status')}] ${title}${taskArchiveNote(t)}${blockedSuffix}`;
-}
-
-/**
- * @param {JsonRecord} task
- * @param {number} [rev]
- * @returns {string}
- */
-function progress(task, rev) {
-  const revision = rev === undefined ? '' : ` · rev ${rev}`;
-  const doneCount = num(task, 'subtaskDoneCount');
-  const totalCount = num(task, 'subtaskCount');
-  return doneCount < totalCount ? ` · subtasks ${doneCount}/${totalCount}${revision}${uncheckedPreview(toPreviewTask(task))}` : '';
-}
-
-/**
- * @param {JsonRecord} t
- * @param {SearchHit | null} hit
- * @returns {string}
- */
-function taskSearchLine(t, hit) {
-  if (!hit || hit.field === 'key') {
-    return taskLine(t);
-  }
-  const excerpt = searchExcerpt(hit);
-  if (hit.field === 'title') {
-    return taskLine(t, excerpt);
-  }
-  const refPrefix = hit.ref !== undefined && hit.ref !== '' ? `${short(hit.ref)}: ` : '';
-  return `${taskLine(t)} — ${refPrefix}${excerpt}`;
 }
 
 /**
@@ -389,52 +143,6 @@ function toSearchTask(t) {
     prs,
   };
 }
-
-/**
- * @param {string} text
- * @param {string} [key]
- * @returns {ActionRow}
- */
-const row = (text, key) => ({ text, key });
-
-/**
- * Break up long lines so every page can advance, even for a single-line document.
- * @param {string} text
- * @returns {ActionRow[]}
- */
-const lines = text => (text === '' ? [] : text.split(/\r?\n/).flatMap(line => (line.match(/.{1,8000}/gsu) ?? ['']).map(chunk => row(chunk))));
-
-/**
- * @param {Gr8rActionArgs} p
- * @returns {string[]}
- */
-function requireKeys(p) {
-  if (!p.keys || p.keys.length === 0) {
-    throw new Error('keys was omitted or empty; send at least one task key.');
-  }
-  return [...new Set(p.keys.map(item => requireText('task key', item)))];
-}
-
-/**
- * @param {Gr8rActionArgs} p
- * @returns {string}
- */
-function requireSingleKey(p) {
-  const refs = requireKeys(p);
-  const single = refs[0];
-  if (refs.length !== 1 || single === undefined) {
-    throw new Error(`keys received ${refs.length} task keys; send exactly one.`);
-  }
-  return single;
-}
-
-/**
- * @param {number} rev
- * @param {string} heading
- * @param {ActionRow[]} rows
- * @returns {ActionResult}
- */
-const pagedList = (rev, heading, rows) => ({ rev, heading, rows, paged: true });
 
 /**
  * @param {ExecuteGr8rActionOptions | undefined} options
@@ -491,7 +199,7 @@ function trimmedField(record, key) {
  */
 function requireConfirmedTask(raw, action) {
   const res = asRecord(raw);
-  const rev = requireConfirmedRev(res.rev, action);
+  const rev = requireConfirmedRev(res['rev'], action);
   const task = optRec(res, 'task');
   const key = trimmedField(task, 'key');
   if (!task || key === '') {
@@ -507,7 +215,7 @@ function requireConfirmedTask(raw, action) {
  */
 function requireConfirmedComment(raw, action) {
   const res = asRecord(raw);
-  const rev = requireConfirmedRev(res.rev, action);
+  const rev = requireConfirmedRev(res['rev'], action);
   const comment = optRec(res, 'comment');
   const id = trimmedField(comment, 'id');
   const taskKey = trimmedField(comment, 'taskKey');
@@ -524,7 +232,7 @@ function requireConfirmedComment(raw, action) {
  */
 function requireConfirmedDoc(raw, action) {
   const res = asRecord(raw);
-  const rev = requireConfirmedRev(res.rev, action);
+  const rev = requireConfirmedRev(res['rev'], action);
   const doc = optRec(res, 'doc');
   const id = trimmedField(doc, 'id');
   if (!doc || id === '') {
@@ -797,7 +505,7 @@ async function handleDocUpsertAction(p, client, record, writeOptions) {
   }
   if (docRef === undefined) {
     requireText('project', p.project);
-    body.title = requireText('title', p.title);
+    body['title'] = requireText('title', p.title);
   }
   const raw = await sendWrite(client, 'PUT', '/docs', { ...body, project, doc: docRef }, writeOptions);
   const { res, rev, doc, id } = requireConfirmedDoc(raw, 'doc_upsert');
@@ -908,167 +616,4 @@ export async function activeTasksWithClient(project, client) {
  */
 export async function taskDetailsWithClient(key, client) {
   return formatTaskDetail(await client.request('GET', taskPath(key)));
-}
-
-/**
- * @param {ActionResult} result
- * @param {Gr8rActionArgs} parsedArgs
- * @param {number} [defaultLineLimit]
- * @returns {{ offset: number; total: number; paged: boolean; candidate: ActionRow[] }}
- */
-export function selectCandidateRows(result, parsedArgs, defaultLineLimit = DEFAULT_LINE_LIMIT) {
-  const { rows = [], paged = false, linePage = false, total = rows.length, rowsOffset = 0 } = result;
-  const offset = paged ? Math.min(parsedArgs.offset ?? 0, total) : 0;
-  const start = Math.max(0, offset - rowsOffset);
-  const pageLimit = parsedArgs.limit ?? (linePage ? defaultLineLimit : PAGE_SIZE);
-  const candidate = paged ? rows.slice(start, start + pageLimit) : rows;
-  return { offset, total, paged, candidate };
-}
-
-/**
- * @param {boolean} paged
- * @param {number} offset
- * @param {number} next
- * @param {number} shownCount
- * @param {number} total
- * @returns {string}
- */
-export function formatPageBadge(paged, offset, next, shownCount, total) {
-  if (!paged) {
-    return '';
-  }
-  if (total === 0) {
-    return ' [Empty]';
-  }
-  return shownCount > 0 ? ` [${offset + 1}-${next} of ${total}]` : ` [End of ${total}]`;
-}
-
-/**
- * @param {string} action
- * @param {Gr8rToolDetails} details
- * @param {unknown} err
- * @param {number | undefined} status
- * @param {boolean} outcomeUnknown
- * @returns {string}
- */
-function errorHint(action, details, err, status, outcomeUnknown) {
-  if (outcomeUnknown || details.count > 0 || (action === 'task_claim' && status === 409)) {
-    if (action.startsWith('doc_')) {
-      return 'Use gr8r with action "doc_view" to check the document.';
-    }
-    if (action === 'task_create' && details.keys.length === 0) {
-      return 'Use gr8r with action "tasks" or "search" to check whether the task was created.';
-    }
-    return 'Use gr8r with action "task_view" to check the affected tasks.';
-  }
-  return requestHint(err, status);
-}
-
-/** @param {unknown} err @param {number | undefined} status */
-function requestHint(err, status = 0) {
-  if (status >= 200 && status < 300) {
-    return 'Check that GR8R_URL points to your Gr8r server.';
-  }
-  if (status === 401 || status === 403) {
-    return 'Check Gr8r access and credentials with gr8r config show.';
-  }
-  if (status === 404) {
-    return 'Check the requested item with gr8r search.';
-  }
-  if (status === 409) {
-    return 'Check the current state before retrying.';
-  }
-  if (status >= 500) {
-    return 'The server could not handle the request. Try again later.';
-  }
-  if (err instanceof Error && err.name === 'TimeoutError') {
-    return 'The request timed out. Check connectivity with gr8r status.';
-  }
-  if (errorCode(err) !== undefined || (err instanceof TypeError && errorCode(err.cause) !== undefined)) {
-    return 'Check connectivity with gr8r status.';
-  }
-  return '';
-}
-
-/**
- * @param {string} action
- * @param {Gr8rToolDetails} details
- * @param {unknown} err
- * @param {AbortSignal | undefined} signal
- * @returns {Gr8rToolResult}
- */
-export function buildErrorResult(action, details, err, signal) {
-  const outcomeUnknown = isOutcomeUnknown(err);
-  const status = errorStatus(err);
-
-  let applied = 'No changes made.';
-  if (details.count > 0) {
-    applied = `${details.count} change(s) applied: ${short(details.keys.join(', '), 400)}.`;
-  } else if (outcomeUnknown) {
-    applied = 'No changes confirmed.';
-  }
-  const uncertain = outcomeUnknown ? ' The last write has an unknown outcome; inspect state before retrying.' : '';
-  const hint = errorHint(action, details, err, status, outcomeUnknown);
-
-  const problem = signal?.aborted === true ? 'Cancelled' : short(errorMessage(err), 500);
-  const text = [`${action} failed: ${problem}`, applied + uncertain, hint].filter(Boolean).join('\n');
-  // Codemode rejects failed calls only when there is no structured payload.
-  return { isError: true, content: [{ type: 'text', text }], details };
-}
-
-/**
- * @param {string} value
- * @returns {number}
- */
-function utf8ByteLength(value) {
-  return utf8Encoder.encode(value).byteLength;
-}
-
-/**
- * @param {string} content
- * @returns {string[]}
- */
-function splitLinesForCounting(content) {
-  if (content.length === 0) {
-    return [];
-  }
-  const split = content.split('\n');
-  if (content.endsWith('\n')) {
-    split.pop();
-  }
-  return split;
-}
-
-/**
- * @param {string} text
- * @param {number} maxLines
- * @param {number} maxBytes
- * @returns {{ content: string; truncated: boolean; outputLines: number }}
- */
-export function truncateHeadPure(text, maxLines, maxBytes) {
-  const totalBytes = utf8ByteLength(text);
-  const allLines = splitLinesForCounting(text);
-  if (allLines.length <= maxLines && totalBytes <= maxBytes) {
-    return { content: text, truncated: false, outputLines: allLines.length };
-  }
-  const firstLine = allLines[0];
-  if (firstLine === undefined || maxLines <= 0 || utf8ByteLength(firstLine) > maxBytes) {
-    return { content: '', truncated: true, outputLines: 0 };
-  }
-  /** @type {string[]} */
-  const out = [];
-  let bytes = 0;
-  for (let i = 0; i < allLines.length && i < maxLines; i++) {
-    const line = allLines[i];
-    if (line === undefined) {
-      break;
-    }
-    const lineBytes = utf8ByteLength(line) + (i > 0 ? 1 : 0);
-    if (bytes + lineBytes > maxBytes) {
-      break;
-    }
-    out.push(line);
-    bytes += lineBytes;
-  }
-  return { content: out.join('\n'), truncated: true, outputLines: out.length };
 }

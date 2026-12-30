@@ -7,11 +7,20 @@
  */
 
 /**
+ * Workspace snapshots contain plain JSON objects and arrays; keep non-plain
+ * built-ins (Date, RegExp, Map, Set, Buffer) intact instead of cloning them.
  * @param {unknown} value
  * @returns {value is object}
  */
 function isObjectValue(value) {
-  return value !== null && typeof value === 'object';
+  if (value === null || typeof value !== 'object') {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return true;
+  }
+  const proto = /** @type {unknown} */ (Object.getPrototypeOf(value));
+  return proto === Object.prototype || proto === null;
 }
 
 /**
@@ -140,6 +149,8 @@ export function editWorkspace(state, edit) {
   // into a new array (filter, reorder) or returned in a response object.
   /** @type {WeakMap<object, object>} */
   const resolved = new WeakMap();
+  /** @type {WeakSet<object>} */
+  const visiting = new WeakSet();
 
   /**
    * @param {object} copy
@@ -181,11 +192,19 @@ export function editWorkspace(state, edit) {
     const row = drafts.get(value);
     const base = row?.base;
     const copy = row ? row.copy : value;
-    const shared = row?.shared;
-    const changed = finalizeChildren(copy, base, shared, Object.keys(copy));
-    const out = changed || !base ? copy : base;
-    resolved.set(value, out);
-    return out;
+    if (visiting.has(copy)) {
+      return copy;
+    }
+    visiting.add(copy);
+    try {
+      const shared = row?.shared;
+      const changed = finalizeChildren(copy, base, shared, Object.keys(copy));
+      const out = changed || !base ? copy : base;
+      resolved.set(value, out);
+      return out;
+    } finally {
+      visiting.delete(copy);
+    }
   }
 
   const root = createDraft(state);

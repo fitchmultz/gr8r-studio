@@ -1,5 +1,5 @@
 import { isClosedStatus } from '../constants.js';
-import { stripMarkdownCodeAndComments } from '../markdown.js';
+import { stripMarkdownCodeAndComments } from '../markdown/plain-text.js';
 import { DomainError, isPlainObject, nonZero, rowsOf, hasText, hasNumber } from './base.js';
 import { findTask, resolveTask } from './lookups.js';
 import { touchTask, logActivity } from './activity.js';
@@ -39,19 +39,21 @@ function parseStackPart(title) {
   return { index, total };
 }
 
+const VALID_PR_STATES = new Set(['open', 'closed', 'merged']);
+
 /** @param {unknown} raw */
 function normalizeIncomingPullRequest(raw) {
   if (!isPlainObject(raw)) {
     throw new DomainError('Pull request payload must be an object', 400);
   }
   const payload = raw;
-  const pr = isPlainObject(raw.pull_request) ? raw.pull_request : raw;
+  const pr = isPlainObject(raw['pull_request']) ? raw['pull_request'] : raw;
   const repo = repositoryName();
-  const number = Number(pr.number ?? payload.number);
+  const number = Number(pr['number'] ?? payload['number']);
   if (repo === '' || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0) {
     throw new DomainError('Pull request requires valid repo ("owner/name") and positive integer number', 400);
   }
-  const mergedAt = parseTimestampMs(pr.mergedAt ?? pr.merged_at ?? payload.mergedAt);
+  const mergedAt = parseTimestampMs(pr['mergedAt'] ?? pr['merged_at'] ?? payload['mergedAt']);
 
   return {
     repo,
@@ -59,42 +61,49 @@ function normalizeIncomingPullRequest(raw) {
     ...pullRequestText(),
     url: pullRequestUrl(),
     ...pullRequestState(),
-    updatedAt: parseTimestampMs(pr.updatedAt ?? pr.updated_at ?? payload.updatedAt),
-    createdAt: parseTimestampMs(pr.createdAt ?? pr.created_at ?? payload.createdAt),
+    updatedAt: parseTimestampMs(pr['updatedAt'] ?? pr['updated_at'] ?? payload['updatedAt']),
+    createdAt: parseTimestampMs(pr['createdAt'] ?? pr['created_at'] ?? payload['createdAt']),
     mergedAt,
   };
   function pullRequestText() {
-    const title = pr.title ?? payload.title;
-    const body = pr.body ?? payload.body;
-    const headRef = pr.headRef ?? pr.headRefName ?? (isPlainObject(pr.head) ? pr.head.ref : undefined) ?? payload.headRef;
+    const title = pr['title'] ?? payload['title'];
+    const body = pr['body'] ?? payload['body'];
+    const headRef = pr['headRef'] ?? pr['headRefName'] ?? (isPlainObject(pr['head']) ? pr['head']['ref'] : undefined) ?? payload['headRef'];
     return {
       title: typeof title === 'string' ? title.trim() : undefined,
       body: typeof body === 'string' ? body : '',
-      bodyProvided: pr.body !== undefined || payload.body !== undefined,
+      bodyProvided: pr['body'] !== undefined || payload['body'] !== undefined,
       headRef: typeof headRef === 'string' ? headRef.trim() : undefined,
     };
   }
   function pullRequestUrl() {
     const candidate =
-      typeof pr.url === 'string' && pr.url !== '' && !pr.url.includes('api.github.com/')
-        ? pr.url
-        : [pr.html_url, pr.htmlUrl, payload.url, payload.htmlUrl].find(Boolean);
+      typeof pr['url'] === 'string' && pr['url'] !== '' && !pr['url'].includes('api.github.com/')
+        ? pr['url']
+        : [pr['html_url'], pr['htmlUrl'], payload['url'], payload['htmlUrl']].find(Boolean);
     return typeof candidate === 'string' ? candidate.trim() : undefined;
   }
 
   function pullRequestState() {
-    const state = pr.state ?? payload.state;
-    const draft = pr.draft ?? pr.isDraft ?? payload.draft;
-    const normalized = typeof state === 'string' ? state.trim().toLowerCase() : undefined;
-    const merged = pr.merged === true || payload.merged === true || mergedAt > 0;
+    const state = pr['state'] ?? payload['state'];
+    const draft = pr['draft'] ?? pr['isDraft'] ?? payload['draft'];
+    if (state !== undefined && state !== null && typeof state !== 'string') {
+      throw new DomainError('Invalid pull request state. Expected one of: open, closed, merged', 400);
+    }
+    const normalized = typeof state === 'string' && state.trim() !== '' ? state.trim().toLowerCase() : undefined;
+    if (normalized !== undefined && !VALID_PR_STATES.has(normalized)) {
+      throw new DomainError(`Invalid pull request state "${normalized}". Expected one of: open, closed, merged`, 400);
+    }
+    const merged = pr['merged'] === true || payload['merged'] === true || mergedAt > 0;
     return { state: merged ? 'merged' : normalized, draft: draft === undefined ? undefined : Boolean(draft) };
   }
 
   function repositoryName() {
-    const repository = isPlainObject(payload.repository) ? payload.repository : {};
-    const prRepository = isPlainObject(pr.repository) ? pr.repository : {};
-    const baseRepo = isPlainObject(pr.base) && isPlainObject(pr.base.repo) ? pr.base.repo : {};
-    const fullName = payload.repo ?? pr.repo ?? repository.full_name ?? repository.nameWithOwner ?? prRepository.nameWithOwner ?? baseRepo.full_name;
+    const repository = isPlainObject(payload['repository']) ? payload['repository'] : {};
+    const prRepository = isPlainObject(pr['repository']) ? pr['repository'] : {};
+    const baseRepo = isPlainObject(pr['base']) && isPlainObject(pr['base']['repo']) ? pr['base']['repo'] : {};
+    const fullName =
+      payload['repo'] ?? pr['repo'] ?? repository['full_name'] ?? repository['nameWithOwner'] ?? prRepository['nameWithOwner'] ?? baseRepo['full_name'];
 
     return typeof fullName === 'string' ? fullName.trim() : '';
   }

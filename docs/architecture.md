@@ -1,6 +1,6 @@
 # Gr8r Studio architecture
 
-The browser runs plain JavaScript modules bundled by Vite. In standalone mode, `src/core/idb.js` stores the workspace in IndexedDB. In the server build, `src/core/sync.js` keeps a local cache and sends changes to the server. See [deployment](deployment.md) for build modes, access and backups.
+The browser runs plain JavaScript modules bundled by Vite. In standalone mode, `src/core/idb.js` stores the workspace in IndexedDB. In the server build, `src/core/sync/` keeps a local cache and sends changes to the server. See [deployment](deployment.md) for build modes, access and backups.
 
 ## Browser
 
@@ -29,7 +29,7 @@ src/
 
 Dependencies point downward:
 
-1. `core/` and `data/` provide shared utilities and state. `core/sync.js` also
+1. `core/` and `data/` provide shared utilities and state. `core/sync/` also
    uses the render loop and toasts when it loads server state or reports a conflict.
 2. `ui/`, `shell/`, `components/`, `pages/`, `views/`, `overlays/` and `features/` render HTML from state.
 3. `actions/` change state and re-render. Each action module registers its handlers on the
@@ -52,12 +52,13 @@ Task specifications use GitHub Flavored Markdown (`descMd`); the reader also ren
 
 ## Shared workspace
 
-Agent integrations share the tool schema (`extensions/gr8r-schema.js`) and action executor (`extensions/gr8r-action-core.js`), targeting the same server API (`server/api.js`) backed by the browser's domain rules (`src/core/domain.js`), SQLite persistence (`server/store-sqlite.js`), and disk attachments (`server/blobs.js`):
+Agent integrations share the tool schema (`extensions/gr8r-schema.js`) and action executor (`extensions/gr8r-action-core.js`), targeting the same server API (`server/api.js`) backed by the browser's domain rules (`src/core/domain/`), SQLite persistence (`server/store-sqlite.js`), and disk attachments (`server/blobs.js`):
 
-- **Pi coding agent:** `extensions/gr8r.js` loads `extensions/gr8r-actions.js` on demand using the same HTTP client as `cli/gr8r.js`, provides the `/gr8r` view (`extensions/gr8r-view.js`), and emits Posthorse recovery evidence (`extensions/gr8r-recovery.js`).
+- **CLI (`cli/`):** `cli/gr8r.js` dispatches through focused command modules (`cli/commands-{task-items,subtasks-comments,pr-sync,config,projects-labels,files-docs,inbox-search}.js`) backed by `cli/client.js` and `cli/transports.js`.
+- **Pi coding agent:** `extensions/gr8r.js` loads `extensions/gr8r-actions.js` (with `extensions/gr8r-action-{args,format}.js`) on demand using the same HTTP client as `cli/gr8r.js`, provides the `/gr8r` view (`extensions/gr8r-view.js`), and emits Posthorse recovery evidence (`extensions/gr8r-recovery.js` + `extensions/gr8r-recovery-parse.js`).
 - **Pi Durable (`gr8r-studio/durable`):** `extensions/durable/index.js` exports `createGr8rDurableExtension` (implemented in `extensions/durable/core.js` with `extensions/durable/http-client.js`), persisting rewindable `asOf` conversation state (`fitchmultz.gr8r.session`), prompt sections, and `gr8r.intent`/`gr8r.receipt` crash-recovery memos.
-- **Pi Roam (`roam/`):** Declared via `package.json#chord.plugins`, `roam/worker.ts` contributes the `fitchmultz.gr8r` harness extension (direct `gr8r` tool plus codemode support) and `roam/web.tsx` contributes the transcript tool card (`roam/gr8r-card.tsx`, typed by `roam/tsconfig.json` and tested with `npm run test:roam`).
-- **Compatibility matrix:** `scripts/verify-6cell-matrix.mjs` and `scripts/compat-matrix/*` verify Official and Fitch Pi 1.12.0 coding-agent, Durable, and Roam hosts end to end against live ephemeral Gr8r servers.
+- **Pi Roam (`roam/`):** Declared via `package.json#chord.plugins`, `roam/worker.ts` contributes the `fitchmultz.gr8r` harness extension (direct `gr8r` tool plus codemode support), `roam/server.ts` and `roam/settings.ts` provide server-side settings and token persistence (tested by `server/test/roam-settings.test.js`), and `roam/web.tsx` contributes both the settings UI (`roam/settings-ui.tsx`) and transcript tool card (`roam/gr8r-card.tsx`), all typed by `roam/tsconfig.json` and browser-tested via `npm run test:roam` (`server/test/roam-card.test.tsx` and `server/test/roam-settings.test.tsx`).
+- **Compatibility matrix:** `scripts/verify-6cell-matrix.mjs` and `scripts/compat-matrix/*` verify Official and Fitch Pi 1.12.0 coding-agent, Durable, and Roam hosts end to end against live ephemeral Gr8r servers when the 6 provisioned Pi 1.12.0 hosts are available locally.
 
 A fresh server starts at revision `0` with no state; the first `POST /api/sync`
 at `baseRev: 0` commits revision `1`. Once synced, browsers cache snapshots in

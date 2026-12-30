@@ -1,5 +1,53 @@
 import { asRecord, errorPayload, isRecord, optStr, rec, recs } from './json.js';
 
+/** @template T */
+export class SharedRequest {
+  /** @type {{ controller: AbortController; promise: Promise<T>; waiters: number } | undefined} */
+  #pending;
+
+  /**
+   * Join one in-flight operation without tying it to any single caller.
+   * @param {(signal: AbortSignal) => Promise<T>} start
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<T>}
+   */
+  async run(start, signal) {
+    signal?.throwIfAborted();
+    if (!this.#pending) {
+      const controller = new AbortController();
+      const promise = start(controller.signal).finally(() => {
+        if (this.#pending?.controller === controller) {
+          this.#pending = undefined;
+        }
+      });
+      this.#pending = { controller, promise, waiters: 0 };
+    }
+    const pending = this.#pending;
+    pending.waiters += 1;
+    /** @type {PromiseWithResolvers<never>} */
+    const cancelled = Promise.withResolvers();
+    const abort = () => {
+      /** @type {unknown} */
+      const reason = signal?.reason;
+      cancelled.reject(reason);
+    };
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted === true) {
+      abort();
+    }
+    try {
+      return await Promise.race([pending.promise, cancelled.promise]);
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      pending.waiters -= 1;
+      if (pending.waiters === 0 && this.#pending === pending) {
+        this.#pending = undefined;
+        pending.controller.abort();
+      }
+    }
+  }
+}
+
 /**
  * @import { JsonRecord } from './json.js'
  */
@@ -193,26 +241,26 @@ export function taskReceiptOptions({ commit, pr, verified }, sessionId, status) 
  * @returns {string}
  */
 export function resolveSubtaskTargetId(subtasks, taskKey, target) {
-  const exact = subtasks.find(s => s.id === target);
-  if (exact && typeof exact.id === 'string') {
-    return exact.id;
+  const exact = subtasks.find(s => s['id'] === target);
+  if (exact && typeof exact['id'] === 'string') {
+    return exact['id'];
   }
   if (/^[1-9]\d*$/.test(target)) {
     const indexed = subtasks[Number(target) - 1];
-    if (indexed && typeof indexed.id === 'string') {
-      return indexed.id;
+    if (indexed && typeof indexed['id'] === 'string') {
+      return indexed['id'];
     }
   }
   const lower = target.toLowerCase();
-  const matches = subtasks.filter(s => typeof s.title === 'string' && s.title.toLowerCase() === lower);
+  const matches = subtasks.filter(s => typeof s['title'] === 'string' && s['title'].toLowerCase() === lower);
   if (matches.length > 1) {
     throw new Error(`Multiple subtasks match "${target}" on ${taskKey}; use an ID or index`);
   }
   const firstMatch = matches[0];
-  if (!firstMatch || typeof firstMatch.id !== 'string') {
+  if (!firstMatch || typeof firstMatch['id'] !== 'string') {
     throw new Error(`Subtask "${target}" not found on ${taskKey}; use an ID, index, or exact title`);
   }
-  return firstMatch.id;
+  return firstMatch['id'];
 }
 
 /**
@@ -368,9 +416,10 @@ export async function* patchTasksBatch(request, refs, patch, signal, options) {
  * @param {string} ref
  * @param {string[] | undefined} targets
  * @param {MarkSubtasksDoneOptions} [options]
+ * @param {AbortSignal} [signal]
  * @returns {Promise<{ rev: unknown; task: JsonRecord; results: JsonRecord[] }>}
  */
-export async function markTaskSubtasksDone(request, ref, targets, options = {}) {
+export async function markTaskSubtasksDone(request, ref, targets, options = {}, signal) {
   const { all = false, onMarked, ...fields } = options;
   const hasTargets = targets !== undefined && targets.length > 0;
   if (!all && !hasTargets) {
@@ -380,23 +429,23 @@ export async function markTaskSubtasksDone(request, ref, targets, options = {}) 
     throw new Error('Pass either subtask targets or all, not both');
   }
   const taskPath = `/tasks/${encodeURIComponent(ref)}`;
-  const fetched = asRecord(await request('GET', taskPath));
+  const fetched = asRecord(await request('GET', taskPath, undefined, signal));
   const task = rec(fetched, 'task');
   const subtasks = recs(task, 'subtasks');
   const taskKey = optStr(task, 'key') ?? ref;
   /** @type {string[]} */
   const ids = all
-    ? subtasks.filter(s => s.done !== true && typeof s.id === 'string').map(s => String(s.id))
+    ? subtasks.filter(s => s['done'] !== true && typeof s['id'] === 'string').map(s => String(s['id']))
     : (targets ?? []).map(target => resolveSubtaskTargetId(subtasks, taskKey, target));
   /** @type {JsonRecord[]} */
   const results = [];
   for (const id of new Set(ids)) {
-    const result = asRecord(await request('PATCH', `${taskPath}/subtasks/${encodeURIComponent(id)}`, { done: true, ...fields }));
+    const result = asRecord(await request('PATCH', `${taskPath}/subtasks/${encodeURIComponent(id)}`, { done: true, ...fields }, signal));
     results.push(result);
     onMarked?.(result);
   }
   const last = results.at(-1);
-  return { rev: last ? last.rev : fetched.rev, task: last ? rec(last, 'task') : task, results };
+  return { rev: last ? last['rev'] : fetched['rev'], task: last ? rec(last, 'task') : task, results };
 }
 
 /**

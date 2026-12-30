@@ -128,7 +128,7 @@ await test('Gr8r transcript cards', async t => {
   const vite = await createServer({ root, configFile: false, server: { middlewareMode: true, watch: null, hmr: false }, optimizeDeps: { noDiscovery: true } });
   t.after(() => vite.close());
   /** @type {unknown} */
-  const card = (await vite.ssrLoadModule('/roam/gr8r-card.tsx')).gr8rToolCard;
+  const card = (await vite.ssrLoadModule('/roam/gr8r-card.tsx'))['gr8rToolCard'];
   assert.ok(isCard(card));
   /** @param {ToolCall} tool */
   const render = tool => renderToStaticMarkup(createElement(HostProvider, { host }, createElement(card.detail, { call: tool })));

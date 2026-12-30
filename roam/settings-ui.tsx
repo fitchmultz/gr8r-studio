@@ -16,7 +16,7 @@ import {
   type MakeProps,
   type ThingSettingsProps,
 } from '@earendil-works/pi-roam/v1/web';
-import { useState, type ReactElement, type SubmitEvent } from 'react';
+import { useCallback, useState, type ReactElement, type SubmitEvent } from 'react';
 import { parseApiBase } from '../cli/client-helpers.js';
 import { asRecord } from '../cli/json.js';
 import { settingsMessages } from './messages.ts';
@@ -44,23 +44,35 @@ function parseConnectionUrl(input: string): string | null | undefined {
 
 function parseConnection(draft: Draft, url: string | null | undefined) {
   if (url === undefined) {
-    return { error: 'urlError' } as const;
+    return { error: 'urlError', field: 'url' } as const;
   }
-  const timeoutMs = draft.timeoutMs.trim() === '' ? null : Number(draft.timeoutMs);
+  const rawTimeout = draft.timeoutMs.trim();
+  if (rawTimeout !== '' && !/^\d+$/u.test(rawTimeout)) {
+    return { error: 'timeoutError', field: 'timeoutMs' } as const;
+  }
+  const timeoutMs = rawTimeout === '' ? null : Number(rawTimeout);
   if (checkValue(fields.timeoutMs, timeoutMs) !== undefined) {
-    return { error: 'timeoutError' } as const;
+    return { error: 'timeoutError', field: 'timeoutMs' } as const;
   }
   const agent = draft.agent.trim();
   return { value: { url, agent: agent === '' ? null : agent, timeoutMs } };
 }
 
+function reportAction(promise: Promise<unknown>): void {
+  promise.catch((error: unknown) => {
+    reportError(error);
+  });
+}
+
 function ConnectionFields({
   values,
   pending,
+  invalidField,
   change,
 }: {
   readonly values: Draft;
   readonly pending: boolean;
+  readonly invalidField?: ConnectionField | undefined;
   readonly change?: (key: ConnectionField, value: string) => void;
 }): ReactElement {
   const { t } = useMessages(settingsMessages);
@@ -78,12 +90,13 @@ function ConnectionFields({
   return (
     <Stack gap="small" align="stretch">
       {connectionFields.map(key => (
-        <Field.Root key={key}>
+        <Field.Root key={key} invalid={invalidField === key}>
           <Field.Label>{t(labels[key])}</Field.Label>
           <Input
             disabled={pending}
             type={key === 'url' ? 'url' : 'text'}
             inputMode={key === 'timeoutMs' ? 'numeric' : undefined}
+            aria-invalid={invalidField === key ? true : undefined}
             value={values[key]}
             onValueChange={value => change(key, value)}
           />
@@ -131,10 +144,13 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
   const url = parseConnectionUrl(draft.url);
   const parsed = parseConnection(draft, url);
   const tokenOrigin = useTokenOrigin(edit, url);
-  if (typedFor !== undefined && typedFor !== tokenOrigin) {
-    setTypedFor(undefined);
-  }
   const hasToken = tokenOrigin !== undefined && tokenOrigin === typedFor;
+  const tokenInputRef = useCallback(
+    () => () => {
+      setTypedFor(current => (current === tokenOrigin ? undefined : current));
+    },
+    [tokenOrigin],
+  );
 
   function save(event: SubmitEvent<HTMLFormElement>): void {
     event.preventDefault();
@@ -158,27 +174,26 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
       ...(draft.agent !== saved.agent ? { agent: value.agent } : {}),
       ...(draft.timeoutMs !== saved.timeoutMs ? { timeoutMs: value.timeoutMs } : {}),
     };
-    action
-      .run(async ctx => {
+    const runSave = async (): Promise<void> => {
+      const result = await action.run(async ctx => {
         if (token === '' || tokenOrigin === undefined) {
           return edit.configure(patch, ctx);
         }
         try {
           return await edit.setToken({ ...patch, token, expectedOrigin: tokenOrigin }, ctx);
         } catch (error) {
-          if (isChordError(error, 'invalid') && asRecord(error.details).code === tokenOriginChanged) {
+          if (isChordError(error, 'invalid') && asRecord(error.details)['code'] === tokenOriginChanged) {
             clearTokenDraft();
           }
           throw error;
         }
-      })
-      .then(result => {
-        if (result.kind === 'done') {
-          clearTokenDraft();
-          setOverrides({});
-        }
-      })
-      .catch(() => undefined);
+      });
+      if (result.kind === 'done') {
+        clearTokenDraft();
+        setOverrides({});
+      }
+    };
+    reportAction(runSave());
   }
   return (
     <Stack align="stretch" gap="small" data-gr8r-settings="">
@@ -188,17 +203,23 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
           checked={enabled}
           disabled={action.pending}
           onChange={next => {
-            action.run(ctx => edit.configure({ enabled: next }, ctx)).catch(() => undefined);
+            reportAction(action.run(ctx => edit.configure({ enabled: next }, ctx)));
           }}
         />
       </RowList>
       <form onSubmit={save}>
         <Stack align="stretch" gap="small">
-          <ConnectionFields pending={action.pending} values={draft} change={(key, value) => setOverrides(state => ({ ...state, [key]: value }))} />
+          <ConnectionFields
+            pending={action.pending}
+            values={draft}
+            invalidField={parsed.field}
+            change={(key, value) => setOverrides(state => ({ ...state, [key]: value }))}
+          />
           <Field.Root>
             <Field.Label>{t('token')}</Field.Label>
             <Input
               key={tokenOrigin}
+              ref={tokenInputRef}
               type="password"
               name="token"
               autoComplete="new-password"
@@ -219,7 +240,7 @@ function EditSettings({ held, edit }: { readonly held: HeldSettings; readonly ed
                 hierarchy="secondary"
                 disabled={action.pending}
                 onClick={() => {
-                  action.run(ctx => edit.clearToken(ctx)).catch(() => undefined);
+                  reportAction(action.run(ctx => edit.clearToken(ctx)));
                 }}
               >
                 {t('remove')}
@@ -265,7 +286,7 @@ function MakeSettings({ start, prefill, blocked, onState }: SettingsMakeProps & 
       <RowList>
         <CheckRow checked={enabled} disabled={blocked} label={t('enable')} onChange={setEnabled} />
       </RowList>
-      <ConnectionFields pending={blocked} values={draft} change={(key, value) => setDraft(state => ({ ...state, [key]: value }))} />
+      <ConnectionFields pending={blocked} values={draft} invalidField={parsed.field} change={(key, value) => setDraft(state => ({ ...state, [key]: value }))} />
       <ErrorLine text={parsed.error === undefined ? undefined : t(parsed.error)} />
       <RowNote>{t('tokenAfterMake')}</RowNote>
     </Stack>

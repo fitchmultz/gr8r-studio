@@ -20,8 +20,6 @@
   "ignorePatterns": [
     "dist/**",
     "node_modules/**",
-    "eslint.config.js",
-    "src/actions/actions.js",
     "src/actions/archive.js",
     "src/actions/drag-drop.js",
     "src/actions/events.js",
@@ -30,7 +28,6 @@
     "src/components/task-list.js",
     "src/core/constants.js",
     "src/core/icons.js",
-    "src/core/store.js",
     "src/core/theme.js",
     "src/core/utils.js",
     "src/data/seed.js",
@@ -42,24 +39,19 @@
     "src/overlays/modals.js",
     "src/overlays/palette.js",
     "src/overlays/popovers.js",
-    "src/pages/activity.js",
     "src/pages/errors.js",
     "src/pages/favorites.js",
-    "src/pages/home.js",
     "src/pages/inbox.js",
     "src/pages/my-tasks.js",
     "src/pages/notifications.js",
     "src/pages/overview.js",
     "src/pages/project.js",
     "src/pages/projects.js",
-    "src/pages/search.js",
     "src/pages/settings.js",
     "src/pages/tasks.js",
     "src/shell/layout.js",
-    "src/shell/render.js",
     "src/shell/skeletons.js",
     "src/shell/view-engine.js",
-    "src/ui/helpers.js",
     "src/ui/select.js",
     "src/ui/toast.js",
     "src/views/board.js",
@@ -345,7 +337,6 @@
         "checkArrowFunctionBody": false
       }
     ],
-    "unicorn/no-abusive-eslint-disable": "error",
     "typescript/prefer-readonly-parameter-types": "off",
     "no-await-in-loop": "off",
     "oxc/no-async-endpoint-handlers": "off",
@@ -356,7 +347,9 @@
     "unicorn/consistent-function-scoping": "off",
     "unicorn/require-post-message-target-origin": "off",
     "unicorn/no-array-sort": "off",
-    "unicorn/no-array-reverse": "off"
+    "unicorn/no-array-reverse": "off",
+    "no-new": "off",
+    "unicorn/prefer-add-event-listener": "off"
   },
   "overrides": [
     {
@@ -399,7 +392,14 @@
             "max": 8
           }
         ],
-        "max-lines": "off"
+        "max-lines": [
+          "error",
+          {
+            "max": 2000,
+            "skipBlankLines": true,
+            "skipComments": true
+          }
+        ]
       }
     },
     {
@@ -408,11 +408,32 @@
         "complexity": "off",
         "max-depth": "off",
         "max-params": "off",
-        "max-lines": "off"
+        "max-lines": "off",
+        "typescript/consistent-type-imports": [
+          "error",
+          {
+            "prefer": "type-imports",
+            "fixStyle": "inline-type-imports",
+            "disallowTypeAnnotations": false
+          }
+        ]
       }
     },
     {
-      "files": ["**/*.test-d.{ts,mts,cts}", "**/*.spec-d.{ts,mts,cts}"],
+      "files": ["**/*.{js,mjs,cjs}"],
+      "rules": {
+        "typescript/consistent-type-imports": [
+          "error",
+          {
+            "prefer": "type-imports",
+            "fixStyle": "inline-type-imports",
+            "disallowTypeAnnotations": false
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/*.test-d.{ts,tsx,mts,cts}", "**/*.spec-d.{ts,tsx,mts,cts}"],
       "rules": {
         "no-empty-function": "off",
         "typescript/ban-ts-comment": [
@@ -451,7 +472,54 @@
             "max": 8
           }
         ],
-        "max-lines": "off"
+        "max-lines": [
+          "error",
+          {
+            "max": 2000,
+            "skipBlankLines": true,
+            "skipComments": true
+          }
+        ]
+      }
+    },
+    {
+      "files": ["roam/**/*.{ts,tsx}", "server/test/roam-*.test.tsx"],
+      "plugins": ["react"],
+      "rules": {
+        "react/exhaustive-deps": "off",
+        "react/jsx-key": "error",
+        "react/jsx-no-duplicate-props": "error",
+        "react/jsx-no-undef": "error",
+        "react/react-in-jsx-scope": "off",
+        "react/no-object-type-as-default-prop": "off",
+        "import/no-unassigned-import": [
+          "error",
+          {
+            "allow": ["**/*.css", "server-only", "client-only"]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["roam/**/*.tsx", "server/test/roam-*.test.tsx"],
+      "plugins": ["jsx-a11y"],
+      "rules": {
+        "jsx-a11y/no-noninteractive-element-interactions": "error",
+        "jsx-a11y/no-noninteractive-tabindex": "error",
+        "jsx-a11y/prefer-tag-over-role": "off",
+        "jsx-a11y/no-autofocus": "off"
+      }
+    },
+    {
+      "files": ["roam/**/*.tsx", "server/test/roam-*.test.tsx"],
+      "rules": {
+        "typescript/explicit-module-boundary-types": "off",
+        "typescript/no-misused-promises": [
+          "error",
+          {
+            "checksConditionals": true
+          }
+        ]
       }
     }
   ]

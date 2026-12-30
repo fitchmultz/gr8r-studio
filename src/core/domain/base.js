@@ -11,8 +11,8 @@ export class DomainError extends Error {
   }
 }
 
-/** @type {WorkspacePrefs} */
-export const DEFAULT_PREFS = {
+/** @type {Readonly<Omit<WorkspacePrefs, 'hiddenProjects'>> & { readonly hiddenProjects: readonly string[] }} */
+export const DEFAULT_PREFS = Object.freeze({
   theme: 'system',
   accent: 'indigo',
   side: 'comfortable',
@@ -27,11 +27,11 @@ export const DEFAULT_PREFS = {
   name: 'Mitch Fultz',
   title: '',
   hidePersonal: false,
-  hiddenProjects: [],
-};
+  hiddenProjects: Object.freeze(/** @type {string[]} */ ([])),
+});
 
-/** @type {Record<string,number>} */
-export const RECUR_DAYS = { Daily: 1, Weekly: 7, 'Every 2 weeks': 14, Monthly: 30 };
+/** @type {Readonly<Record<string, number>>} */
+export const RECUR_DAYS = Object.freeze({ Daily: 1, Weekly: 7, 'Every 2 weeks': 14, Monthly: 30 });
 // Measured across 42 completed agent claims on m1-mbp: p50 = 39.7m, p95 = 164.6m, max = 175.8m (2.93h),
 // vs orphaned claims (e.g. ABR-203 at 73.3h). 4h clears abandoned claims same-day without expiring real runs.
 export const DEFAULT_CLAIM_TTL_MS = 4 * 60 * 60 * 1000;
@@ -39,17 +39,18 @@ export const DEFAULT_CLAIM_TTL_MS = 4 * 60 * 60 * 1000;
 // 240 (2x CLI width) preserves 1-line summaries while preventing 4.5 KB comment bloat across 2,919 notif rows.
 export const MAX_SUMMARY_CHARS = 240;
 
-/**  @returns {WorkspaceState} */
+/** @returns {WorkspaceState} */
 export function createDefaultState(now = Date.now()) {
   return {
     data: seed(now),
-    prefs: { ...DEFAULT_PREFS },
+    prefs: { ...DEFAULT_PREFS, hiddenProjects: [...DEFAULT_PREFS.hiddenProjects] },
     views: {},
     collapsed: false,
   };
 }
 
-export const UNSAFE_OBJECT_IDS = new Set(['__proto__', 'constructor', 'prototype']);
+/** @type {ReadonlySet<string>} */
+export const UNSAFE_OBJECT_IDS = Object.freeze(new Set(['__proto__', 'constructor', 'prototype']));
 /** @param {string|null|undefined} value @returns {value is string} */
 export function hasText(value) {
   return typeof value === 'string' && value !== '';
@@ -78,4 +79,26 @@ export function notificationPreferences(data) {
 /** @template T @param {T} v @returns {v is T & Record<string, unknown>} */
 export function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+/** @param {unknown} value @param {string} message @returns {string | undefined} */
+export function optionalString(value, message) {
+  if (value === undefined || value === null) {
+    return;
+  }
+  if (typeof value !== 'string') {
+    throw new DomainError(message);
+  }
+  return value;
+}
+
+/** @param {unknown} value @param {string} message @returns {unknown[]} */
+export function optionalArray(value, message) {
+  if (value === undefined || value === null) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new DomainError(message);
+  }
+  return value;
 }

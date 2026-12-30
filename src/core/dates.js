@@ -7,7 +7,7 @@ const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'
  * @param {unknown} s
  * @returns {string}
  */
-function toText(s) {
+export function toText(s) {
   if (typeof s === 'string') {
     return s;
   }
@@ -73,12 +73,45 @@ export const TIME_ZONES = [...zoneIds].map(id => [id, zoneLabels.get(id) ?? id.r
 /** @type {ZoneEntry} */
 const defaultZone = { id: DEFAULT_TIME_ZONE, formatter: new Intl.DateTimeFormat('en-US', { timeZone: DEFAULT_TIME_ZONE }) };
 
+const MAX_CUSTOM_ZONES = 64;
+
 /** @type {Map<string, ZoneEntry>} */
-const KNOWN_ZONES = new Map();
+const PRESET_ZONE_MAP = new Map();
 for (const [id, label] of PRESET_ZONES) {
   const entry = id === DEFAULT_TIME_ZONE ? defaultZone : { id, formatter: new Intl.DateTimeFormat('en-US', { timeZone: id }) };
-  KNOWN_ZONES.set(id, entry);
-  KNOWN_ZONES.set(label, entry);
+  PRESET_ZONE_MAP.set(id, entry);
+  PRESET_ZONE_MAP.set(label, entry);
+}
+
+/** @type {Map<string, ZoneEntry>} */
+const CUSTOM_ZONES = new Map();
+
+/**
+ * @param {string} key
+ * @returns {ZoneEntry | undefined}
+ */
+function getCustomZone(key) {
+  const entry = CUSTOM_ZONES.get(key);
+  if (entry === undefined) {
+    return;
+  }
+  CUSTOM_ZONES.delete(key);
+  CUSTOM_ZONES.set(key, entry);
+  return entry;
+}
+
+/**
+ * @param {string} key
+ * @param {ZoneEntry} entry
+ */
+function cacheCustomZone(key, entry) {
+  if (CUSTOM_ZONES.size >= MAX_CUSTOM_ZONES) {
+    const oldest = CUSTOM_ZONES.keys().next().value;
+    if (oldest !== undefined) {
+      CUSTOM_ZONES.delete(oldest);
+    }
+  }
+  CUSTOM_ZONES.set(key, entry);
 }
 
 /**
@@ -89,13 +122,13 @@ function resolveZone(value) {
   if (typeof value !== 'string' || value.length === 0 || value === DEFAULT_TIME_ZONE) {
     return defaultZone;
   }
-  const known = KNOWN_ZONES.get(value);
+  const known = PRESET_ZONE_MAP.get(value) ?? getCustomZone(value);
   if (known) {
     return known;
   }
   // Older workspaces saved the display label, sometimes with a fixed GMT offset.
   const name = value.replace(/^\(GMT[+-]\d\d:\d\d\) /, '');
-  const byLabel = KNOWN_ZONES.get(name);
+  const byLabel = PRESET_ZONE_MAP.get(name);
   if (byLabel) {
     return byLabel;
   }
@@ -104,7 +137,7 @@ function resolveZone(value) {
   }
   try {
     const entry = { id: value, formatter: new Intl.DateTimeFormat('en-US', { timeZone: value }) };
-    KNOWN_ZONES.set(value, entry);
+    cacheCustomZone(value, entry);
     return entry;
   } catch (error) {
     if (!(error instanceof RangeError)) {
@@ -229,18 +262,20 @@ export const minsAgo = (m, now = Date.now()) => now - m * 6e4;
  */
 export function formatDateWith(s, fmt = 'MMM d', long = false, refToday = todayDate()) {
   const d = typeof s === 'string' ? parse(s) : (s ?? null);
-  if (!d) {
+  if (!d || Number.isNaN(d.getTime())) {
     return '';
   }
+  const yearSuffix = long ? `/${d.getFullYear()}` : '';
   if (fmt === 'd/M') {
-    return `${d.getDate()}/${d.getMonth() + 1}${long ? `/${d.getFullYear()}` : ''}`;
+    return `${d.getDate()}/${d.getMonth() + 1}${yearSuffix}`;
   }
   if (fmt === 'M/d') {
-    return `${d.getMonth() + 1}/${d.getDate()}${long ? `/${d.getFullYear()}` : ''}`;
+    return `${d.getMonth() + 1}/${d.getDate()}${yearSuffix}`;
   }
   if (fmt === 'yyyy-MM-dd') {
     return iso(d);
   }
   const monthName = MON[d.getMonth()] ?? '';
-  return `${monthName} ${d.getDate()}${long || d.getFullYear() !== refToday.getFullYear() ? `, ${d.getFullYear()}` : ''}`;
+  const showYear = long || d.getFullYear() !== refToday.getFullYear();
+  return `${monthName} ${d.getDate()}${showYear ? `, ${d.getFullYear()}` : ''}`;
 }

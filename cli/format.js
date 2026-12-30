@@ -1,17 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
-import { asRecord, displayValue, firstNonEmptyField, nonEmptyStr, num, optRec, optStr, str } from './json.js';
+import { displayValue, firstNonEmptyField, nonEmptyStr, num, str } from './json.js';
 import { formatTaskStatus } from './task-format.js';
 
 const segmenter = new Intl.Segmenter();
 
-export { formatTaskDetail, formatTaskStatus, projectArchiveNote, taskArchiveNote } from './task-format.js';
-
-/**
- * @typedef {import('./json.js').JsonRecord} JsonRecord
- * @typedef {{ repo: string; number: number }} PullRequestRef
- */
+/** @typedef {import('./json.js').JsonRecord} JsonRecord */
 
 /**
  * @param {string | undefined} inlineVal
@@ -134,98 +127,4 @@ export function parseClaimTtl(raw) {
     throw new Error(`Invalid --ttl "${raw}": use positive minutes (240 or 240m) or hours (4h)`);
   }
   return ms;
-}
-
-/**
- * @param {string} name
- * @returns {string}
- */
-export function downloadName(name) {
-  // Check both separator styles, even when the CLI is running on Unix.
-  if (name.trim() === '' || name === '.' || name === '..' || name.includes('\0') || path.win32.basename(name) !== name) {
-    throw new Error('Unsafe remote filename. Specify a local destination with --output PATH.');
-  }
-  return name;
-}
-
-/**
- * Resolve the kernel-applied mode for a newly created file in the destination
- * directory without calling deprecated process.umask().
- * @param {string} dir
- * @returns {number}
- */
-export function defaultDownloadMode(dir) {
-  if (process.platform === 'win32') {
-    return 0o666;
-  }
-  const probe = path.join(dir, `.gr8r-mode-${randomUUID()}`);
-  const fd = fs.openSync(probe, 'wx', 0o666);
-  try {
-    return fs.fstatSync(fd).mode & 0o777;
-  } finally {
-    fs.closeSync(fd);
-    fs.rmSync(probe, { force: true });
-  }
-}
-
-/**
- * @param {string} raw
- * @returns {PullRequestRef}
- */
-export function parsePullRequestUrl(raw) {
-  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)(?:\/(?:files|commits|checks)\/?)?\/?(?:[?#].*)?$/i.exec(raw);
-  const repo = match?.[1];
-  const numStr = match?.[2];
-  const number = numStr !== undefined ? Number(numStr) : Number.NaN;
-  if (repo === undefined || !Number.isSafeInteger(number)) {
-    throw new Error(`Expected a GitHub pull request URL, got "${raw}"`);
-  }
-  return { repo, number };
-}
-
-/**
- * @param {PullRequestRef} ref
- * @param {string | undefined} token
- * @param {JsonRecord | undefined} task
- * @returns {Promise<JsonRecord>}
- */
-export async function fetchPullRequest({ repo, number }, token, task) {
-  const res = await fetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
-    headers: {
-      accept: 'application/vnd.github+json',
-      ...(token !== undefined && token !== '' ? { authorization: `Bearer ${token}` } : {}),
-    },
-    redirect: 'error',
-  });
-  if (!res.ok) {
-    const hint = [401, 403, 404].includes(res.status) ? ' Check repository access or set GITHUB_TOKEN for private pull requests.' : '';
-    throw new Error(`GitHub could not load ${repo}#${number} (HTTP ${res.status}).${hint}`);
-  }
-  /** @type {unknown} */
-  const raw = await res.json();
-  const j = asRecord(raw);
-  const head = optRec(j, 'head');
-  const headRef = head ? optStr(head, 'ref') : undefined;
-  const title = optStr(j, 'title');
-  const body = optStr(j, 'body');
-  const taskKey = task ? nonEmptyStr(task, 'key') : '';
-  const mentionsTask =
-    taskKey !== ''
-      ? new RegExp(`(?<![A-Za-z0-9])${RegExp.escape(taskKey)}(?![A-Za-z0-9])`, 'i').test([title ?? '', headRef ?? '', body ?? ''].join('\n'))
-      : true;
-  const mergedAt = nonEmptyStr(j, 'merged_at');
-  return {
-    repo,
-    number,
-    title: j.title,
-    url: j.html_url,
-    headRef,
-    state: j.state,
-    merged: j.merged,
-    draft: j.draft,
-    createdAt: j.created_at,
-    updatedAt: j.updated_at,
-    mergedAt: mergedAt !== '' ? mergedAt : null,
-    ...(mentionsTask ? { body: j.body } : {}),
-  };
 }

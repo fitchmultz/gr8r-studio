@@ -1,6 +1,7 @@
 import { isClosedStatus } from '../constants.js';
 import { uid } from '../dates.js';
-import { markdownToHtml, stripHtml } from '../markdown.js';
+import { stripHtml } from '../markdown/plain-text.js';
+import { markdownToHtml } from '../markdown/to-html.js';
 import { DomainError, isPlainObject, notificationPreferences, nonZero, nonEmpty, hasText, rowsOf } from './base.js';
 import { findTask, visibleProjectsOf, requireProject, resolveTask, requireTask, resolveMember, validMemberId } from './lookups.js';
 import {
@@ -298,7 +299,7 @@ export function duplicateTask(data, taskOrRef, opts = {}) {
         }
         data.files.unshift({
           ...structuredClone(cloned),
-          ...(sourceFile?.file !== undefined ? { file: sourceFile.file } : {}),
+          ...(sourceFile?.['file'] !== undefined ? { file: sourceFile['file'] } : {}),
           project: targetProject.id,
           task: copy.id,
         });

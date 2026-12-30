@@ -1,7 +1,7 @@
 import { rowsOf, hasText, nonEmpty, nonZero } from './base.js';
 import { PR, STATUSES, isClosedStatus } from '../constants.js';
 import { diffD, isIsoDate, parse, todayDate } from '../dates.js';
-import { stripHtml } from '../markdown.js';
+import { stripHtml } from '../markdown/plain-text.js';
 import {
   findMember,
   findProject,

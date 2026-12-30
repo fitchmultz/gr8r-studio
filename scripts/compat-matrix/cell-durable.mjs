@@ -1,492 +1,49 @@
 import assert from 'node:assert/strict';
-import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createGr8rDurableExtension } from '../../extensions/durable/index.js';
 import {
   assertArray,
   assertBoolean,
-  assertConstructor,
-  assertFunction,
   assertRecord,
   assertString,
   callAsyncMethod,
   callMethod,
   createShortTempDir,
   errorMessage,
-  getProp,
-  importDynamicModule,
-  isCallable,
   isRecord,
-  pollUntil,
   removeTempDir,
-  resolvePackageDir,
   runCheck,
   startEphemeralGr8rServer,
-  verifyPackageGraph,
   writeReportFile,
 } from './common.mjs';
+import {
+  allConversationEntries,
+  createRoutedResponder,
+  extractTaskKey,
+  findToolResults,
+  getFauxHelpers,
+  hasTerminalToolTaskWrite,
+  hasToolMemoWrite,
+  lastNonSystemMessage,
+  latestUserText,
+  loadDurableHost,
+  makeTextMessage,
+  makeToolCallMessage,
+  messageText,
+  openDurableHarness,
+  replayGr8rSection,
+  requestUrlString,
+  submitAndWait,
+  submitUntilCrash,
+  waitForHarnessQuiet,
+} from './durable-harness.mjs';
 
 /** @type {(actual: unknown, expected: unknown, message?: string | Error) => void} */
 const strictEqual = assert.strictEqual;
 
 /**
- * @import { DurableOptions } from '../../extensions/durable/core.js';
- * @import { CellCheckResult, CellId, CellReport, DynamicFn, EphemeralGr8rServer, PlainRecord } from './common.mjs';
+ * @import { CellCheckResult, CellId, CellReport, EphemeralGr8rServer, PlainRecord } from './common.mjs';
+ * @import { DurableHost } from './durable-harness.mjs';
  */
-
-/**
- * @typedef {{
- *   readonly durable: PlainRecord;
- *   readonly sqliteNode: PlainRecord;
- *   readonly codemodeMod: PlainRecord;
- *   readonly piCodemode: PlainRecord;
- *   readonly piAi: PlainRecord;
- *   readonly backgroundContext: unknown;
- * }} DurableHost
- * @typedef {{
- *   readonly createModels: DynamicFn;
- *   readonly fauxProvider: DynamicFn;
- *   readonly fauxAssistantMessage: DynamicFn;
- *   readonly fauxText: DynamicFn;
- *   readonly fauxToolCall: DynamicFn;
- * }} FauxHelpers
- * @typedef {{
- *   readonly storage: unknown;
- *   readonly harness: unknown;
- *   readonly root: unknown;
- *   readonly close: () => Promise<void>;
- * }} OpenedDurable
- */
-
-/**
- * @param {DurableHost} host
- * @returns {FauxHelpers}
- */
-function getFauxHelpers(host) {
-  return {
-    createModels: assertFunction(host.piAi.createModels, 'pi-ai.createModels'),
-    fauxProvider: assertFunction(host.piAi.fauxProvider, 'pi-ai.fauxProvider'),
-    fauxAssistantMessage: assertFunction(host.piAi.fauxAssistantMessage, 'pi-ai.fauxAssistantMessage'),
-    fauxText: assertFunction(host.piAi.fauxText, 'pi-ai.fauxText'),
-    fauxToolCall: assertFunction(host.piAi.fauxToolCall, 'pi-ai.fauxToolCall'),
-  };
-}
-
-/**
- * @param {unknown} message
- * @returns {string}
- */
-function messageText(message) {
-  if (!isRecord(message)) {
-    return '';
-  }
-  const content = message.content;
-  if (typeof content === 'string') {
-    return content;
-  }
-  if (!Array.isArray(content)) {
-    return '';
-  }
-  return content.map(part => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('\n');
-}
-
-/**
- * @param {PlainRecord} requestContext
- * @returns {string}
- */
-function latestUserText(requestContext) {
-  const msgs = assertArray(requestContext.messages, 'requestContext.messages');
-  for (let i = msgs.length - 1; i >= 0; i -= 1) {
-    const msg = msgs[i];
-    if (isRecord(msg) && msg.role === 'user') {
-      return messageText(msg);
-    }
-  }
-  return '';
-}
-
-/**
- * @param {PlainRecord} requestContext
- * @returns {PlainRecord | undefined}
- */
-function lastNonSystemMessage(requestContext) {
-  const msgs = assertArray(requestContext.messages, 'requestContext.messages');
-  for (let i = msgs.length - 1; i >= 0; i -= 1) {
-    const msg = msgs[i];
-    if (isRecord(msg) && msg.role !== 'system') {
-      return msg;
-    }
-  }
-  return;
-}
-
-/**
- * @param {string | URL | Request} input
- * @returns {string}
- */
-function requestUrlString(input) {
-  if (typeof input === 'string') {
-    return input;
-  }
-  if (input instanceof URL) {
-    return input.href;
-  }
-  return input.url;
-}
-
-/**
- * @param {PlainRecord} requestContext
- * @returns {string}
- */
-function replayGr8rSection(requestContext) {
-  /** @type {Map<string, string>} */
-  const shown = new Map();
-  const msgs = Array.isArray(requestContext.messages) ? requestContext.messages : [];
-  for (const msg of msgs) {
-    if (!isRecord(msg) || msg.role !== 'system' || !isRecord(msg.sections)) {
-      continue;
-    }
-    for (const [key, value] of Object.entries(msg.sections)) {
-      if (value === null) {
-        shown.delete(key);
-      } else if (typeof value === 'string') {
-        shown.set(key, value);
-      }
-    }
-  }
-  return shown.get('gr8r') ?? '';
-}
-
-/**
- * @param {FauxHelpers} helpers
- * @param {string} name
- * @param {PlainRecord} args
- * @param {string} [id]
- * @returns {unknown}
- */
-function makeToolCallMessage(helpers, name, args, id) {
-  const block = id === undefined ? helpers.fauxToolCall(name, args) : helpers.fauxToolCall(name, args, { id });
-  return helpers.fauxAssistantMessage([block], { stopReason: 'toolUse' });
-}
-
-/**
- * @param {FauxHelpers} helpers
- * @param {string} text
- * @returns {unknown}
- */
-function makeTextMessage(helpers, text) {
-  return helpers.fauxAssistantMessage([helpers.fauxText(text)]);
-}
-
-/**
- * @param {(requestContext: PlainRecord, callOptions: unknown, count: number) => unknown} handler
- * @param {number} [steps]
- * @returns {readonly unknown[]}
- */
-function createRoutedResponder(handler, steps = 40) {
-  let count = 0;
-  /**
-   * @param {unknown} requestContext
-   * @param {unknown} callOptions
-   * @returns {unknown}
-   */
-  const step = (requestContext, callOptions) => {
-    count += 1;
-    return handler(assertRecord(requestContext, 'faux requestContext'), callOptions, count);
-  };
-  return Array.from({ length: steps }, () => step);
-}
-
-/**
- * @param {unknown} batches
- * @returns {readonly PlainRecord[]}
- */
-function flattenStorageWrites(batches) {
-  if (!Array.isArray(batches)) {
-    return [];
-  }
-  /** @type {PlainRecord[]} */
-  const writes = [];
-  for (const batch of batches) {
-    if (!Array.isArray(batch)) {
-      continue;
-    }
-    for (const write of batch) {
-      if (isRecord(write)) {
-        writes.push(write);
-      }
-    }
-  }
-  return writes;
-}
-
-/**
- * @param {unknown} batches
- * @param {string} memoName
- * @returns {boolean}
- */
-function hasToolMemoWrite(batches, memoName) {
-  return flattenStorageWrites(batches).some(
-    write =>
-      write.type === 'task' &&
-      isRecord(write.value) &&
-      write.value.kind === 'pi.tool' &&
-      isRecord(write.value.memos) &&
-      Object.hasOwn(write.value.memos, memoName),
-  );
-}
-
-/**
- * @param {unknown} batches
- * @returns {boolean}
- */
-function hasTerminalToolTaskWrite(batches) {
-  return flattenStorageWrites(batches).some(
-    write =>
-      write.type === 'task' &&
-      isRecord(write.value) &&
-      write.value.kind === 'pi.tool' &&
-      isRecord(write.value.state) &&
-      write.value.state.status === 'terminal',
-  );
-}
-
-/**
- * @param {unknown} storage
- * @param {(batches: unknown) => Promise<void> | void} beforeCommit
- * @returns {unknown}
- */
-function wrapStorageBeforeCommit(storage, beforeCommit) {
-  const target = assertRecord(storage, 'storage');
-  return new Proxy(target, {
-    get(obj, prop, receiver) {
-      if (prop === 'commit') {
-        const orig = assertFunction(Reflect.get(obj, 'commit', obj), 'storage.commit');
-        return async (/** @type {unknown} */ batches, /** @type {unknown} */ receive, /** @type {unknown} */ ctx) => {
-          await beforeCommit(batches);
-          return await Promise.resolve(Reflect.apply(orig, obj, [batches, receive, ctx]));
-        };
-      }
-      /** @type {unknown} */
-      const value = Reflect.get(obj, prop, receiver);
-      if (isCallable(value)) {
-        return (/** @type {unknown[]} */ ...args) => Reflect.apply(value, obj, args);
-      }
-      return value;
-    },
-  });
-}
-
-/**
- * @param {CellId} cell
- * @param {string} durableRoot
- * @param {string} expectedAncestor
- * @param {string} repoRoot
- * @returns {Promise<{ readonly host: DurableHost; readonly graph: Record<string, string> }>}
- */
-async function loadDurableHost(cell, durableRoot, expectedAncestor, repoRoot) {
-  const resolvedDurableEntry = realpathSync(fileURLToPath(import.meta.resolve('@earendil-works/pi-durable')));
-  const expectedDurableEntry = realpathSync(join(durableRoot, 'dist/index.js'));
-  strictEqual(
-    resolvedDurableEntry,
-    expectedDurableEntry,
-    `Cell ${cell} expected @earendil-works/pi-durable at ${expectedDurableEntry}, got ${resolvedDurableEntry}`,
-  );
-
-  const anchor = join(durableRoot, 'package.json');
-  const graph = verifyPackageGraph(
-    anchor,
-    expectedAncestor,
-    ['@earendil-works/pi-durable', '@earendil-works/chord', '@earendil-works/pi-ai', '@earendil-works/pi-schema'],
-    '1.12.0',
-    cell === 4 ? expectedAncestor : undefined,
-  );
-  graph['gr8r-studio/durable'] = join(repoRoot, 'extensions/durable/index.js');
-
-  const piAiDir = resolvePackageDir('@earendil-works/pi-ai', anchor);
-  const chordDir = resolvePackageDir('@earendil-works/chord', anchor);
-  const piCodemodeDir = resolvePackageDir('@earendil-works/pi-codemode', anchor);
-
-  const [durable, sqliteNode, codemodeMod, piCodemode, piAi, chordCtx] = await Promise.all([
-    importDynamicModule(join(durableRoot, 'dist/index.js')),
-    importDynamicModule(join(durableRoot, 'dist/storage/sqlite/node.js')),
-    importDynamicModule(join(durableRoot, 'dist/codemode/index.js')),
-    importDynamicModule(join(piCodemodeDir, 'dist/index.js')),
-    importDynamicModule(join(piAiDir, 'dist/index.js')),
-    importDynamicModule(join(chordDir, 'dist/context/index.js')),
-  ]);
-
-  if (cell === 3) {
-    assert.strictEqual(durable.StorageCapacityError, undefined, 'Cell 3 Official Durable 1.12.0 must NOT export StorageCapacityError');
-  } else {
-    assert.notEqual(durable.StorageCapacityError, undefined, 'Cell 4 Fitch Durable 1.12.0 MUST export StorageCapacityError');
-  }
-  assert.ok(chordCtx.BACKGROUND_CONTEXT !== undefined, 'chord/context must export BACKGROUND_CONTEXT');
-
-  return {
-    graph,
-    host: {
-      durable,
-      sqliteNode,
-      codemodeMod,
-      piCodemode,
-      piAi,
-      backgroundContext: chordCtx.BACKGROUND_CONTEXT,
-    },
-  };
-}
-
-/**
- * @param {DurableHost} host
- * @param {{
- *   readonly sqliteFile: string;
- *   readonly extensionOptions: DurableOptions;
- *   readonly responses: readonly unknown[];
- *   readonly withCodemode?: boolean | undefined;
- *   readonly beforeCommit?: ((batches: unknown) => Promise<void> | void) | undefined;
- * }} options
- * @returns {Promise<OpenedDurable>}
- */
-async function openDurableHarness(host, options) {
-  const helpers = getFauxHelpers(host);
-  const faux = helpers.fauxProvider({ provider: 'faux', models: [{ id: 'faux-1' }] });
-  callMethod(faux, 'setResponses', options.responses);
-  const models = helpers.createModels();
-  callMethod(models, 'setProvider', getProp(faux, 'provider'));
-
-  const registry = assertFunction(host.durable.createRegistry, 'durable.createRegistry')();
-
-  /** @type {unknown} */
-  let sandbox;
-  /** @type {unknown} */
-  let rawStorage;
-  /** @type {unknown} */
-  let harness;
-  let closed = false;
-
-  const close = async () => {
-    if (closed) {
-      return;
-    }
-    closed = true;
-    try {
-      if (harness !== undefined) {
-        await callAsyncMethod(harness, 'close', host.backgroundContext);
-      }
-    } finally {
-      try {
-        if (sandbox !== undefined && typeof getProp(sandbox, 'close') === 'function') {
-          await callAsyncMethod(sandbox, 'close');
-        }
-      } finally {
-        if (rawStorage !== undefined && typeof getProp(rawStorage, 'close') === 'function') {
-          await callAsyncMethod(rawStorage, 'close', host.backgroundContext);
-        }
-      }
-    }
-  };
-
-  try {
-    if (options.withCodemode === true) {
-      const createCodemodeExtension = assertFunction(host.codemodeMod.createCodemodeExtension, 'codemode.createCodemodeExtension');
-      const CodemodeSandboxCtor = assertConstructor(host.piCodemode.CodemodeSandbox, 'pi-codemode.CodemodeSandbox');
-      sandbox = new CodemodeSandboxCtor();
-      callMethod(registry, 'install', createCodemodeExtension({ sandbox, models: false }));
-    }
-
-    const gr8rExt = createGr8rDurableExtension(options.extensionOptions);
-    callMethod(registry, 'install', gr8rExt);
-
-    const openSqlite = assertFunction(host.sqliteNode.openNodeSqliteStorage, 'sqlite/node.openNodeSqliteStorage');
-    rawStorage = await Promise.resolve(openSqlite(options.sqliteFile));
-    const storage = options.beforeCommit === undefined ? rawStorage : wrapStorageBeforeCommit(rawStorage, options.beforeCommit);
-
-    const harnessObj = assertRecord(host.durable.Harness, 'durable.Harness');
-    const openFn = assertFunction(harnessObj.open, 'durable.Harness.open');
-    harness = await Promise.resolve(openFn(storage, { models, registry }, host.backgroundContext));
-    const root = await callAsyncMethod(harness, 'root', host.backgroundContext, {
-      agent: { model: { provider: 'faux', modelId: 'faux-1' } },
-    });
-
-    return { storage, harness, root, close };
-  } catch (error) {
-    await close().catch(() => undefined);
-    throw error;
-  }
-}
-
-/**
- * @param {DurableHost} host
- * @param {unknown} harness
- * @param {string} description
- * @returns {Promise<void>}
- */
-async function waitForHarnessQuiet(host, harness, description) {
-  await callAsyncMethod(harness, 'waitForIdle', host.backgroundContext);
-  await pollUntil(
-    () => {
-      const wake = assertRecord(callMethod(harness, 'wake'), 'harness.wake()');
-      return wake.active === false;
-    },
-    description,
-    20_000,
-  );
-  await callAsyncMethod(harness, 'waitForIdle', host.backgroundContext);
-}
-
-/**
- * @param {DurableHost} host
- * @param {unknown} conversation
- * @param {string} content
- * @returns {Promise<PlainRecord>}
- */
-async function submitAndWait(host, conversation, content) {
-  const submission = await callAsyncMethod(conversation, 'submit', { type: 'input', content }, host.backgroundContext);
-  return assertRecord(await callAsyncMethod(submission, 'wait', host.backgroundContext), 'settled submission');
-}
-
-/**
- * @param {DurableHost} host
- * @param {unknown} conversation
- * @returns {Promise<readonly PlainRecord[]>}
- */
-async function allConversationEntries(host, conversation) {
-  const page = assertRecord(await callAsyncMethod(conversation, 'entries', {}, 500, undefined, host.backgroundContext), 'conversation.entries');
-  const items = assertArray(page.items, 'entries.items');
-  return [...items].reverse().map((item, idx) => assertRecord(item, `entries.items[${idx}]`));
-}
-
-/**
- * @param {readonly PlainRecord[]} entries
- * @param {string} toolName
- * @returns {readonly PlainRecord[]}
- */
-function findToolResults(entries, toolName) {
-  /** @type {PlainRecord[]} */
-  const found = [];
-  for (const entry of entries) {
-    if (entry.kind !== 'pi.tool-result' || !Array.isArray(entry.model)) {
-      continue;
-    }
-    /** @type {unknown} */
-    const msg = entry.model[0];
-    if (isRecord(msg) && msg.toolName === toolName) {
-      found.push(msg);
-    }
-  }
-  return found;
-}
-
-/**
- * @param {string} text
- * @returns {string}
- */
-function extractTaskKey(text) {
-  const match = /\bAA-\d+\b/.exec(text);
-  assert.ok(match !== null, `Expected task key AA-<n> in: ${text}`);
-  return match[0];
-}
 
 /**
  * @param {DurableHost} host
@@ -502,7 +59,7 @@ async function checkCrudLifecycle(host, server, checks, keepTemp) {
     let createdKey = '';
     const responses = createRoutedResponder(ctx => {
       const last = lastNonSystemMessage(ctx);
-      if (last?.role === 'toolResult') {
+      if (last?.['role'] === 'toolResult') {
         const text = messageText(last);
         if (createdKey === '' && /Created AA-\d+/.test(text)) {
           createdKey = extractTaskKey(text);
@@ -544,18 +101,18 @@ async function checkCrudLifecycle(host, server, checks, keepTemp) {
         const results = findToolResults(await allConversationEntries(host, opened.root), 'gr8r');
         assert.equal(results.length, 6, `Expected 6 gr8r tool results, got ${results.length}`);
         for (const res of results) {
-          assert.notEqual(res.isError, true, `Unexpected tool error: ${messageText(res)}`);
+          assert.notEqual(res['isError'], true, `Unexpected tool error: ${messageText(res)}`);
         }
         assert.match(messageText(results[4]), /Durable CRUD Task/);
 
         const persisted = await server.api('GET', `/tasks/${encodeURIComponent(createdKey)}`);
-        const persistedTask = assertRecord(persisted.task, 'persisted.task');
-        assert.strictEqual(persistedTask.key, createdKey, 'Persisted task key mismatch');
-        assert.strictEqual(persistedTask.title, 'Durable CRUD Task', 'Persisted task title mismatch');
-        assert.strictEqual(persistedTask.status, 'done', 'Persisted task status must be done');
-        const persistedComments = assertArray(persisted.comments, 'persisted.comments');
+        const persistedTask = assertRecord(persisted['task'], 'persisted.task');
+        assert.strictEqual(persistedTask['key'], createdKey, 'Persisted task key mismatch');
+        assert.strictEqual(persistedTask['title'], 'Durable CRUD Task', 'Persisted task title mismatch');
+        assert.strictEqual(persistedTask['status'], 'done', 'Persisted task status must be done');
+        const persistedComments = assertArray(persisted['comments'], 'persisted.comments');
         assert.ok(
-          persistedComments.some(c => isRecord(c) && c.text === 'Durable note'),
+          persistedComments.some(c => isRecord(c) && c['text'] === 'Durable note'),
           `Expected persisted comment "Durable note", got ${JSON.stringify(persistedComments)}`,
         );
         return `task ${createdKey}: 6/6 actions succeeded & persisted (done + comment read-back verified)`;
@@ -585,7 +142,7 @@ async function checkReadCrashRecovery(host, server, checks, keepTemp) {
     const makeResponses = () =>
       createRoutedResponder(ctx => {
         const last = lastNonSystemMessage(ctx);
-        if (last?.role === 'toolResult') {
+        if (last?.['role'] === 'toolResult') {
           return makeTextMessage(helpers, 'READ_RECOVERED_OK');
         }
         return makeToolCallMessage(helpers, 'gr8r', { action: 'status' }, 'call-read-crash');
@@ -610,13 +167,7 @@ async function checkReadCrashRecovery(host, server, checks, keepTemp) {
           }
         },
       });
-      try {
-        const submission = await callAsyncMethod(opened1.root, 'submit', { type: 'input', content: 'RUN_READ' }, host.backgroundContext);
-        void callAsyncMethod(submission, 'wait', host.backgroundContext).catch(() => undefined);
-        await pollUntil(() => crashed, 'simulated read terminal crash', 10_000);
-      } finally {
-        await opened1.close();
-      }
+      await submitUntilCrash(host, opened1, 'RUN_READ', () => crashed, 'simulated read terminal crash');
       const afterCrashGets = countWorkspaceGets();
       assert.ok(afterCrashGets > beforeCrashGets, `Expected GET /api/workspace before crash (before=${beforeCrashGets}, after=${afterCrashGets})`);
 
@@ -630,7 +181,7 @@ async function checkReadCrashRecovery(host, server, checks, keepTemp) {
         await waitForHarnessQuiet(host, opened2.harness, 'read crash resume quiet');
         const results = findToolResults(await allConversationEntries(host, opened2.root), 'gr8r');
         assert.strictEqual(results.length, 1, 'Expected 1 recovered status tool result');
-        assert.notEqual(results[0]?.isError, true, `Recovered status failed: ${messageText(results[0])}`);
+        assert.notEqual(results[0]?.['isError'], true, `Recovered status failed: ${messageText(results[0])}`);
 
         const afterResumeGets = countWorkspaceGets();
         assert.ok(
@@ -638,9 +189,9 @@ async function checkReadCrashRecovery(host, server, checks, keepTemp) {
           `Expected fresh GET /api/workspace after SQLite reopen (beforeReopen=${afterCrashGets}, afterResume=${afterResumeGets})`,
         );
         const liveWorkspace = await server.api('GET', '/workspace');
-        const liveRev = liveWorkspace.rev;
+        const liveRev = liveWorkspace['rev'];
         assert.ok(typeof liveRev === 'number', 'Expected numeric workspace rev from ephemeral Gr8r server');
-        const liveProjectCount = assertArray(liveWorkspace.projects, 'workspace.projects').length;
+        const liveProjectCount = assertArray(liveWorkspace['projects'], 'workspace.projects').length;
         const expectedStatusLine = `connected, ${liveProjectCount} projects (rev ${liveRev}).`;
         const recoveredText = messageText(results[0]);
         assert.ok(recoveredText.includes(expectedStatusLine), `Expected recovered status output to include "${expectedStatusLine}", got: ${recoveredText}`);
@@ -686,9 +237,9 @@ async function checkPostReceiptWriteCrashRecovery(host, server, checks, keepTemp
         postCount += 1;
         /** @type {unknown} */
         const body = await response.clone().json();
-        const task = isRecord(body) && isRecord(body.task) ? body.task : undefined;
-        if (task !== undefined && typeof task.key === 'string') {
-          preCrashKey = task.key;
+        const task = isRecord(body) && isRecord(body['task']) ? body['task'] : undefined;
+        if (task !== undefined && typeof task['key'] === 'string') {
+          preCrashKey = task['key'];
         }
       }
       return response;
@@ -697,7 +248,7 @@ async function checkPostReceiptWriteCrashRecovery(host, server, checks, keepTemp
     const makeResponses = () =>
       createRoutedResponder(ctx => {
         const last = lastNonSystemMessage(ctx);
-        if (last?.role === 'toolResult') {
+        if (last?.['role'] === 'toolResult') {
           return makeTextMessage(helpers, 'POST_RECEIPT_DONE');
         }
         return makeToolCallMessage(helpers, 'gr8r', { action: 'task_create', project: 'AA', title }, 'call-post-receipt');
@@ -724,15 +275,17 @@ async function checkPostReceiptWriteCrashRecovery(host, server, checks, keepTemp
           }
         },
       });
-      try {
-        const submission = await callAsyncMethod(opened1.root, 'submit', { type: 'input', content: 'CREATE_POST_RECEIPT' }, host.backgroundContext);
-        void callAsyncMethod(submission, 'wait', host.backgroundContext).catch(() => undefined);
-        await pollUntil(() => crashed, 'simulated post-receipt crash before terminal settle', 10_000);
-        assert.equal(postCount, 1, `Expected exactly 1 POST /tasks before crash, got ${postCount}`);
-        assert.ok(preCrashKey !== '', 'Expected pre-crash POST /tasks response to return a task key');
-      } finally {
-        await opened1.close();
-      }
+      await submitUntilCrash(
+        host,
+        opened1,
+        'CREATE_POST_RECEIPT',
+        () => crashed,
+        'simulated post-receipt crash before terminal settle',
+        () => {
+          assert.equal(postCount, 1, `Expected exactly 1 POST /tasks before crash, got ${postCount}`);
+          assert.ok(preCrashKey !== '', 'Expected pre-crash POST /tasks response to return a task key');
+        },
+      );
 
       afterReopen = true;
       const opened2 = await openDurableHarness(host, {
@@ -746,7 +299,7 @@ async function checkPostReceiptWriteCrashRecovery(host, server, checks, keepTemp
         const results = findToolResults(await allConversationEntries(host, opened2.root), 'gr8r');
         assert.equal(results.length, 1, 'Expected 1 replayed tool result');
         const resultText = messageText(results[0]);
-        assert.notEqual(results[0]?.isError, true, `Post-receipt replay errored: ${resultText}`);
+        assert.notEqual(results[0]?.['isError'], true, `Post-receipt replay errored: ${resultText}`);
         const key = extractTaskKey(resultText);
         strictEqual(key, preCrashKey, `Resumed post-receipt key (${key}) must match pre-crash key (${preCrashKey})`);
         assert.equal(requestsAfterReopen, 0, `Post-receipt replay must make 0 HTTP requests after reopen, got ${requestsAfterReopen}`);
@@ -808,7 +361,7 @@ async function checkVerifiedAutoMidFlightRecovery(host, server, checks, keepTemp
     const makeResponses = () =>
       createRoutedResponder(ctx => {
         const last = lastNonSystemMessage(ctx);
-        if (last?.role === 'toolResult') {
+        if (last?.['role'] === 'toolResult') {
           return makeTextMessage(helpers, 'MIDFLIGHT_AUTO_OK');
         }
         return makeToolCallMessage(helpers, 'gr8r', { action: 'task_create', project: 'AA', title }, 'call-midflight-auto');
@@ -830,16 +383,18 @@ async function checkVerifiedAutoMidFlightRecovery(host, server, checks, keepTemp
           }
         },
       });
-      try {
-        const submission = await callAsyncMethod(opened1.root, 'submit', { type: 'input', content: 'CREATE_MIDFLIGHT_AUTO' }, host.backgroundContext);
-        void callAsyncMethod(submission, 'wait', host.backgroundContext).catch(() => undefined);
-        await pollUntil(() => crashed, 'mid-flight crash before gr8r.receipt commit', 10_000);
-        assert.equal(taskPosts.length, 1, `Expected 1 POST /tasks before crash, got ${taskPosts.length}`);
-        assert.equal(replayPosts.length, 0, `Expected 0 POST /idempotency/replay before crash, got ${replayPosts.length}`);
-        assert.ok((taskPosts[0]?.idempotencyKey ?? '') !== '', 'Pre-crash POST /tasks must send a non-empty Idempotency-Key');
-      } finally {
-        await opened1.close();
-      }
+      await submitUntilCrash(
+        host,
+        opened1,
+        'CREATE_MIDFLIGHT_AUTO',
+        () => crashed,
+        'mid-flight crash before gr8r.receipt commit',
+        () => {
+          assert.equal(taskPosts.length, 1, `Expected 1 POST /tasks before crash, got ${taskPosts.length}`);
+          assert.equal(replayPosts.length, 0, `Expected 0 POST /idempotency/replay before crash, got ${replayPosts.length}`);
+          assert.ok((taskPosts[0]?.idempotencyKey ?? '') !== '', 'Pre-crash POST /tasks must send a non-empty Idempotency-Key');
+        },
+      );
 
       const opened2 = await openDurableHarness(host, {
         sqliteFile,
@@ -852,7 +407,7 @@ async function checkVerifiedAutoMidFlightRecovery(host, server, checks, keepTemp
         const results = findToolResults(await allConversationEntries(host, opened2.root), 'gr8r');
         assert.equal(results.length, 1, 'Expected 1 recovered tool result');
         const text = messageText(results[0]);
-        assert.notEqual(results[0]?.isError, true, `Auto recovery failed: ${text}`);
+        assert.notEqual(results[0]?.['isError'], true, `Auto recovery failed: ${text}`);
         const recoveredKey = extractTaskKey(text);
 
         assert.equal(taskPosts.length, 1, `Expected exactly 1 POST /tasks total (no duplicate write on recovery), got ${taskPosts.length}`);
@@ -861,14 +416,14 @@ async function checkVerifiedAutoMidFlightRecovery(host, server, checks, keepTemp
         const recoveryPost = replayPosts[0];
         assert.ok(initialPost !== undefined && recoveryPost !== undefined);
         strictEqual(recoveryPost.idempotencyKey, initialPost.idempotencyKey, 'Recovery replay must send the exact same Idempotency-Key as pre-crash POST');
-        assert.strictEqual(recoveryPost.payload.method, 'POST', 'Recovery replay payload must carry original method POST');
-        assert.strictEqual(recoveryPost.payload.path, '/api/tasks', 'Recovery replay payload must carry original path /api/tasks');
+        assert.strictEqual(recoveryPost.payload['method'], 'POST', 'Recovery replay payload must carry original method POST');
+        assert.strictEqual(recoveryPost.payload['path'], '/api/tasks', 'Recovery replay payload must carry original path /api/tasks');
         assert.strictEqual(recoveryPost.replayHeader, 'true', 'Server must mark recovery response with x-idempotent-replay: true');
 
         const tasksRes = await server.api('GET', '/tasks?project=AA');
-        const matching = assertArray(tasksRes.tasks, 'server tasks').filter(t => isRecord(t) && t.title === title);
+        const matching = assertArray(tasksRes['tasks'], 'server tasks').filter(t => isRecord(t) && t['title'] === title);
         assert.strictEqual(matching.length, 1, `Expected exactly 1 task created on server for "${title}", found ${matching.length}`);
-        assert.strictEqual(assertRecord(matching[0], 'matching[0]').key, recoveredKey, 'Recovered key must match the single server task');
+        assert.strictEqual(assertRecord(matching[0], 'matching[0]')['key'], recoveredKey, 'Recovered key must match the single server task');
         return `auto-recovered ${recoveredKey} via x-idempotent-replay=true with 1 server task`;
       } finally {
         await opened2.close();
@@ -909,8 +464,8 @@ async function checkLegacyFailClosedUncertainRecovery(host, server, checks, keep
         const body = JSON.parse(await res.text());
         if (isRecord(body)) {
           const legacyBody = { ...body };
-          delete legacyBody.idempotencyKeys;
-          delete legacyBody.idempotencyReplayOnly;
+          delete legacyBody['idempotencyKeys'];
+          delete legacyBody['idempotencyReplayOnly'];
           return new Response(JSON.stringify(legacyBody), {
             status: res.status,
             headers: { 'content-type': 'application/json' },
@@ -923,7 +478,7 @@ async function checkLegacyFailClosedUncertainRecovery(host, server, checks, keep
     const makeResponses = () =>
       createRoutedResponder(ctx => {
         const last = lastNonSystemMessage(ctx);
-        if (last?.role === 'toolResult') {
+        if (last?.['role'] === 'toolResult') {
           return makeTextMessage(helpers, 'LEGACY_UNCERTAIN_ACK');
         }
         return makeToolCallMessage(helpers, 'gr8r', { action: 'task_create', project: 'AA', title }, 'call-midflight-legacy');
@@ -945,14 +500,16 @@ async function checkLegacyFailClosedUncertainRecovery(host, server, checks, keep
           }
         },
       });
-      try {
-        const submission = await callAsyncMethod(opened1.root, 'submit', { type: 'input', content: 'CREATE_MIDFLIGHT_LEGACY' }, host.backgroundContext);
-        void callAsyncMethod(submission, 'wait', host.backgroundContext).catch(() => undefined);
-        await pollUntil(() => crashed, 'legacy mid-flight crash before gr8r.receipt commit', 10_000);
-        assert.equal(postCount, 1, `Expected 1 POST /tasks before legacy crash, got ${postCount}`);
-      } finally {
-        await opened1.close();
-      }
+      await submitUntilCrash(
+        host,
+        opened1,
+        'CREATE_MIDFLIGHT_LEGACY',
+        () => crashed,
+        'legacy mid-flight crash before gr8r.receipt commit',
+        () => {
+          assert.equal(postCount, 1, `Expected 1 POST /tasks before legacy crash, got ${postCount}`);
+        },
+      );
 
       const opened2 = await openDurableHarness(host, {
         sqliteFile,
@@ -965,7 +522,7 @@ async function checkLegacyFailClosedUncertainRecovery(host, server, checks, keep
         const results = findToolResults(await allConversationEntries(host, opened2.root), 'gr8r');
         assert.equal(results.length, 1, 'Expected 1 uncertain tool result on legacy server');
         const msg = assertRecord(results[0], 'legacy tool result');
-        assert.equal(assertBoolean(msg.isError, 'legacy tool result isError'), true, 'Legacy mid-flight crash must return isError: true');
+        assert.equal(assertBoolean(msg['isError'], 'legacy tool result isError'), true, 'Legacy mid-flight crash must return isError: true');
         assert.match(messageText(msg), /uncertain/i, `Expected "uncertain" message, got: ${messageText(msg)}`);
         assert.equal(postCount, 1, `Legacy server recovery must NOT blindly resend POST /tasks; got ${postCount}`);
         return 'returned isError: true + uncertain with 1 POST total (no blind resend)';
@@ -996,7 +553,7 @@ async function checkForkAsOfIsolationAndCodemode(host, server, checks, keepTemp)
     let forkPromptObserved = '';
     const responses = createRoutedResponder(ctx => {
       const last = lastNonSystemMessage(ctx);
-      if (last?.role === 'toolResult') {
+      if (last?.['role'] === 'toolResult') {
         return makeTextMessage(helpers, `TOOL_OK:${messageText(last).slice(0, 60)}`);
       }
       const prompt = latestUserText(ctx);
@@ -1042,7 +599,7 @@ async function checkForkAsOfIsolationAndCodemode(host, server, checks, keepTemp)
         await submitAndWait(host, opened.root, 'CREATE_TASK_A');
         const rootEntriesAtFork = await allConversationEntries(host, opened.root);
         const forkEntry = rootEntriesAtFork.at(-1);
-        assert.ok(forkEntry !== undefined && forkEntry.id !== undefined, 'Expected entry id for fork');
+        assert.ok(forkEntry !== undefined && forkEntry['id'] !== undefined, 'Expected entry id for fork');
 
         // Mutate Task B on root BEFORE forking at forkEntry.id to genuinely prove historical `asOf` fork semantics!
         await submitAndWait(host, opened.root, 'CREATE_TASK_B');
@@ -1050,7 +607,7 @@ async function checkForkAsOfIsolationAndCodemode(host, server, checks, keepTemp)
         const forked = await callAsyncMethod(
           opened.root,
           'fork',
-          forkEntry.id,
+          forkEntry['id'],
           { ownership: { kind: 'ownerless' }, agent: { model: { provider: 'faux', modelId: 'faux-1' } } },
           host.backgroundContext,
         );
@@ -1068,16 +625,16 @@ async function checkForkAsOfIsolationAndCodemode(host, server, checks, keepTemp)
         assert.equal(forkPromptObserved.includes('ROOT_ONLY_TASK_B'), false, 'Fork prompt section must NOT see root post-fork task B');
 
         const liveWorkspace = await server.api('GET', '/workspace');
-        const liveRev = liveWorkspace.rev;
+        const liveRev = liveWorkspace['rev'];
         assert.ok(typeof liveRev === 'number', 'Expected numeric workspace rev from ephemeral Gr8r server');
-        const liveProjectCount = assertArray(liveWorkspace.projects, 'workspace.projects').length;
+        const liveProjectCount = assertArray(liveWorkspace['projects'], 'workspace.projects').length;
 
         await submitAndWait(host, opened.root, 'RUN_CODEMODE_GR8R');
         const codemodeResults = findToolResults(await allConversationEntries(host, opened.root), 'codemode');
         assert.equal(codemodeResults.length, 1, 'Expected 1 codemode tool result');
         const cm = assertRecord(codemodeResults[0], 'codemode result');
         const cmText = messageText(cm);
-        assert.notEqual(cm.isError, true, `Codemode tools.gr8r failed: ${cmText}`);
+        assert.notEqual(cm['isError'], true, `Codemode tools.gr8r failed: ${cmText}`);
         const expectedStatusLine = `connected, ${liveProjectCount} projects (rev ${liveRev}).`;
         assert.ok(cmText.includes(expectedStatusLine), `Codemode output missing live workspace status "${expectedStatusLine}": ${cmText}`);
 
@@ -1095,16 +652,16 @@ async function checkForkAsOfIsolationAndCodemode(host, server, checks, keepTemp)
 
 /** @returns {Promise<void>} */
 async function main() {
-  const cellNum = Number(process.env.COMPAT_CELL);
-  assert.ok(cellNum === 3 || cellNum === 4, `Expected COMPAT_CELL=3 or 4, got ${String(process.env.COMPAT_CELL)}`);
+  const cellNum = Number(process.env['COMPAT_CELL']);
+  assert.ok(cellNum === 3 || cellNum === 4, `Expected COMPAT_CELL=3 or 4, got ${String(process.env['COMPAT_CELL'])}`);
   /** @type {CellId} */
   const cell = cellNum;
   const label = cell === 3 ? 'Official Durable 1.12.0' : 'Fitch Durable 1.12.0';
-  const repoRoot = assertString(process.env.COMPAT_REPO_ROOT, 'COMPAT_REPO_ROOT');
-  const durableRoot = assertString(process.env.COMPAT_DURABLE_ROOT, 'COMPAT_DURABLE_ROOT');
-  const expectedAncestor = assertString(process.env.COMPAT_EXPECTED_ANCESTOR, 'COMPAT_EXPECTED_ANCESTOR');
-  const reportFile = process.env.COMPAT_REPORT_FILE;
-  const keepTemp = process.env.COMPAT_KEEP_TEMP === '1';
+  const repoRoot = assertString(process.env['COMPAT_REPO_ROOT'], 'COMPAT_REPO_ROOT');
+  const durableRoot = assertString(process.env['COMPAT_DURABLE_ROOT'], 'COMPAT_DURABLE_ROOT');
+  const expectedAncestor = assertString(process.env['COMPAT_EXPECTED_ANCESTOR'], 'COMPAT_EXPECTED_ANCESTOR');
+  const reportFile = process.env['COMPAT_REPORT_FILE'];
+  const keepTemp = process.env['COMPAT_KEEP_TEMP'] === '1';
 
   const startedAt = Date.now();
   /** @type {CellCheckResult[]} */

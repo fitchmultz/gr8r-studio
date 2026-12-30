@@ -12,36 +12,18 @@ import {
   assertJsonRecordResponse,
   buildIdempotencyReplayPayload,
   DEFAULT_TIMEOUT_MS,
-  DEFAULT_URL,
   fetchTaskViews,
   httpErrorDetail,
   markTaskSubtasksDone,
   normalizeApiBase,
-  normalizeTaskStatus,
   nullableOpt,
   parseApiBase,
   patchTasksBatch,
   resolveSessionAgentIdentity,
-  resolveSubtaskTargetId,
-  TASK_STATUS_ALIASES,
-  taskReceiptOptions,
+  SharedRequest,
 } from './client-helpers.js';
-import { asRecord, errorCode, errorMessage, isOutcomeUnknown, isRecord, optStr, parseJson } from './json.js';
+import { errorCode, errorMessage, isOutcomeUnknown, isRecord, optStr, parseJson } from './json.js';
 import { Gr8rTransports } from './transports.js';
-
-export {
-  annotateError,
-  assertJsonRecordResponse,
-  DEFAULT_URL,
-  httpErrorDetail,
-  normalizeApiBase,
-  normalizeTaskStatus,
-  nullableOpt,
-  resolveSessionAgentIdentity,
-  resolveSubtaskTargetId,
-  TASK_STATUS_ALIASES,
-  taskReceiptOptions,
-};
 
 /**
  * @typedef {import('./client-helpers.js').Gr8rError} Gr8rError
@@ -98,15 +80,12 @@ const SESSION_SCAN_CHUNK_BYTES = 65536;
  * @returns {string}
  */
 export function configFilePath(env = process.env) {
-  if (env.GR8R_CONFIG !== undefined && env.GR8R_CONFIG !== '') {
-    return env.GR8R_CONFIG;
+  if (env['GR8R_CONFIG'] !== undefined && env['GR8R_CONFIG'] !== '') {
+    return env['GR8R_CONFIG'];
   }
-  const base = env.XDG_CONFIG_HOME !== undefined && env.XDG_CONFIG_HOME !== '' ? env.XDG_CONFIG_HOME : path.join(os.homedir(), '.config');
+  const base = env['XDG_CONFIG_HOME'] !== undefined && env['XDG_CONFIG_HOME'] !== '' ? env['XDG_CONFIG_HOME'] : path.join(os.homedir(), '.config');
   return path.join(base, 'gr8r', 'config.json');
 }
-
-/** @type {{ key: string; config: UserConfig } | undefined} */
-let cachedConfig;
 
 /**
  * @param {EnvMap} [env]
@@ -118,19 +97,17 @@ export function readUserConfig(env = process.env) {
   if (!stat || stat.isCharacterDevice()) {
     return {};
   }
-  const { dev, ino, size, mtimeMs, ctimeMs } = stat;
-  const key = JSON.stringify([file, dev, ino, size, mtimeMs, ctimeMs]);
-  if (cachedConfig?.key !== key) {
-    const raw = fs.readFileSync(file, 'utf8');
-    let parsed;
-    try {
-      parsed = parseJson(raw);
-    } catch {
-      throw new Error(`Invalid JSON in configuration file: ${file}`);
-    }
-    cachedConfig = { key, config: asRecord(parsed) };
+  const raw = fs.readFileSync(file, 'utf8');
+  let parsed;
+  try {
+    parsed = parseJson(raw);
+  } catch (err) {
+    throw new Error(`Invalid JSON in configuration file: ${file}`, { cause: err });
   }
-  return { ...cachedConfig.config };
+  if (!isRecord(parsed)) {
+    throw new Error(`Configuration file must contain a JSON object: ${file}`);
+  }
+  return parsed;
 }
 
 /**
@@ -150,8 +127,8 @@ export function writeUserConfig(next, env = process.env) {
  * @returns {string}
  */
 export function resolveEffectiveApiBase(env = process.env) {
-  if (env.GR8R_URL !== undefined && env.GR8R_URL !== '') {
-    return normalizeApiBase(env.GR8R_URL);
+  if (env['GR8R_URL'] !== undefined && env['GR8R_URL'] !== '') {
+    return normalizeApiBase(env['GR8R_URL']);
   }
   const cfg = readUserConfig(env);
   return normalizeApiBase(firstNonEmpty(optStr(cfg, 'url')));
@@ -294,8 +271,8 @@ function parseSessionNameLine(line) {
   }
   try {
     const entry = parseJson(line);
-    if (isRecord(entry) && entry.type === 'session_info' && typeof entry.name === 'string' && entry.name.trim() !== '') {
-      return entry.name.trim();
+    if (isRecord(entry) && entry['type'] === 'session_info' && typeof entry['name'] === 'string' && entry['name'].trim() !== '') {
+      return entry['name'].trim();
     }
   } catch {
     // Ignore malformed or mid-write journal lines.
@@ -377,7 +354,7 @@ export function resolveSessionNameFromFile(file) {
  * @returns {string | undefined}
  */
 export function resolveSessionId(env = process.env) {
-  const trimmed = env.PI_SESSION_ID?.trim();
+  const trimmed = env['PI_SESSION_ID']?.trim();
   return trimmed !== undefined && trimmed !== '' ? trimmed : undefined;
 }
 
@@ -400,10 +377,10 @@ function resolveDefaultAgent(explicitAgent, env) {
   if (explicitAgent !== undefined) {
     return nullableOpt(explicitAgent) ?? null;
   }
-  if (env.GR8R_AGENT !== undefined) {
-    return nullableOpt(env.GR8R_AGENT) ?? null;
+  if (env['GR8R_AGENT'] !== undefined) {
+    return nullableOpt(env['GR8R_AGENT']) ?? null;
   }
-  return resolveSessionAgent({ name: env.PI_SESSION_NAME, file: env.PI_SESSION_FILE, id: resolveSessionId(env) }) ?? null;
+  return resolveSessionAgent({ name: env['PI_SESSION_NAME'], file: env['PI_SESSION_FILE'], id: resolveSessionId(env) }) ?? null;
 }
 
 /** @param {...(string | undefined)} values */
@@ -413,9 +390,9 @@ function firstNonEmpty(...values) {
 
 /** @param {string} apiBase @param {string | undefined} explicit @param {EnvMap} env */
 function resolveProxy(apiBase, explicit, env) {
-  const ambient = apiBase.startsWith('https:') ? firstNonEmpty(env.https_proxy, env.HTTPS_PROXY) : firstNonEmpty(env.http_proxy, env.HTTP_PROXY);
-  const proxy = normalizeProxyUrl(explicit ?? ambient ?? firstNonEmpty(env.all_proxy, env.ALL_PROXY));
-  const noProxy = env.no_proxy ?? env.NO_PROXY ?? (explicit !== undefined ? '' : 'localhost,127.0.0.1,::1');
+  const ambient = apiBase.startsWith('https:') ? firstNonEmpty(env['https_proxy'], env['HTTPS_PROXY']) : firstNonEmpty(env['http_proxy'], env['HTTP_PROXY']);
+  const proxy = normalizeProxyUrl(explicit ?? ambient ?? firstNonEmpty(env['all_proxy'], env['ALL_PROXY']));
+  const noProxy = env['no_proxy'] ?? env['NO_PROXY'] ?? (explicit !== undefined ? '' : 'localhost,127.0.0.1,::1');
   return { proxy, noProxy: proxy === '' ? '' : noProxy };
 }
 
@@ -430,8 +407,8 @@ function hasActiveToken(auth) {
 export class Gr8rClient {
   /** @readonly @type {boolean} */
   #ownsTransports;
-  /** @type {Promise<boolean> | undefined} */
-  #proxyProbe;
+  /** @readonly @type {SharedRequest<boolean>} */
+  #proxyProbe = new SharedRequest();
 
   /**
    * @param {EnvMap} [env]
@@ -448,9 +425,9 @@ export class Gr8rClient {
     const { url, token, proxy, agent, env = process.env, sessionId = resolveSessionId(env), signal, transports } = options;
     const cfg = readUserConfig(env);
     const configuredUrl = firstNonEmpty(optStr(cfg, 'url'));
-    const override = url ?? firstNonEmpty(env.GR8R_URL);
+    const override = url ?? firstNonEmpty(env['GR8R_URL']);
     this.apiBase = normalizeApiBase(override ?? configuredUrl);
-    this.explicitToken = firstNonEmpty(token, env.GR8R_TOKEN) ?? '';
+    this.explicitToken = firstNonEmpty(token, env['GR8R_TOKEN']) ?? '';
     if (this.explicitToken === '' && (override === undefined || (configuredUrl !== undefined && this.apiBase === parseApiBase(configuredUrl)))) {
       this.explicitToken = optStr(cfg, 'token') ?? '';
     }
@@ -459,7 +436,7 @@ export class Gr8rClient {
     this.signal = signal;
     this.#ownsTransports = !transports;
     this.transports = transports ?? new Gr8rTransports();
-    const route = resolveProxy(this.apiBase, proxy ?? env.GR8R_PROXY ?? optStr(cfg, 'proxy'), env);
+    const route = resolveProxy(this.apiBase, proxy ?? env['GR8R_PROXY'] ?? optStr(cfg, 'proxy'), env);
     this.proxy = route.proxy;
     this.transport = this.transports.get(this.apiBase, route.proxy, route.noProxy);
     /** @type {TransportAuthState | undefined} */
@@ -536,11 +513,7 @@ export class Gr8rClient {
     }
     const direct = this.transport;
     const p = new URL(TAILSCALE_PROXY);
-    // The probe belongs to the client, not whichever batch failed first.
-    this.#proxyProbe ??= probeTcpPort(p.hostname, Number(p.port), this.signal).finally(() => {
-      this.#proxyProbe = undefined;
-    });
-    const reachable = await this.#proxyProbe;
+    const reachable = await this.#proxyProbe.run(probeSignal => probeTcpPort(p.hostname, Number(p.port), probeSignal), signal);
     signal?.throwIfAborted();
     if (this.#hasProxy()) {
       return true;
@@ -578,7 +551,7 @@ export class Gr8rClient {
     if (token !== undefined && token !== '') {
       return token;
     }
-    if (body.authRequired === true) {
+    if (body['authRequired'] === true) {
       if (this.explicitToken !== '') {
         throw new Error(`Server at ${this.apiBase} requires an explicit token and rejected the configured one. Check GR8R_TOKEN or --token.`);
       }
@@ -778,10 +751,17 @@ export class Gr8rClient {
    * @param {string} ref
    * @param {string[] | undefined} targets
    * @param {MarkSubtasksDoneOptions} [options]
+   * @param {AbortSignal} [signal]
    * @returns {Promise<{ rev: unknown; task: JsonRecord; results: JsonRecord[] }>}
    */
-  markSubtasksDone(ref, targets, options) {
-    return markTaskSubtasksDone((method, apiPath, body, signal, reqOptions) => this.request(method, apiPath, body, signal, reqOptions), ref, targets, options);
+  markSubtasksDone(ref, targets, options, signal = this.signal) {
+    return markTaskSubtasksDone(
+      (method, apiPath, body, abort, reqOptions) => this.request(method, apiPath, body, abort, reqOptions),
+      ref,
+      targets,
+      options,
+      signal,
+    );
   }
 
   /**

@@ -191,8 +191,8 @@ export function errorMessage(err) {
   if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') {
     return String(err);
   }
-  if (isRecord(err) && typeof err.message === 'string') {
-    return err.message;
+  if (isRecord(err) && typeof err['message'] === 'string') {
+    return err['message'];
   }
   return String(err);
 }
@@ -202,8 +202,8 @@ export function errorMessage(err) {
  * @returns {string | undefined}
  */
 export function errorCode(err) {
-  if (isRecord(err) && typeof err.code === 'string') {
-    return err.code;
+  if (isRecord(err) && typeof err['code'] === 'string') {
+    return err['code'];
   }
   return;
 }
@@ -216,8 +216,8 @@ export function errorStatus(err) {
   if (err instanceof Error && 'status' in err && typeof err.status === 'number') {
     return err.status;
   }
-  if (isRecord(err) && typeof err.status === 'number') {
-    return err.status;
+  if (isRecord(err) && typeof err['status'] === 'number') {
+    return err['status'];
   }
   return;
 }
@@ -231,7 +231,7 @@ export function errorPayload(err) {
     return err.payload;
   }
   if (isRecord(err)) {
-    return err.payload;
+    return err['payload'];
   }
   return;
 }
@@ -245,7 +245,7 @@ export function isOutcomeUnknown(err) {
     return err.outcomeUnknown === true;
   }
   if (isRecord(err)) {
-    return err.outcomeUnknown === true;
+    return err['outcomeUnknown'] === true;
   }
   return false;
 }

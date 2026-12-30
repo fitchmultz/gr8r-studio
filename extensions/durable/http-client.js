@@ -10,6 +10,7 @@ import {
   normalizeApiBase,
   patchTasksBatch,
   resolveSessionAgentIdentity,
+  SharedRequest,
 } from '../../cli/client-helpers.js';
 import { asRecord, errorCode, errorMessage, optStr, parseJson } from '../../cli/json.js';
 
@@ -57,19 +58,19 @@ async function resolveRemoteConfig(executionEnv, env, context) {
   if (!executionEnv?.readTextFile) {
     return {};
   }
-  const root = first(env.XDG_CONFIG_HOME) ?? '~/.config';
-  const path = first(env.GR8R_CONFIG) ?? `${root.replace(/[\\/]+$/u, '')}/gr8r/config.json`;
+  const root = first(env['XDG_CONFIG_HOME']) ?? '~/.config';
+  const path = first(env['GR8R_CONFIG']) ?? `${root.replace(/[\\/]+$/u, '')}/gr8r/config.json`;
   const result = await executionEnv.readTextFile(path, context);
   context?.abortSignal?.throwIfAborted();
   const file = asRecord(result);
-  if (file.ok === false) {
-    if (errorCode(file.error) === 'not_found') {
+  if (file['ok'] === false) {
+    if (errorCode(file['error']) === 'not_found') {
       return {};
     }
-    if (errorCode(file.error) === 'aborted') {
+    if (errorCode(file['error']) === 'aborted') {
       throw new DOMException('Reading Gr8r config was aborted.', 'AbortError');
     }
-    throw new Error(`Could not read Gr8r config at ${path}: ${errorMessage(file.error)}`, { cause: file.error });
+    throw new Error(`Could not read Gr8r config at ${path}: ${errorMessage(file['error'])}`, { cause: file['error'] });
   }
   const text = typeof result === 'string' ? result : optStr(file, 'value');
   try {
@@ -104,9 +105,9 @@ function explicitToken(options, env) {
   if (options.authorizedRequest !== undefined) {
     return;
   }
-  const envUrl = first(env.GR8R_URL);
+  const envUrl = first(env['GR8R_URL']);
   const useEnvToken = matchesTokenOrigin(first(options.url, envUrl), envUrl);
-  return first(options.token, useEnvToken ? env.GR8R_TOKEN : undefined);
+  return first(options.token, useEnvToken ? env['GR8R_TOKEN'] : undefined);
 }
 
 /** @param {string | undefined} url @param {string | undefined} token */
@@ -123,8 +124,8 @@ export class FetchGr8rClient {
   #idempotentReplayOnly;
   /** @type {string | undefined} */
   #token;
-  /** @type {Promise<string> | undefined} */
-  #pending;
+  /** @readonly @type {SharedRequest<string>} */
+  #tokenRefresh = new SharedRequest();
 
   /**
    * @param {FetchOptions} [options]
@@ -134,7 +135,7 @@ export class FetchGr8rClient {
    */
   static async create(options = {}, executionEnv, context) {
     const env = options.env ?? readGlobalProcessEnv();
-    const url = first(options.url, env.GR8R_URL);
+    const url = first(options.url, env['GR8R_URL']);
     const useLocalToken = options.authorizedRequest === undefined;
     const token = explicitToken(options, env);
     const config =
@@ -159,15 +160,15 @@ export class FetchGr8rClient {
   /** @param {FetchOptions} [options] */
   constructor(options = {}) {
     const env = options.env ?? readGlobalProcessEnv();
-    const explicitUrl = first(options.url, env.GR8R_URL, options.defaultUrl);
+    const explicitUrl = first(options.url, env['GR8R_URL'], options.defaultUrl);
     const token = explicitToken(options, env);
     if (options.authorizedRequest === undefined) {
-      requireTokenUrl(explicitUrl, first(options.token, env.GR8R_TOKEN));
+      requireTokenUrl(explicitUrl, first(options.token, env['GR8R_TOKEN']));
     }
     this.apiBase = normalizeApiBase(explicitUrl ?? DEFAULT_URL);
     this.sessionId = options.sessionId;
-    const name = options.sessionName ?? env.PI_SESSION_NAME;
-    this.agent = first(options.agent, env.GR8R_AGENT) ?? resolveSessionAgentIdentity({ name, id: options.sessionId }) ?? null;
+    const name = options.sessionName ?? env['PI_SESSION_NAME'];
+    this.agent = first(options.agent, env['GR8R_AGENT']) ?? resolveSessionAgentIdentity({ name, id: options.sessionId }) ?? null;
     this.signal = options.signal;
     this.authorizedRequest = options.authorizedRequest;
     this.fetch = options.fetch ?? globalThis.fetch;
@@ -196,7 +197,7 @@ export class FetchGr8rClient {
     combined.throwIfAborted();
     try {
       if (this.authorizedRequest !== undefined) {
-        const { status, text, contentType } = await this.authorizedRequest({ method, path, headers, body: payload, signal: combined });
+        const { status, text, contentType } = await this.authorizedRequest({ method, path, headers: init.headers, body: payload, signal: combined });
         return { status, text, headers: contentType === null ? undefined : { 'content-type': contentType }, json: parseBody(text) };
       }
       const response = await this.fetch(this.apiBase + path, init);
@@ -214,6 +215,7 @@ export class FetchGr8rClient {
   /** @param {AbortSignal | undefined} signal */
   async #config(signal) {
     const res = await this.#send('GET', '/config', {}, undefined, signal);
+    signal?.throwIfAborted();
     if (res.status !== 200 && res.status !== 404 && res.status !== 405) {
       throw annotateError(new Error(`Failed to read ${this.apiBase}/config (HTTP ${res.status}): ${httpErrorDetail(res)}`), {
         status: res.status,
@@ -221,8 +223,8 @@ export class FetchGr8rClient {
       });
     }
     const config = res.status === 200 ? assertJsonRecordResponse(res, 'GET', `${this.apiBase}/config`) : {};
-    this.#idempotent = res.status === 200 && config.idempotencyKeys === true;
-    this.#idempotentReplayOnly = this.#idempotent && config.idempotencyReplayOnly === true;
+    this.#idempotent = res.status === 200 && config['idempotencyKeys'] === true;
+    this.#idempotentReplayOnly = this.#idempotent && config['idempotencyReplayOnly'] === true;
     return { status: res.status, config };
   }
 
@@ -260,7 +262,7 @@ export class FetchGr8rClient {
   async #bootstrap(signal) {
     const { status, config } = await this.#config(signal);
     const token = optStr(config, 'token');
-    if (status === 200 && config.authRequired === true && (token === undefined || token === '')) {
+    if (status === 200 && config['authRequired'] === true && (token === undefined || token === '')) {
       throw new Error(
         `Server at ${this.apiBase} requires an explicit token on non-Tailscale routes. Set GR8R_TOKEN, pass --token, or run "gr8r config set --token <token>".`,
       );
@@ -273,11 +275,12 @@ export class FetchGr8rClient {
 
   /** @param {AbortSignal | undefined} signal */
   async #refresh(signal) {
-    this.#pending ??= this.#bootstrap(signal).finally(() => {
-      this.#pending = undefined;
-    });
-    this.#token = await this.#pending;
-    return this.#token;
+    return await this.#tokenRefresh.run(async bootstrapSignal => {
+      const token = await this.#bootstrap(bootstrapSignal);
+      bootstrapSignal.throwIfAborted();
+      this.#token = token;
+      return token;
+    }, signal);
   }
 
   /** @param {string} rejected @param {AbortSignal | undefined} signal */
@@ -379,9 +382,16 @@ export class FetchGr8rClient {
    * @param {string} ref
    * @param {string[] | undefined} targets
    * @param {MarkSubtasksDoneOptions} [options]
+   * @param {AbortSignal} [signal]
    * @returns {Promise<{ rev: unknown; task: JsonRecord; results: JsonRecord[] }>}
    */
-  markSubtasksDone(ref, targets, options) {
-    return markTaskSubtasksDone((method, apiPath, body, signal, reqOptions) => this.request(method, apiPath, body, signal, reqOptions), ref, targets, options);
+  markSubtasksDone(ref, targets, options, signal = this.signal) {
+    return markTaskSubtasksDone(
+      (method, apiPath, body, abort, reqOptions) => this.request(method, apiPath, body, abort, reqOptions),
+      ref,
+      targets,
+      options,
+      signal,
+    );
   }
 }

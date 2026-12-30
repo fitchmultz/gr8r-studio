@@ -67,14 +67,14 @@ function validateImportedFilters(raw) {
   return filters.map(item => {
     if (
       !isPlainObject(item) ||
-      typeof item.f !== 'string' ||
-      !VIEW_FILTER_FIELDS.has(item.f) ||
-      (item.op !== 'is' && item.op !== 'not') ||
-      !isStringList(item.v)
+      typeof item['f'] !== 'string' ||
+      !VIEW_FILTER_FIELDS.has(item['f']) ||
+      (item['op'] !== 'is' && item['op'] !== 'not') ||
+      !isStringList(item['v'])
     ) {
       throw new DomainError('Invalid workspace export: malformed view filter.', 400);
     }
-    return { f: item.f, op: item.op, v: [...item.v] };
+    return { f: item['f'], op: item['op'], v: [...item['v']] };
   });
 }
 
@@ -84,37 +84,37 @@ function validateImportedView(input) {
     throw new DomainError('Invalid workspace export: malformed view state.', 400);
   }
   const raw = input;
-  const filters = validateImportedFilters(raw.filters);
+  const filters = validateImportedFilters(raw['filters']);
   const sort = validatedSort();
-  const group = raw.group ?? 'status';
+  const group = raw['group'] ?? 'status';
   if (typeof group !== 'string' || !Object.hasOwn(VIEW_GROUP_LABELS, group)) {
     throw new DomainError('Invalid workspace export: view has an invalid group.', 400);
   }
-  if (raw.q !== undefined && typeof raw.q !== 'string') {
+  if (raw['q'] !== undefined && typeof raw['q'] !== 'string') {
     throw new DomainError('Invalid workspace export: view search query must be a string.', 400);
   }
   const hidden = hiddenColumns();
   const colW = columnWidths();
   /** @type {Record<string,unknown>} */
-  const out = { filters, sort, group, q: raw.q ?? '', hidden, colW, showDone: raw.showDone === undefined ? true : Boolean(raw.showDone) };
-  if (raw.mode !== undefined) {
-    if (typeof raw.mode !== 'string' || !VIEW_MODE_SET.has(raw.mode)) {
+  const out = { filters, sort, group, q: raw['q'] ?? '', hidden, colW, showDone: raw['showDone'] === undefined ? true : Boolean(raw['showDone']) };
+  if (raw['mode'] !== undefined) {
+    if (typeof raw['mode'] !== 'string' || !VIEW_MODE_SET.has(raw['mode'])) {
       throw new DomainError('Invalid workspace export: view has an invalid mode.', 400);
     }
-    out.mode = raw.mode;
+    out['mode'] = raw['mode'];
   }
-  if (raw._projHidden !== undefined) {
-    out._projHidden = Boolean(raw._projHidden);
+  if (raw['_projHidden'] !== undefined) {
+    out['_projHidden'] = Boolean(raw['_projHidden']);
   }
   return out;
   function columnWidths() {
     /** @type {Record<string,number>} */
     const nextColW = {};
-    if (raw.colW !== undefined) {
-      if (!isPlainObject(raw.colW)) {
+    if (raw['colW'] !== undefined) {
+      if (!isPlainObject(raw['colW'])) {
         throw new DomainError('Invalid workspace export: view has an invalid column width.', 400);
       }
-      for (const [col, width] of Object.entries(raw.colW)) {
+      for (const [col, width] of Object.entries(raw['colW'])) {
         if (UNSAFE_OBJECT_IDS.has(col) || !SAFE_KEY_RE.test(col) || typeof width !== 'number' || !Number.isFinite(width) || width <= 0) {
           throw new DomainError('Invalid workspace export: view has an invalid column width.', 400);
         }
@@ -127,11 +127,11 @@ function validateImportedView(input) {
 
   function hiddenColumns() {
     let nextHidden = ['start', 'created', 'deps'];
-    if (raw.hidden !== undefined) {
-      if (!isStringList(raw.hidden) || raw.hidden.some(col => !SAFE_KEY_RE.test(col))) {
+    if (raw['hidden'] !== undefined) {
+      if (!isStringList(raw['hidden']) || raw['hidden'].some(col => !SAFE_KEY_RE.test(col))) {
         throw new DomainError('Invalid workspace export: view has invalid hidden columns.', 400);
       }
-      nextHidden = [...raw.hidden];
+      nextHidden = [...raw['hidden']];
     }
 
     return nextHidden;
@@ -139,16 +139,17 @@ function validateImportedView(input) {
 
   function validatedSort() {
     let nextSort = { f: 'manual', dir: 1 };
-    if (raw.sort !== undefined) {
+    if (raw['sort'] !== undefined) {
+      const rawSort = raw['sort'];
       if (
-        !isPlainObject(raw.sort) ||
-        typeof raw.sort.f !== 'string' ||
-        !Object.hasOwn(VIEW_SORT_LABELS, raw.sort.f) ||
-        (raw.sort.dir !== undefined && raw.sort.dir !== 1 && raw.sort.dir !== -1)
+        !isPlainObject(rawSort) ||
+        typeof rawSort['f'] !== 'string' ||
+        !Object.hasOwn(VIEW_SORT_LABELS, rawSort['f']) ||
+        (rawSort['dir'] !== undefined && rawSort['dir'] !== 1 && rawSort['dir'] !== -1)
       ) {
         throw new DomainError('Invalid workspace export: view has an invalid sort.', 400);
       }
-      nextSort = { f: raw.sort.f, dir: raw.sort.dir === -1 ? -1 : 1 };
+      nextSort = { f: rawSort['f'], dir: rawSort['dir'] === -1 ? -1 : 1 };
     }
 
     return nextSort;
@@ -157,13 +158,13 @@ function validateImportedView(input) {
 
 /** @param {unknown} raw @returns {WorkspaceState} */
 export function validateWorkspaceImport(raw) {
-  const candidate = isPlainObject(raw) && isPlainObject(raw.state) ? raw.state : raw;
-  if (!isPlainObject(candidate) || !isPlainObject(candidate.data) || 'activityTotal' in candidate.data) {
+  const candidate = isPlainObject(raw) && isPlainObject(raw['state']) ? raw['state'] : raw;
+  if (!isPlainObject(candidate) || !isPlainObject(candidate['data']) || 'activityTotal' in candidate['data']) {
     throw new DomainError('Choose a full Gr8r workspace JSON export.', 400);
   }
   const root = candidate;
-  assertCollections(candidate.data);
-  const data = candidate.data;
+  assertCollections(candidate['data']);
+  const data = candidate['data'];
 
   if (typeof data.me !== 'string' || !data.members.some(m => m.id === data.me)) {
     throw new DomainError('Invalid workspace export: active member "me" is missing.', 400);
@@ -174,7 +175,7 @@ export function validateWorkspaceImport(raw) {
   validateTasks();
   /** @type {WorkspaceState["views"]} */
   const emptyViews = {};
-  const prefs = { ...DEFAULT_PREFS, ...(isPlainObject(root.prefs) ? root.prefs : {}) };
+  const prefs = { ...DEFAULT_PREFS, hiddenProjects: [...DEFAULT_PREFS.hiddenProjects], ...(isPlainObject(root['prefs']) ? root['prefs'] : {}) };
   const normalized = structuredClone({ ...root, data, prefs, views: emptyViews, collapsed: false });
   normalizeColors();
   normalizeProjectsAndTasks();
@@ -183,15 +184,15 @@ export function validateWorkspaceImport(raw) {
   normalizeSavedViews();
   normalized.data.projOrder = normalized.data.projOrder.filter(id => typeof id === 'string' && projIds.has(id));
   normalizeViews();
-  normalized.collapsed = Boolean(root.collapsed);
+  normalized.collapsed = Boolean(root['collapsed']);
   return normalized;
   function normalizeViews() {
-    if (root.views !== undefined && !isPlainObject(root.views)) {
+    if (root['views'] !== undefined && !isPlainObject(root['views'])) {
       throw new DomainError('Invalid workspace export: views must be an object.', 400);
     }
     /** @type {WorkspaceState["views"]} */
     const cleanViews = {};
-    for (const [key, view] of Object.entries(root.views || {})) {
+    for (const [key, view] of Object.entries(root['views'] || {})) {
       if (!isSafeRecordId(key)) {
         throw new DomainError('Invalid workspace export: invalid view key.', 400);
       }
@@ -199,7 +200,7 @@ export function validateWorkspaceImport(raw) {
         if (!isPlainObject(view)) {
           throw new DomainError('Invalid workspace export: malformed sidebar view.', 400);
         }
-        cleanViews.sidebar = { idleOpen: Boolean(view.idleOpen) };
+        cleanViews['sidebar'] = { idleOpen: Boolean(view['idleOpen']) };
       } else {
         cleanViews[key] = validateImportedView(view);
       }
@@ -281,10 +282,10 @@ export function validateWorkspaceImport(raw) {
       if (typeof l.name !== 'string' || l.name.trim() === '') {
         throw new DomainError('Invalid workspace export: every label needs a name.', 400);
       }
-      l.c = normalizeImportColor(l.c, PCOLORS.indigo ?? '#5A67D8', 'label');
+      l.c = normalizeImportColor(l.c, PCOLORS['indigo'] ?? '#5A67D8', 'label');
     }
     for (const team of normalized.data.teams) {
-      team.c = normalizeImportColor(team.c, PCOLORS.indigo ?? '#5A67D8', 'team');
+      team.c = normalizeImportColor(team.c, PCOLORS['indigo'] ?? '#5A67D8', 'team');
     }
   }
 
@@ -328,7 +329,7 @@ export function validateWorkspaceImport(raw) {
 function assertCollections(data) {
   const template = createDefaultState().data;
 
-  if (!isPlainObject(data.ws) || typeof data.ws.name !== 'string' || data.ws.name.trim() === '') {
+  if (!isPlainObject(data['ws']) || typeof data['ws']['name'] !== 'string' || data['ws']['name'].trim() === '') {
     throw new DomainError('Choose a full Gr8r workspace JSON export.', 400);
   }
   for (const k of Object.keys(template)) {
@@ -345,10 +346,10 @@ function assertCollections(data) {
     /** @type {unknown[]} */
     const rows = data[k];
     for (const row of rows) {
-      if (!isPlainObject(row) || typeof row.id !== 'string' || !isSafeRecordId(row.id) || seen.has(row.id)) {
+      if (!isPlainObject(row) || typeof row['id'] !== 'string' || !isSafeRecordId(row['id']) || seen.has(row['id'])) {
         throw new DomainError(`Invalid workspace export: malformed or duplicate record in "${k}".`, 400);
       }
-      seen.add(row.id);
+      seen.add(row['id']);
     }
   }
 }

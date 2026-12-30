@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { numeric, parse, record, required, rows, string } from './json-helpers.js';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -9,7 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { Gr8rClient, resolveSessionNameFromFile, runCli, writeUserConfig } from '../../cli/gr8r.js';
+import { Gr8rClient, readUserConfig, resolveSessionNameFromFile, writeUserConfig } from '../../cli/client.js';
+import { runCli } from '../../cli/gr8r.js';
 import { Gr8rTransports } from '../../cli/transports.js';
 import { startServer } from '../server.js';
 
@@ -250,6 +251,22 @@ await test('task views share one proxy probe and retry late direct failures on t
   assert.equal(probes.mock.callCount(), 1);
 });
 
+await test('aborting one caller does not cancel a shared Tailscale proxy probe', async t => {
+  const proxy = await startEndpoint(t, (_req, res) => res.end());
+  const port = Number(new URL(proxy.url).port);
+  const connect = net.connect;
+  const probes = t.mock.method(net, 'connect', (/** @type {net.TcpNetConnectOpts} */ opts) => connect({ ...opts, port }));
+  using client = new Gr8rClient({ ...proxy, url: 'http://workspace.test.ts.net' });
+  const failed = Object.assign(new Error('no direct route'), { code: 'ENOTFOUND' });
+  const controller = new AbortController();
+  const cancelled = assert.rejects(client.tryProxy(failed, controller.signal), { name: 'AbortError' });
+  const remaining = client.tryProxy(failed);
+  controller.abort();
+  await cancelled;
+  assert.equal(await remaining, true);
+  assert.equal(probes.mock.callCount(), 1);
+});
+
 await test('concurrent clients refresh once on rotation, including blobs, and stop after a second rejection', async t => {
   let token = 'first';
   let status = 401;
@@ -407,7 +424,7 @@ async function invoke(args, { env, stdin = '', readStdin = () => Promise.resolve
   const code = await runCli(args, {
     ...(env === undefined ? {} : { env }),
     readStdin,
-    stdout: (/** @type {string} */ s) => out.push(s),
+    stdout: s => out.push(s.toString()),
     stderr: (/** @type {string} */ s) => err.push(s),
   });
   return { code, stdout: out.join('\n'), stderr: err.join('\n') };
@@ -439,14 +456,14 @@ await test('config set keeps tokens only for the same server and validates proxy
   const saved = () => parse(fs.readFileSync(env.GR8R_CONFIG, 'utf8'));
   await save('--url', env.GR8R_URL, '--token', env.GR8R_TOKEN);
   await save('--url', `${env.GR8R_URL}/api/#tasks`, '--proxy', 'direct');
-  assert.equal(saved().proxy, 'direct');
+  assert.equal(saved()['proxy'], 'direct');
   assert.equal((await invoke(['status'], config)).code, 0);
   await save('--url', `${env.GR8R_URL}/other`, '--proxy', 'localhost:8080/');
-  assert.equal(saved().token, undefined);
+  assert.equal(saved()['token'], undefined);
   await assert.rejects(save('--proxy', 'http://'), /Invalid proxy URL/);
-  assert.equal(saved().proxy, 'http://localhost:8080');
+  assert.equal(saved()['proxy'], 'http://localhost:8080');
   await save('--url', env.GR8R_URL, '--token', 'replacement');
-  assert.equal(saved().token, 'replacement');
+  assert.equal(saved()['token'], 'replacement');
 });
 
 await test('corrupt config is reported without overwriting it or exposing its contents', async t => {
@@ -461,6 +478,10 @@ await test('corrupt config is reported without overwriting it or exposing its co
     return true;
   });
   assert.equal(fs.readFileSync(env.GR8R_CONFIG, 'utf8'), broken);
+  for (const nonObject of ['[]', 'null', '42', '"private"']) {
+    fs.writeFileSync(env.GR8R_CONFIG, nonObject);
+    assert.throws(() => readUserConfig(env), /Configuration file must contain a JSON object/);
+  }
 });
 
 for (const failure of ['write', 'rename']) {
@@ -495,7 +516,7 @@ await test('pr-sync rejects invalid --pr numbers before contacting the server', 
       body += chunk;
     });
     req.on('end', () => {
-      requests.push([req.url, required(rows(parse(body).pullRequests)[0]).number]);
+      requests.push([req.url, required(rows(parse(body)['pullRequests'])[0])['number']]);
       res.end('{}');
     });
   });
@@ -665,6 +686,12 @@ async function downloadFixture(t) {
   return { dir, download };
 }
 
+await test('streaming a download uses injected stdout and cannot mix raw bytes with JSON', async t => {
+  const { download } = await downloadFixture(t);
+  assert.equal((await download('test.bin', '-o', '-')).stdout, 'contents');
+  await assert.rejects(download('test.bin', '-o', '-', '--json'), /Cannot use --json with --output -/);
+});
+
 await test('gr8r help shows command usage, supported flags, vocabulary, and examples', async () => {
   const task = await invoke(['task', 'create', '--help']);
   assert.equal(task.code, 0);
@@ -703,6 +730,7 @@ await test('gr8r help shows command usage, supported flags, vocabulary, and exam
 await test('gr8r help recognizes command groups and aliases and reports unknown commands', async () => {
   const top = await invoke([]);
   assert.match(top.stdout, /^gr8r — CLI for Gr8r Studio/);
+  assert.match(top.stdout, /0 {2}Success\n {2}1 {2}Runtime, API, or command failure\n {2}2 {2}Usage or argument error/);
   assert.deepEqual(await invoke(['--help']), top);
 
   const group = await invoke(['task', '--help']);
@@ -728,6 +756,17 @@ await test('gr8r help recognizes command groups and aliases and reports unknown 
   assert.equal(unknownCommand.code, 1);
   assert.match(unknownCommand.stderr, /Unknown command: no-such-command/);
   assert.match(unknownCommand.stderr, /gr8r --help/);
+});
+
+await test('CLI usage errors exit 2, while unknown commands still exit 1', () => {
+  const cli = fileURLToPath(new URL('../../cli/gr8r.js', import.meta.url));
+  const env = { GR8R_CONFIG: '/dev/null' };
+  for (const args of [['--unsupported'], ['task', 'view']]) {
+    const result = spawnSync(process.execPath, [cli, ...args], { env, encoding: 'utf8' });
+    assert.equal(result.status, 2, result.stderr);
+    assert.equal(result.stdout, '');
+  }
+  assert.equal(spawnSync(process.execPath, [cli, 'unknown'], { env }).status, 1);
 });
 
 await test('gr8r rejects operands that fixed-arity commands cannot consume', async () => {
@@ -779,14 +818,14 @@ async function startCliWorkspace(t) {
 await test('CLI preserves workspace defaults, dash-leading text, and server task sorting', async t => {
   const { json, run } = await startCliWorkspace(t);
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
-  const first = record((await json(['task', 'create', 'First', '--desc=-foo', '--priority', 'urgent', '--recur', 'Weekly'])).task);
-  assert.equal(first.descMarkdown, '-foo');
-  assert.equal(record((await json(['doc', 'create', 'Guide'])).doc).project, first.project);
+  const first = record((await json(['task', 'create', 'First', '--desc=-foo', '--priority', 'urgent', '--recur', 'Weekly']))['task']);
+  assert.equal(first['descMarkdown'], '-foo');
+  assert.equal(record((await json(['doc', 'create', 'Guide']))['doc'])['project'], first['project']);
   await json(['task', 'create', 'Second', '--priority', 'low']);
   const list = await run(['tasks', '--sort', 'ready', '--dir=-1']);
   assert.match(list.stdout, /Second[\s\S]*First/);
-  assert.match((await run(['project', 'view', string(first.project)])).stdout, /ASSIGNEE.*TITLE[\s\S]*First/);
-  assert.match((await run(['task', 'view', string(first.key)])).stdout, /Recur: Weekly/);
+  assert.match((await run(['project', 'view', string(first['project'])])).stdout, /ASSIGNEE.*TITLE[\s\S]*First/);
+  assert.match((await run(['task', 'view', string(first['key'])])).stdout, /Recur: Weekly/);
 });
 
 await test('task view keeps titles on one line without flattening Markdown', async t => {
@@ -809,11 +848,11 @@ await test('pr-sync reads piped JSON by default and preserves omitted PR fields 
   const pr = { repo: 'owner/repo', number: 42, title: 'AA-201 fix', headRef: 'topic', draft: true };
   await json(['pr-sync'], { stdin: JSON.stringify(pr) });
   await json(['pr-sync', '--repo', pr.repo, '--pr', '42', '--state', 'open']);
-  const linked = required(rows(record((await json(['task', 'view', 'AA-201'])).task).prs)[0]);
-  assert.deepEqual([linked.title, linked.headRef, linked.draft, linked.state], [pr.title, pr.headRef, true, 'open']);
+  const linked = required(rows(record((await json(['task', 'view', 'AA-201']))['task'])['prs'])[0]);
+  assert.deepEqual([linked['title'], linked['headRef'], linked['draft'], linked['state']], [pr.title, pr.headRef, true, 'open']);
   await json(['pr-sync', '--repo', pr.repo, '--pr', '42', '--state', 'closed']);
   await json(['pr-sync', '--repo', pr.repo, '--pr', '42', '--title', 'AA-201 done']);
-  assert.equal(required(rows(record((await json(['task', 'view', 'AA-201'])).task).prs)[0]).state, 'closed');
+  assert.equal(required(rows(record((await json(['task', 'view', 'AA-201']))['task'])['prs'])[0])['state'], 'closed');
 });
 
 await test('CLI follows inbox pages by default and respects an explicit limit', async t => {
@@ -823,10 +862,10 @@ await test('CLI follows inbox pages by default and respects an explicit limit', 
   await client.request('POST', '/sync', { baseRev: 0, state: { data: { tasks: [], notifs } } });
   const all = await json(['inbox', '--unread']);
   assert.deepEqual(
-    rows(all.notifications).map(n => n.id),
+    rows(all['notifications']).map(n => n['id']),
     notifs.reverse().map(n => n.id),
   );
-  assert.equal(rows((await json(['inbox', '--limit', '1'])).notifications).length, 1);
+  assert.equal(rows((await json(['inbox', '--limit', '1']))['notifications']).length, 1);
 });
 
 await test('the CLI shows an archived project on task creation and inspection', async t => {
@@ -837,27 +876,27 @@ await test('the CLI shows an archived project on task creation and inspection', 
   assert.match((await run(['task', 'view', 'AA-201'])).stdout, /project archived/);
   assert.match((await run(['tasks', '-p', 'AA'])).stdout, /project archived/);
   await json(['project', 'update', 'AA', '--restore']);
-  assert.equal(record((await json(['task', 'view', 'AA-201'])).task).projectArchived, false);
+  assert.equal(record((await json(['task', 'view', 'AA-201']))['task'])['projectArchived'], false);
   assert.doesNotMatch((await run(['task', 'view', 'AA-201'])).stdout, /archived/);
 });
 
 await test('batch updates commit once per resolved task and preserve the guarded revision', async t => {
   const { json, run } = await startCliWorkspace(t);
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
-  const task = record((await json(['task', 'create', 'First', '-p', 'AA'])).task);
-  const rev = numeric((await json(['task', 'create', 'Second', '-p', 'AA'])).rev);
-  const args = ['task', 'update', string(task.id), string(task.key), 'AA-202', '--comment', 'Once', '--if-rev', String(rev)];
+  const task = record((await json(['task', 'create', 'First', '-p', 'AA']))['task']);
+  const rev = numeric((await json(['task', 'create', 'Second', '-p', 'AA']))['rev']);
+  const args = ['task', 'update', string(task['id']), string(task['key']), 'AA-202', '--comment', 'Once', '--if-rev', String(rev)];
   const updated = await json(args);
-  assert.equal(updated.rev, rev + 2);
+  assert.equal(updated['rev'], rev + 2);
   assert.deepEqual(
-    rows(updated.results).map(item => [item.rev, record(item.task).key]),
+    rows(updated['results']).map(item => [item['rev'], record(item['task'])['key']]),
     [
       [rev + 1, 'AA-201'],
       [rev + 2, 'AA-202'],
     ],
   );
   await assert.rejects(run(args), /conflict/);
-  assert.equal(rows((await json(['task', 'view', string(task.id)])).comments).length, 1);
+  assert.equal(rows((await json(['task', 'view', string(task['id'])]))['comments']).length, 1);
 });
 
 await test('gr8r batches task views and changes, reports newly unblocked tasks, and records receipts', async t => {
@@ -866,8 +905,8 @@ await test('gr8r batches task views and changes, reports newly unblocked tasks, 
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
   await json(['project', 'create', 'Bravo', '--key', 'BB']);
   await json(['project', 'create', 'Other', '--key', 'CC']);
-  assert.equal(record((await json(['project', 'get', 'AA'])).project).key, 'AA');
-  const projects = rows((await json(['project', 'ls'])).projects).map(project => string(project.key));
+  assert.equal(record((await json(['project', 'get', 'AA']))['project'])['key'], 'AA');
+  const projects = rows((await json(['project', 'ls']))['projects']).map(project => string(project['key']));
   assert.deepEqual(new Set(projects.filter(key => ['AA', 'BB', 'CC'].includes(key))), new Set(['AA', 'BB', 'CC']));
 
   await json(['task', 'create', 'Foundation', '-p', 'AA', '--tag', 'backend', '--description', 'Original']);
@@ -896,56 +935,56 @@ await test('gr8r batches task views and changes, reports newly unblocked tasks, 
     ],
     withSession,
   );
-  const followTask = record(follow.task);
-  const followReceipt = record(followTask.receipt);
-  assert.deepEqual(followTask.depKeys, ['AA-201', 'AA-202']);
-  assert.equal(followTask.discoveredFromKey, 'AA-201');
-  assert.equal(followTask.descMarkdown, 'Initial body');
-  assert.equal(followReceipt.commit, 'first');
-  assert.equal(followReceipt.pr, 'owner/repo#1');
-  assert.equal(followReceipt.verified, 'Created the follow-up');
+  const followTask = record(follow['task']);
+  const followReceipt = record(followTask['receipt']);
+  assert.deepEqual(followTask['depKeys'], ['AA-201', 'AA-202']);
+  assert.equal(followTask['discoveredFromKey'], 'AA-201');
+  assert.equal(followTask['descMarkdown'], 'Initial body');
+  assert.equal(followReceipt['commit'], 'first');
+  assert.equal(followReceipt['pr'], 'owner/repo#1');
+  assert.equal(followReceipt['verified'], 'Created the follow-up');
   await json(['task', 'create', 'Second project', '-p', 'BB']);
   await json(['task', 'create', 'Third project', '-p', 'CC']);
   const receipt = await json(['task', 'set', 'AA-201', '--add-label', 'frontend', '--status', 'working', '--verified', 'Edits verified'], withSession);
-  const editedTask = record(receipt.task);
-  assert.deepEqual(editedTask.labels, ['backend', 'frontend']);
-  assert.equal(editedTask.status, 'progress');
-  assert.equal(record(editedTask.receipt).verified, 'Edits verified');
+  const editedTask = record(receipt['task']);
+  assert.deepEqual(editedTask['labels'], ['backend', 'frontend']);
+  assert.equal(editedTask['status'], 'progress');
+  assert.equal(record(editedTask['receipt'])['verified'], 'Edits verified');
   const updated = await json(['task', 'edit', 'AA-201', 'BB-201', '--label', 'backend', '--status', 'in_review']);
-  const updatedResults = rows(updated.results);
+  const updatedResults = rows(updated['results']);
   assert.deepEqual(
     updatedResults.map(item => {
-      const task = record(item.task);
-      return [task.key, task.status, task.labels];
+      const task = record(item['task']);
+      return [task['key'], task['status'], task['labels']];
     }),
     [
       ['AA-201', 'review', ['backend']],
       ['BB-201', 'review', ['backend']],
     ],
   );
-  assert.equal(updated.rev, required(updatedResults[1]).rev);
+  assert.equal(updated['rev'], required(updatedResults[1])['rev']);
 
   const listed = await json(['task', 'ls', '-p', 'AA,BB', '-s', 'in-review,queued', '-n', '20']);
-  assert.deepEqual(new Set(rows(listed.tasks).map(task => task.key)), new Set(['AA-201', 'AA-202', 'AA-203', 'BB-201']));
+  assert.deepEqual(new Set(rows(listed['tasks']).map(task => task['key'])), new Set(['AA-201', 'AA-202', 'AA-203', 'BB-201']));
   const limited = await json(['tasks', '-p', 'AA,BB', '--sort', 'title', '-n', '1']);
   assert.deepEqual(
-    rows(limited.tasks).map(task => task.key),
+    rows(limited['tasks']).map(task => task['key']),
     ['AA-203'],
   );
 
   const single = await json(['task', 'get', 'AA-201']);
-  assert.equal(record(single.task).key, 'AA-201');
-  assert.ok(Array.isArray(single.subIssues));
-  assert.ok(Array.isArray(single.comments));
-  assert.ok(Array.isArray(single.activity));
+  assert.equal(record(single['task'])['key'], 'AA-201');
+  assert.ok(Array.isArray(single['subIssues']));
+  assert.ok(Array.isArray(single['comments']));
+  assert.ok(Array.isArray(single['activity']));
   const many = await json(['task', 'show', 'AA-201', 'AA-203']);
-  const shownTasks = rows(many.tasks);
+  const shownTasks = rows(many['tasks']);
   assert.deepEqual(
-    shownTasks.map(task => task.key),
+    shownTasks.map(task => task['key']),
     ['AA-201', 'AA-203'],
   );
-  assert.ok(Array.isArray(required(shownTasks[0]).comments));
-  assert.ok(Array.isArray(required(shownTasks[1]).activity));
+  assert.ok(Array.isArray(required(shownTasks[0])['comments']));
+  assert.ok(Array.isArray(required(shownTasks[1])['activity']));
   const done = await json(
     ['task', 'complete', 'AA-201', 'BB-201', '--comment', '-', '--commit', 'abc', '--pr', 'owner/repo#2', '--verified', 'Checks passed'],
     {
@@ -953,20 +992,20 @@ await test('gr8r batches task views and changes, reports newly unblocked tasks, 
       stdin: 'Verified live\nSecond line',
     },
   );
-  const completed = rows(done.results);
+  const completed = rows(done['results']);
   assert.deepEqual(
-    completed.map(item => record(item.task).status),
+    completed.map(item => record(item['task'])['status']),
     ['done', 'done'],
   );
   const firstResult = required(completed[0]);
-  assert.equal(firstResult.unblocked, undefined);
-  assert.equal(record(record(firstResult.task).receipt).sessionId, withSession.env.PI_SESSION_ID);
+  assert.equal(firstResult['unblocked'], undefined);
+  assert.equal(record(record(firstResult['task'])['receipt'])['sessionId'], withSession.env.PI_SESSION_ID);
   // Repeating task done from a second session without new receipt flags preserves the original completion receipt.
   await json(['task', 'done', 'AA-201'], { env: { ...env, PI_SESSION_ID: 'other-session-999', PI_SESSION_NAME: 'other worker' } });
   const repeated = await json(['task', 'view', 'AA-201']);
-  const originalReceipt = record(record(repeated.task).receipt);
-  assert.equal(originalReceipt.sessionId, withSession.env.PI_SESSION_ID);
-  assert.equal(originalReceipt.agent, 'pi:batch worker');
+  const originalReceipt = record(record(repeated['task'])['receipt']);
+  assert.equal(originalReceipt['sessionId'], withSession.env.PI_SESSION_ID);
+  assert.equal(originalReceipt['agent'], 'pi:batch worker');
   const cancellation = await run(['task', 'cancel', 'AA-202']);
   assert.match(cancellation.stdout, /Unblocked: AA-203 \(Follow-up\)/);
   const view = await run(['task', 'view', 'AA-201', 'AA-203']);
@@ -980,18 +1019,18 @@ await test('gr8r batches task views and changes, reports newly unblocked tasks, 
   /** @type {string[]} */
   const output = [];
   const args = ['task', 'update', 'AA-203', 'AA-999', 'AA-202', '--status', 'started', '--json'];
-  await assert.rejects(runCli(args, { env, stdout: (/** @type {string} */ line) => output.push(line) }), {
+  await assert.rejects(runCli(args, { env, stdout: line => output.push(line.toString()) }), {
     message: 'Stopped at AA-999: Task not found: AA-999',
   });
   assert.deepEqual(
-    rows(parse(output.join('\n')).results).map(result => record(result.task).key),
+    rows(parse(output.join('\n'))['results']).map(result => record(result['task'])['key']),
     ['AA-203'],
   );
   assert.deepEqual(
-    rows((await json(['task', 'view', 'AA-203', 'AA-202'])).tasks).map(task => task.status),
+    rows((await json(['task', 'view', 'AA-203', 'AA-202']))['tasks']).map(task => task['status']),
     ['progress', 'canceled'],
   );
-  assert.equal(rows((await json(['activity', '-n', '1'])).activity).length, 1);
+  assert.equal(rows((await json(['activity', '-n', '1']))['activity']).length, 1);
 });
 
 await test('gr8r reads stdin only when explicitly passed - and handles open pipes without reading stdin', async t => {
@@ -1002,61 +1041,61 @@ await test('gr8r reads stdin only when explicitly passed - and handles open pipe
       await json(['task', 'create', 'Write it', '-p', 'AA', '--desc', '-', '--subtask', 'First', '--subtask', 'Second', '--subtask', 'Third'], {
         stdin: 'Piped **description**.',
       })
-    ).task,
+    )['task'],
   );
-  assert.equal(task.descMarkdown, 'Piped **description**.');
+  assert.equal(task['descMarkdown'], 'Piped **description**.');
   const updated = record(
     (
       await json(['task', 'update', 'AA-201', '--status', 'active'], {
         readStdin: () => assert.fail('Task update must not read inherited stdin'),
       })
-    ).task,
+    )['task'],
   );
-  assert.equal(updated.descMarkdown, task.descMarkdown);
-  assert.equal(updated.status, 'progress');
+  assert.equal(updated['descMarkdown'], task['descMarkdown']);
+  assert.equal(updated['status'], 'progress');
   const append = await json(['task', 'update', 'AA-201', '--append-desc', '-'], { stdin: 'Explicit appendix' });
-  assert.match(string(record(append.task).descMarkdown), /Explicit appendix/);
+  assert.match(string(record(append['task'])['descMarkdown']), /Explicit appendix/);
   const doc = await json(['doc', 'create', 'Runbook', '-p', 'AA', '--body', '-'], { stdin: 'Piped **runbook**.' });
-  assert.equal(record(doc.doc).bodyMarkdown, 'Piped **runbook**.');
-  assert.equal(required(rows((await json(['doc', 'list', '-p', 'AA'])).docs)[0]).slug, 'runbook');
-  assert.equal(record((await json(['doc', 'show', 'runbook', '-p', 'AA'])).doc).bodyMarkdown, 'Piped **runbook**.');
+  assert.equal(record(doc['doc'])['bodyMarkdown'], 'Piped **runbook**.');
+  assert.equal(required(rows((await json(['doc', 'list', '-p', 'AA']))['docs'])[0])['slug'], 'runbook');
+  assert.equal(record((await json(['doc', 'show', 'runbook', '-p', 'AA']))['doc'])['bodyMarkdown'], 'Piped **runbook**.');
 
-  const comment = record((await json(['task', 'comment', 'AA-201', '--body', '-', '--needs-owner'], { stdin: 'Piped **comment**.' })).comment);
-  assert.equal(comment.text, 'Piped **comment**.');
-  const changed = await json(['comment', 'update', 'AA-201', string(comment.id), '--body', '-'], { stdin: 'Edited from stdin.' });
-  const changedComment = record(changed.comment);
-  assert.equal(changedComment.text, 'Edited from stdin.');
-  assert.equal(changedComment.needsOwner, true);
-  assert.equal(changedComment.taskKey, 'AA-201');
+  const comment = record((await json(['task', 'comment', 'AA-201', '--body', '-', '--needs-owner'], { stdin: 'Piped **comment**.' }))['comment']);
+  assert.equal(comment['text'], 'Piped **comment**.');
+  const changed = await json(['comment', 'update', 'AA-201', string(comment['id']), '--body', '-'], { stdin: 'Edited from stdin.' });
+  const changedComment = record(changed['comment']);
+  assert.equal(changedComment['text'], 'Edited from stdin.');
+  assert.equal(changedComment['needsOwner'], true);
+  assert.equal(changedComment['taskKey'], 'AA-201');
   for (const command of [
     ['task', 'view'],
     ['comment', 'list'],
   ]) {
     assert.match((await run([...command, 'AA-201'])).stdout, /\[NEEDS OWNER\] \(edited\).*Edited from stdin\./);
   }
-  const cleared = await json(['comment', 'update', 'AA-201', string(comment.id), '--clear-needs-owner'], {
+  const cleared = await json(['comment', 'update', 'AA-201', string(comment['id']), '--clear-needs-owner'], {
     readStdin: () => assert.fail('Flag-only comment update must not read inherited stdin'),
   });
-  const clearedComment = record(cleared.comment);
-  assert.equal(clearedComment.needsOwner, false);
-  assert.equal(clearedComment.text, 'Edited from stdin.');
-  assert.equal(rows((await json(['inbox', '-n', '1'])).notifications).length, 1);
+  const clearedComment = record(cleared['comment']);
+  assert.equal(clearedComment['needsOwner'], false);
+  assert.equal(clearedComment['text'], 'Edited from stdin.');
+  assert.equal(rows((await json(['inbox', '-n', '1']))['notifications']).length, 1);
 
   assert.match((await run(['subtask', 'ls', 'AA-201'])).stdout, /1\. \[ \].*First/);
   await assert.rejects(json(['subtask', 'done', 'AA-201', '1', 'Missing']), /Subtask "Missing" not found/);
-  assert.equal(record((await json(['task', 'view', 'AA-201'])).task).subtaskDoneCount, 0);
+  assert.equal(record((await json(['task', 'view', 'AA-201']))['task'])['subtaskDoneCount'], 0);
   const checked = await json(['subtask', 'check', 'AA-201', '1', 'SECOND']);
   assert.deepEqual(
-    rows(checked.results).map(item => {
-      const subtask = record(item.subtask);
-      return [subtask.title, subtask.done];
+    rows(checked['results']).map(item => {
+      const subtask = record(item['subtask']);
+      return [subtask['title'], subtask['done']];
     }),
     [
       ['First', true],
       ['Second', true],
     ],
   );
-  assert.equal(record((await json(['subtask', 'done', 'AA-201', '--all'])).task).subtaskDoneCount, 3);
+  assert.equal(record((await json(['subtask', 'done', 'AA-201', '--all']))['task'])['subtaskDoneCount'], 3);
 
   // Slow producer (>50ms) piped with `--desc -` reads to EOF instead of silently dropping text, while an open pipe without `-` never blocks.
   const cliPath = fileURLToPath(new URL('../../cli/gr8r.js', import.meta.url));
@@ -1074,14 +1113,20 @@ await test('gr8r reads stdin only when explicitly passed - and handles open pipe
     child.stderr.on('data', (/** @type {Buffer} */ d) => {
       err += d.toString();
     });
-    child.on('error', reject);
-    setTimeout(() => {
+    const sendInput = setTimeout(() => {
       child.stdin.end('Delayed **spec body**');
     }, 120);
-    child.on('close', code => resolve({ code, out, err }));
+    child.once('error', error => {
+      clearTimeout(sendInput);
+      reject(error);
+    });
+    child.once('close', code => {
+      clearTimeout(sendInput);
+      resolve({ code, out, err });
+    });
   });
   assert.equal(slowPipeCreate.code, 0, slowPipeCreate.err);
-  assert.equal(record(parse(slowPipeCreate.out).task).descMarkdown, 'Delayed **spec body**');
+  assert.equal(record(parse(slowPipeCreate.out)['task'])['descMarkdown'], 'Delayed **spec body**');
 
   /** @type {{code: number | null, out: string, err: string}} */
   const openPipeCreate = await new Promise((resolve, reject) => {
@@ -1104,7 +1149,7 @@ await test('gr8r reads stdin only when explicitly passed - and handles open pipe
     });
   });
   assert.equal(openPipeCreate.code, 0, openPipeCreate.err);
-  assert.equal(record(parse(openPipeCreate.out).task).title, 'From open pipe');
+  assert.equal(record(parse(openPipeCreate.out)['task'])['title'], 'From open pipe');
 });
 
 await test('gr8r preserves startup session-info records past 64 KiB, prefers later renames, and forwards claim TTL and session ID', async t => {
@@ -1134,81 +1179,17 @@ await test('gr8r preserves startup session-info records past 64 KiB, prefers lat
   await json(['project', 'create', 'Alpha', '--key', 'AA']);
   await json(['task', 'create', 'First work item', '-p', 'AA']);
   await json(['task', 'create', 'Second work item', '-p', 'AA']);
-  const first = record((await json(['task', 'claim', 'AA-201', '--ttl', '3h'], opts)).task);
-  assert.equal(first.claimedBy, 'pi:recent worker');
-  assert.equal(first.claimedSessionId, 'sess-42');
-  assert.equal(numeric(first.claimExpiresAt) - numeric(first.claimedAt), 3 * 60 * 60 * 1000);
-  const next = record((await json(['task', 'claim', '--next', '-p', 'AA', '--ttl', '15m'], opts)).task);
-  assert.equal(next.key, 'AA-202');
-  assert.equal(next.claimedSessionId, 'sess-42');
-  assert.equal(numeric(next.claimExpiresAt) - numeric(next.claimedAt), 15 * 60 * 1000);
-  const renewed = record((await json(['task', 'claim', 'AA-202', '--ttl', '4h'], opts)).task);
-  assert.equal(numeric(renewed.claimExpiresAt) - numeric(renewed.claimedAt), 4 * 60 * 60 * 1000);
-  assert.ok(numeric(renewed.claimExpiresAt) > numeric(next.claimExpiresAt));
-});
-
-await test('gr8r sends only GitHub credentials to GitHub and refreshes task PRs without unlinking them', async t => {
-  const { env, json } = await startCliWorkspace(t);
-  /** @type {unknown[]} */
-  const requests = [];
-  let includeTask = true;
-  const mergedAt = '2026-12-01T11:53:00Z';
-  const github = http.createServer((req, res) => {
-    const number = Number(required(req.url).split('/').at(-1));
-    requests.push({ path: req.url, authorization: req.headers.authorization });
-    res.writeHead(200, { 'content-type': 'application/json' }).end(
-      JSON.stringify({
-        title: includeTask ? 'AA-201 initial title' : `Updated title for #${String(number)}`,
-        body: 'No reference here',
-        state: includeTask || number === 12 ? 'open' : 'closed',
-        merged_at: !includeTask && number === 11 ? mergedAt : null,
-        head: { ref: 'topic' },
-        html_url: `https://github.com/owner/repo/pull/${String(number)}`,
-      }),
-    );
-  });
-  const githubUrl = await listen(github);
-  t.after(() => github[Symbol.asyncDispose]());
-  const nodeFetch = globalThis.fetch;
-  t.mock.method(globalThis, 'fetch', (/** @type {string | URL} */ target, /** @type {Parameters<typeof fetch>[1]} */ init) => {
-    const url = new URL(target);
-    assert.equal(url.origin, 'https://api.github.com');
-    return nodeFetch(githubUrl + url.pathname, init);
-  });
-
-  await json(['project', 'create', 'Alpha', '--key', 'AA']);
-  await json(['task', 'create', 'Work item', '-p', 'AA']);
-  await json(['--url', env.GR8R_URL, 'pr-sync', '--url', 'https://github.com/owner/repo/pull/11', '--url=https://github.com/owner/repo/pull/12'], {
-    env: { ...env, GITHUB_TOKEN: env.GR8R_TOKEN },
-  });
-  assert.deepEqual(requests.splice(0), [
-    { path: '/repos/owner/repo/pulls/11', authorization: undefined },
-    { path: '/repos/owner/repo/pulls/12', authorization: undefined },
-  ]);
-  assert.deepEqual(
-    rows(record((await json(['task', 'view', 'AA-201'])).task).prs).map(pr => pr.number),
-    [11, 12],
-  );
-  includeTask = false;
-  await json(['pr-sync', '--task', 'AA-201'], { env: { ...env, GITHUB_TOKEN: 'github-only' } });
-  assert.deepEqual(requests.splice(0), [
-    { path: '/repos/owner/repo/pulls/11', authorization: 'Bearer github-only' },
-    { path: '/repos/owner/repo/pulls/12', authorization: 'Bearer github-only' },
-  ]);
-  const task = record((await json(['task', 'view', 'AA-201'])).task);
-  assert.deepEqual(
-    rows(task.prs).map(pr => [pr.number, pr.title, pr.state]),
-    [
-      [11, 'Updated title for #11', 'merged'],
-      [12, 'Updated title for #12', 'open'],
-    ],
-  );
-  assert.equal(required(rows(task.prs)[0]).mergedAt, Date.parse(mergedAt));
-  assert.equal(required(rows(task.prs)[0]).mergedAtExact, true);
-  await json(['pr-sync', 'https://github.com/owner/repo/pull/12']);
-  assert.deepEqual(requests.splice(0), [{ path: '/repos/owner/repo/pulls/12', authorization: undefined }]);
-  await assert.rejects(json(['pr-sync', '--url', 'https://example.org/owner/repo/pull/11']), /Expected a GitHub pull request URL/);
-  assert.deepEqual(requests, []);
+  const first = record((await json(['task', 'claim', 'AA-201', '--ttl', '3h'], opts))['task']);
+  assert.equal(first['claimedBy'], 'pi:recent worker');
+  assert.equal(first['claimedSessionId'], 'sess-42');
+  assert.equal(numeric(first['claimExpiresAt']) - numeric(first['claimedAt']), 3 * 60 * 60 * 1000);
+  const next = record((await json(['task', 'claim', '--next', '-p', 'AA', '--ttl', '15m'], opts))['task']);
+  assert.equal(next['key'], 'AA-202');
+  assert.equal(next['claimedSessionId'], 'sess-42');
+  assert.equal(numeric(next['claimExpiresAt']) - numeric(next['claimedAt']), 15 * 60 * 1000);
+  const renewed = record((await json(['task', 'claim', 'AA-202', '--ttl', '4h'], opts))['task']);
+  assert.equal(numeric(renewed['claimExpiresAt']) - numeric(renewed['claimedAt']), 4 * 60 * 60 * 1000);
+  assert.ok(numeric(renewed['claimExpiresAt']) > numeric(next['claimExpiresAt']));
 });
 
 await test('gr8r CLI manages config, projects, tasks, Markdown stdin, subtasks, comments, and HTTP CONNECT proxy', async t => {
@@ -1261,19 +1242,19 @@ await test('gr8r CLI manages config, projects, tasks, Markdown stdin, subtasks, 
   r = await invoke(['config', 'show', '--json'], { env });
   assert.equal(r.code, 0);
   const cfgInfo = parse(r.stdout);
-  assert.equal(cfgInfo.reachable, true);
-  assert.equal(cfgInfo.proxy, proxy.url);
+  assert.equal(cfgInfo['reachable'], true);
+  assert.equal(cfgInfo['proxy'], proxy.url);
   assert.ok(proxy.hits >= 2);
 
   r = await invoke(['project', 'create', 'Pi Durable', '--key', 'PID', '--status', 'active', '--json'], { env });
   const createdProj = parse(r.stdout);
-  assert.equal(record(createdProj.project).key, 'PID');
+  assert.equal(record(createdProj['project'])['key'], 'PID');
 
   r = await invoke(['project', 'update', 'PID', '--add-milestone', 'GA@2026-11-30', '--json'], { env });
-  assert.deepEqual(record(parse(r.stdout).project).milestones, [{ name: 'GA', date: '2026-11-30' }]);
+  assert.deepEqual(record(parse(r.stdout)['project'])['milestones'], [{ name: 'GA', date: '2026-11-30' }]);
 
   r = await invoke(['project', 'update', 'PID', '--remove-milestone', 'GA@2026-11-30', '--json'], { env });
-  assert.deepEqual(record(parse(r.stdout).project).milestones, []);
+  assert.deepEqual(record(parse(r.stdout)['project'])['milestones'], []);
 
   const md = '#### Goal\n\nWire **UsageDoc** in `chat-projection.ts`.\n\n- Root turns\n- Child runs';
   r = await invoke(
@@ -1302,35 +1283,35 @@ await test('gr8r CLI manages config, projects, tasks, Markdown stdin, subtasks, 
     { env, stdin: md },
   );
   const createdTask = parse(r.stdout);
-  assert.equal(record(createdTask.task).key, 'PID-201');
-  assert.deepEqual(record(createdTask.task).labels, ['backend', 'frontend']);
-  assert.equal(rows(record(createdTask.task).subtasks).length, 2);
+  assert.equal(record(createdTask['task'])['key'], 'PID-201');
+  assert.deepEqual(record(createdTask['task'])['labels'], ['backend', 'frontend']);
+  assert.equal(rows(record(createdTask['task'])['subtasks']).length, 2);
 
   r = await invoke(['task', 'view', 'PID-201'], { env });
   assert.match(r.stdout, /PID-201\s+Slice 1: Usage Ledger/);
   assert.match(r.stdout, /Wire \*\*UsageDoc\*\* in `chat-projection\.ts`\./);
 
-  const [sub1, sub2] = rows(record(createdTask.task).subtasks);
+  const [sub1, sub2] = rows(record(createdTask['task'])['subtasks']);
   assert.ok(sub1 && sub2);
-  r = await invoke(['subtask', 'done', 'PID-201', string(sub1.id), '--note', 'Shipped in PR #42', '--json'], { env });
-  assert.equal(record(parse(r.stdout).subtask).done, true);
+  r = await invoke(['subtask', 'done', 'PID-201', string(sub1['id']), '--note', 'Shipped in PR #42', '--json'], { env });
+  assert.equal(record(parse(r.stdout)['subtask'])['done'], true);
 
-  r = await invoke(['subtask', 'promote', 'PID-201', string(sub2.id), '--json'], { env });
-  assert.equal(record(parse(r.stdout).task).key, 'PID-202');
+  r = await invoke(['subtask', 'promote', 'PID-201', string(sub2['id']), '--json'], { env });
+  assert.equal(record(parse(r.stdout)['task'])['key'], 'PID-202');
 
   r = await invoke(['task', 'done', 'PID-201', '--comment', 'Merged sha abc1234 and verified live', '--json'], { env });
   const donePayload = parse(r.stdout);
-  assert.equal(record(donePayload.task).status, 'done');
-  assert.equal(record(donePayload.comment).text, 'Merged sha abc1234 and verified live');
+  assert.equal(record(donePayload['task'])['status'], 'done');
+  assert.equal(record(donePayload['comment'])['text'], 'Merged sha abc1234 and verified live');
 
   r = await invoke(['search', 'UsageDoc', '--json'], { env });
-  assert.equal(required(rows(parse(r.stdout).tasks)[0]).key, 'PID-201');
+  assert.equal(required(rows(parse(r.stdout)['tasks'])[0])['key'], 'PID-201');
 
   r = await invoke(['search', 'Mitch'], { env });
   assert.match(r.stdout, /People \(1\):/);
 
   r = await invoke(['activity', '-p', 'PID', '--limit', '5', '--json'], { env });
-  assert.ok(rows(parse(r.stdout).activity).length >= 4);
+  assert.ok(rows(parse(r.stdout)['activity']).length >= 4);
 
   // Closed consumer pipe before output write triggers EPIPE and exits 0 cleanly.
   const cliPath = fileURLToPath(new URL('../../cli/gr8r.js', import.meta.url));
@@ -1366,7 +1347,7 @@ await test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is dis
 
   const allowed = await invoke(['status', '--json'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } });
   assert.equal(allowed.code, 0, allowed.stderr);
-  assert.equal(parse(allowed.stdout).rev, 0);
+  assert.equal(parse(allowed.stdout)['rev'], 0);
 
   await invoke(['project', 'create', 'Pi Durable', '--key', 'PID'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } });
   await invoke(['task', 'create', 'Autofix slice', '-p', 'PID'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } });
@@ -1378,20 +1359,20 @@ await test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is dis
   assert.match(detailOut.stdout, /Pull requests:\n\s+\[open\] fitchmultz\/pi-durable#447/);
 
   const beforeCancelNotifs = rows(
-    parse((await invoke(['inbox', '-t', 'PID-201', '--json'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } })).stdout).notifications,
+    parse((await invoke(['inbox', '-t', 'PID-201', '--json'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } })).stdout)['notifications'],
   ).length;
   const cancelOut = await invoke(['task', 'cancel', 'PID-201', '--comment', 'Superseded by PID-202'], {
     env: { ...baseEnv, GR8R_TOKEN: 'strict-secret', PI_SESSION_NAME: 'cancel-worker' },
   });
   assert.match(cancelOut.stdout, /Updated PID-201 -> canceled/);
   const cancelInbox = parse((await invoke(['inbox', '-t', 'PID-201', '--json'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } })).stdout);
-  assert.equal(rows(cancelInbox.notifications).length, beforeCancelNotifs);
+  assert.equal(rows(cancelInbox['notifications']).length, beforeCancelNotifs);
   const canceledView = await invoke(['task', 'view', 'PID-201'], { env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' } });
   assert.match(canceledView.stdout, /Superseded by PID-202/);
   const openAfterCancel = await invoke(['tasks', '-p', 'PID', '-s', 'open', '--json'], {
     env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' },
   });
-  assert.equal(rows(parse(openAfterCancel.stdout).tasks).length, 0);
+  assert.equal(rows(parse(openAfterCancel.stdout)['tasks']).length, 0);
 
   const lblCreate = await invoke(['label', 'create', 'Infra', '--color', 'indigo'], {
     env: { ...baseEnv, GR8R_TOKEN: 'strict-secret' },
@@ -1438,9 +1419,9 @@ await test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is dis
   const attOut = await invoke(['attach', 'PID-202', pngPath], { env: autoEnv });
   assert.match(attOut.stdout, /Attached qa-proof\.png .* to PID-202/);
   const filesJson = parse((await invoke(['files', '-t', 'PID-202', '--json'], { env: autoEnv })).stdout);
-  assert.equal(rows(filesJson.files).length, 1);
-  const attachment = required(rows(filesJson.files)[0]);
-  const attachmentId = string(attachment.id);
+  assert.equal(rows(filesJson['files']).length, 1);
+  const attachment = required(rows(filesJson['files'])[0]);
+  const attachmentId = string(attachment['id']);
   const viewWithAttachment = await invoke(['task', 'view', 'PID-202'], { env: autoEnv });
   assert.match(viewWithAttachment.stdout, new RegExp(`Attachments \\(1\\): \\[${attachmentId}\\] qa-proof\\.png \\([^,]+, persisted\\)`));
   const dlPath = path.join(dir, 'downloaded.png');
@@ -1462,7 +1443,7 @@ await test('gr8r CLI guides user to GR8R_TOKEN when /api/config bootstrap is dis
   assert.match(searchFileOut.stdout, /Files \(1\):\n\s+qa-proof\.png \(PID\)/);
 
   // Deleting an attachment removes its unreferenced blob from /api/blobs.
-  const delBlobId = string(attachment.blobId);
+  const delBlobId = string(attachment['blobId']);
   await invoke(['file', 'delete', attachmentId, '--yes'], { env: autoEnv });
   const afterDel = await fetch(`${baseEnv.GR8R_URL}/api/blobs/${delBlobId}`, {
     headers: { authorization: 'Bearer strict-secret' },
@@ -1536,7 +1517,7 @@ await test('gr8r CLI resolves Pi session identity, supports task create deps, va
   const depTaskRes = parse(
     (await invoke(['task', 'create', 'Dependent slice', '-p', 'DOG', '--dep', 'DOG-201', '--add-dep', 'DOG-202', '--json'], { env })).stdout,
   );
-  assert.deepEqual(record(depTaskRes.task).depKeys, ['DOG-201', 'DOG-202']);
+  assert.deepEqual(record(depTaskRes['task'])['depKeys'], ['DOG-201', 'DOG-202']);
   const baseView = await invoke(['task', 'view', 'DOG-201', '--agent', 'pi:viewer'], { env });
   assert.match(baseView.stdout, /Blocks: DOG-203/);
 
@@ -1556,7 +1537,7 @@ await test('gr8r CLI resolves Pi session identity, supports task create deps, va
   assert.doesNotMatch(commentLine, new RegExp('x'.repeat(130)));
 
   const inboxJson = parse((await invoke(['inbox', '-p', 'DOG', '--json'], { env })).stdout);
-  assert.equal(required(rows(inboxJson.notifications).find(n => n.taskKey === 'DOG-202')).snippet, longComment);
+  assert.equal(required(rows(inboxJson['notifications']).find(n => n['taskKey'] === 'DOG-202'))['snippet'], longComment);
 });
 
 await test('concurrent unnamed UUIDv7 sessions get distinct agent IDs and enforce 409 claim isolation while non-v7 UUIDs keep 8-char prefix', async t => {
@@ -1588,10 +1569,10 @@ await test('concurrent unnamed UUIDv7 sessions get distinct agent IDs and enforc
 
   await clientA.request('POST', '/projects', { name: 'Claims', key: 'CLM' });
   const created = await clientA.request('POST', '/tasks', { project: 'CLM', title: 'Concurrent claim target' });
-  const taskKey = string(record(created.task).key);
+  const taskKey = string(record(created['task'])['key']);
 
   const claimed = await clientA.request('POST', `/tasks/${encodeURIComponent(taskKey)}/claim`, { sessionId: sessionA });
-  assert.equal(record(claimed.task).claimedBy, 'pi:0195a1b2-22223333');
+  assert.equal(record(claimed['task'])['claimedBy'], 'pi:0195a1b2-22223333');
 
   await assert.rejects(clientB.request('POST', `/tasks/${encodeURIComponent(taskKey)}/claim`, { sessionId: sessionB }), err => {
     assert.ok(err instanceof Error && 'status' in err);
@@ -1634,10 +1615,10 @@ await test('non-JSON HTTP 200 HTML response rejects with outcomeUnknown on write
 
   await client.request('POST', '/tasks', { title: 'Idempotent' }, undefined, { idempotencyKey: 'idem-create-1' });
   for await (const item of client.patchTasks(['AA-1'], { status: 'done' }, { idempotencyKey: 'idem-patch-1' })) {
-    assert.equal(numeric(item.rev), 1);
+    assert.equal(numeric(item['rev']), 1);
   }
   for await (const item of client.patchTasks(['AA-1', 'AA-2'], { status: 'done' }, { idempotencyKey: 'idem-batch-1' })) {
-    assert.equal(numeric(item.rev), 1);
+    assert.equal(numeric(item['rev']), 1);
   }
 
   assert.deepEqual(

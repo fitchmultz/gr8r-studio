@@ -3,7 +3,7 @@
    ===================================================================== */
 import { esc } from '../core/utils.js';
 import { D, task } from '../core/store.js';
-import { applyTaskPatch } from '../core/domain.js';
+import { applyTaskPatch } from '../core/domain/edit-task.js';
 import { mutate, toast } from '../ui/toast.js';
 import { A, confirmDlg, deleteTasks } from './actions.js';
 
