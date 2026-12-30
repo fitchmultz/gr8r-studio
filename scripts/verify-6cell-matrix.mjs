@@ -185,7 +185,7 @@ function readCellReport(cell, label, reportFile, durationMs, childResult) {
     try {
       /** @type {unknown} */
       const parsed = JSON.parse(readFileSync(reportFile, 'utf8'));
-      if (isRecord(parsed) && typeof parsed.passed === 'boolean') {
+      if (isRecord(parsed) && typeof parsed['passed'] === 'boolean') {
         return parsed;
       }
     } catch (error) {
@@ -216,22 +216,22 @@ function readCellReport(cell, label, reportFile, durationMs, childResult) {
  * @returns {void}
  */
 function printHumanReport(report) {
-  const icon = report.passed === true ? 'PASS' : 'FAIL';
-  const duration = typeof report.durationMs === 'number' ? `${report.durationMs}ms` : '';
-  console.log(`[${icon}] Cell ${String(report.cell)}: ${String(report.label)} (${duration})`);
-  if (Array.isArray(report.checks)) {
-    for (const check of report.checks) {
+  const icon = report['passed'] === true ? 'PASS' : 'FAIL';
+  const duration = typeof report['durationMs'] === 'number' ? `${report['durationMs']}ms` : '';
+  console.log(`[${icon}] Cell ${String(report['cell'])}: ${String(report['label'])} (${duration})`);
+  if (Array.isArray(report['checks'])) {
+    for (const check of report['checks']) {
       if (!isRecord(check)) {
         continue;
       }
-      const mark = check.passed === true ? '  ok  ' : '  FAIL';
-      const firstLine = typeof check.detail === 'string' ? (check.detail.split('\n')[0] ?? '') : '';
+      const mark = check['passed'] === true ? '  ok  ' : '  FAIL';
+      const firstLine = typeof check['detail'] === 'string' ? (check['detail'].split('\n')[0] ?? '') : '';
       const detail = firstLine !== '' ? ` - ${firstLine}` : '';
-      console.log(`${mark} ${String(check.name)} (${String(check.durationMs)}ms)${detail}`);
+      console.log(`${mark} ${String(check['name'])} (${String(check['durationMs'])}ms)${detail}`);
     }
   }
-  if (report.passed !== true && typeof report.error === 'string') {
-    console.error(`  error: ${report.error}`);
+  if (report['passed'] !== true && typeof report['error'] === 'string') {
+    console.error(`  error: ${report['error']}`);
   }
 }
 
@@ -243,15 +243,15 @@ function printMatrixTable(results) {
   console.log('\nCell | Status | Checks | Duration | Host');
   console.log('-----|--------|--------|----------|-------------------------------------');
   for (const report of results) {
-    const status = report.passed === true ? 'PASS' : 'FAIL';
-    const checks = Array.isArray(report.checks) ? report.checks : [];
-    const passedChecks = checks.filter(item => isRecord(item) && item.passed === true).length;
-    const duration = typeof report.durationMs === 'number' ? `${report.durationMs}ms` : '-';
+    const status = report['passed'] === true ? 'PASS' : 'FAIL';
+    const checks = Array.isArray(report['checks']) ? report['checks'] : [];
+    const passedChecks = checks.filter(item => isRecord(item) && item['passed'] === true).length;
+    const duration = typeof report['durationMs'] === 'number' ? `${report['durationMs']}ms` : '-';
     console.log(
-      `${String(report.cell).padEnd(4)} | ${status.padEnd(6)} | ${`${passedChecks}/${checks.length}`.padEnd(6)} | ${duration.padEnd(8)} | ${String(report.label)}`,
+      `${String(report['cell']).padEnd(4)} | ${status.padEnd(6)} | ${`${passedChecks}/${checks.length}`.padEnd(6)} | ${duration.padEnd(8)} | ${String(report['label'])}`,
     );
   }
-  const passedCount = results.filter(report => report.passed === true).length;
+  const passedCount = results.filter(report => report['passed'] === true).length;
   console.log(`\nSummary: ${passedCount}/${results.length} cells passed.`);
 }
 
@@ -287,9 +287,9 @@ async function executeCell(cell, reportsDir, cfg) {
       activePids: cfg.activePids,
     });
     const report = readCellReport(cell, invocation.label, reportFile, Date.now() - startedAt, childRes);
-    if (childRes.status !== 0 && report.passed === true) {
-      report.passed = false;
-      report.error = `Non-zero exit ${String(childRes.status)} despite passed report`;
+    if (childRes.status !== 0 && report['passed'] === true) {
+      report['passed'] = false;
+      report['error'] = `Non-zero exit ${String(childRes.status)} despite passed report`;
     }
     return report;
   } catch (error) {
@@ -301,7 +301,7 @@ async function executeCell(cell, reportsDir, cfg) {
  * @param {{
  *   readonly json: boolean;
  *   readonly keepTemp: boolean;
- *   readonly runTmpRoot: string;
+ *   readonly runTmpRoot: string | undefined;
  *   readonly cleanupError: string | undefined;
  *   readonly results: readonly PlainRecord[];
  *   readonly interruptedExitCode: number | undefined;
@@ -310,53 +310,34 @@ async function executeCell(cell, reportsDir, cfg) {
  */
 function emitMatrixOutcome(summary) {
   const { json, keepTemp, runTmpRoot, cleanupError, results, interruptedExitCode } = summary;
+  const retainedTempRoot = keepTemp ? runTmpRoot : undefined;
+  const payloadBase = {
+    repo: REPO_ROOT,
+    ...(retainedTempRoot !== undefined ? { tempRoot: retainedTempRoot } : {}),
+    ...(cleanupError !== undefined ? { cleanupError } : {}),
+    cells: results,
+  };
   if (interruptedExitCode !== undefined) {
     if (json) {
       emittedJson = true;
-      console.log(
-        JSON.stringify(
-          {
-            repo: REPO_ROOT,
-            passed: false,
-            interrupted: true,
-            ...(keepTemp ? { tempRoot: runTmpRoot } : {}),
-            ...(cleanupError !== undefined ? { cleanupError } : {}),
-            cells: results,
-          },
-          null,
-          2,
-        ),
-      );
-    } else if (keepTemp) {
-      console.log(`Retained temp root: ${runTmpRoot}`);
+      console.log(JSON.stringify({ ...payloadBase, passed: false, interrupted: true }, null, 2));
+    } else if (retainedTempRoot !== undefined) {
+      console.log(`Retained temp root: ${retainedTempRoot}`);
     }
     process.exitCode = interruptedExitCode;
     return;
   }
-  const allPassed = results.every(report => report.passed === true);
-  const passed = allPassed && cleanupError === undefined;
+  const passed = results.every(report => report['passed'] === true) && cleanupError === undefined;
   if (json) {
     emittedJson = true;
-    console.log(
-      JSON.stringify(
-        {
-          repo: REPO_ROOT,
-          passed,
-          ...(keepTemp ? { tempRoot: runTmpRoot } : {}),
-          ...(cleanupError !== undefined ? { cleanupError } : {}),
-          cells: results,
-        },
-        null,
-        2,
-      ),
-    );
+    console.log(JSON.stringify({ ...payloadBase, passed }, null, 2));
   } else {
     for (const report of results) {
       printHumanReport(report);
     }
     printMatrixTable(results);
-    if (keepTemp) {
-      console.log(`Retained temp root: ${runTmpRoot}`);
+    if (retainedTempRoot !== undefined) {
+      console.log(`Retained temp root: ${retainedTempRoot}`);
     }
   }
   if (!passed) {
@@ -373,13 +354,12 @@ async function main() {
   }
   const { cells } = options;
   const hostsDir = resolve(options.hostsDir ?? DEFAULT_HOSTS_DIR);
-  const runTmpRoot = createShortTempDir('g6-');
-  const reportsDir = join(runTmpRoot, 'reports');
-  const childTmpRoot = join(runTmpRoot, 'tmp');
   /** @type {Set<number>} */
   const activePids = new Set();
   /** @type {number | undefined} */
   let interruptedExitCode;
+  /** @type {string | undefined} */
+  let runTmpRoot;
   /** @type {PlainRecord[]} */
   let results;
   /** @type {string | undefined} */
@@ -401,6 +381,9 @@ async function main() {
   process.on('SIGTERM', onSigTerm);
 
   try {
+    runTmpRoot = createShortTempDir('g6-');
+    const reportsDir = join(runTmpRoot, 'reports');
+    const childTmpRoot = join(runTmpRoot, 'tmp');
     mkdirSync(reportsDir, { recursive: true });
     mkdirSync(childTmpRoot, { recursive: true });
     if (!options.json) {
@@ -436,15 +419,18 @@ async function main() {
       };
     });
   } finally {
-    process.off('SIGINT', onSigInt);
-    process.off('SIGTERM', onSigTerm);
-    if (!options.keepTemp) {
-      try {
-        removeTempDir(runTmpRoot);
-      } catch (error) {
-        cleanupError = `Failed to remove temp dir ${runTmpRoot}: ${errorMessage(error)}`;
-        console.error(`[verify-6cell-matrix] ${cleanupError}`);
+    try {
+      if (runTmpRoot !== undefined && !options.keepTemp) {
+        try {
+          removeTempDir(runTmpRoot);
+        } catch (error) {
+          cleanupError = `Failed to remove temp dir ${runTmpRoot}: ${errorMessage(error)}`;
+          console.error(`[verify-6cell-matrix] ${cleanupError}`);
+        }
       }
+    } finally {
+      process.off('SIGINT', onSigInt);
+      process.off('SIGTERM', onSigTerm);
     }
   }
 

@@ -32,17 +32,17 @@ function formatTaskHeaderLines(t, rev) {
   const assignee = singleLine(firstNonEmptyField(t, ['assigneeName'], 'Unassigned'));
   const due = nonEmptyStr(t, 'due');
   const start = nonEmptyStr(t, 'start');
-  const estimate = singleLine(t.estimate);
-  const claimedBy = singleLine(t.claimedBy);
+  const estimate = singleLine(t['estimate']);
+  const claimedBy = singleLine(t['claimedBy']);
   const claimedAt = optNum(t, 'claimedAt');
   const parentKey = nonEmptyStr(t, 'parentKey');
-  const parentTitle = singleLine(t.parentTitle);
+  const parentTitle = singleLine(t['parentTitle']);
   const discoveredFromKey = nonEmptyStr(t, 'discoveredFromKey');
-  const recur = singleLine(t.recur);
+  const recur = singleLine(t['recur']);
 
   const lines = [
-    `${str(t, 'key')}  ${singleLine(t.title)}`,
-    `Status: ${formatTaskStatus(t)} | Priority: ${str(t, 'priority')} | Project: ${projectLabel} (${singleLine(t.projectName)}) | Rev: ${displayValue(rev)}`,
+    `${str(t, 'key')}  ${singleLine(t['title'])}`,
+    `Status: ${formatTaskStatus(t)} | Priority: ${str(t, 'priority')} | Project: ${projectLabel} (${singleLine(t['projectName'])}) | Rev: ${displayValue(rev)}`,
     `Assignee: ${assignee}${due !== '' ? ` | Due: ${due}` : ''}${start !== '' ? ` | Start: ${start}` : ''}${estimate !== '' ? ` | Est: ${estimate}` : ''}`,
   ];
   if (recur !== '') {
@@ -108,7 +108,7 @@ function formatTaskMediaLines(t) {
     for (const pr of prs) {
       const prState = str(pr, 'state');
       const stateTag = prState === 'open' && bool(pr, 'draft') ? 'draft' : prState;
-      const line = `  [${stateTag}] ${str(pr, 'repo')}#${displayValue(pr.number)}  ${singleLine(pr.title)}  ${str(pr, 'url')}`;
+      const line = `  [${stateTag}] ${str(pr, 'repo')}#${displayValue(pr['number'])}  ${singleLine(pr['title'])}  ${str(pr, 'url')}`;
       lines.push(line.replace(/\s{2,}/g, '  '));
     }
   }
@@ -117,7 +117,7 @@ function formatTaskMediaLines(t) {
     const formatted = attachments.map(a => {
       const id = nonEmptyStr(a, 'id');
       const blobId = nonEmptyStr(a, 'blobId');
-      return `${id !== '' ? `[${id}] ` : ''}${singleLine(a.name)} (${str(a, 'size')}${blobId !== '' ? ', persisted' : ''})`;
+      return `${id !== '' ? `[${id}] ` : ''}${singleLine(a['name'])} (${str(a, 'size')}${blobId !== '' ? ', persisted' : ''})`;
     });
     lines.push(`Attachments (${attachments.length}): ${formatted.join(', ')}`);
   }
@@ -141,8 +141,8 @@ function formatSubIssuesLines(t, subIssues) {
   const totalCount = optNum(t, 'childCount') ?? subIssues.length;
   const lines = ['', `--- Sub-issues (${doneCount}/${totalCount}) ---`];
   for (const c of subIssues) {
-    const assigneeName = singleLine(c.assigneeName);
-    lines.push(`- [${str(c, 'status')}] ${str(c, 'key')}  ${singleLine(c.title)}${assigneeName !== '' ? ` (@${assigneeName})` : ''}`);
+    const assigneeName = singleLine(c['assigneeName']);
+    lines.push(`- [${str(c, 'status')}] ${str(c, 'key')}  ${singleLine(c['title'])}${assigneeName !== '' ? ` (@${assigneeName})` : ''}`);
   }
   return lines;
 }
@@ -162,7 +162,7 @@ function formatSubtasksLines(t) {
     const note = nonEmptyStr(s, 'note');
     const assignee = singleLine(firstNonEmptyField(s, ['assigneeName', 'assignee']));
     lines.push(
-      `- [${bool(s, 'done') ? 'x' : ' '}] ${str(s, 'id')}  ${singleLine(s.title)}${assignee !== '' ? ` (@${assignee})` : ''}${due !== '' ? ` (due ${due})` : ''}`,
+      `- [${bool(s, 'done') ? 'x' : ' '}] ${str(s, 'id')}  ${singleLine(s['title'])}${assignee !== '' ? ` (@${assignee})` : ''}${due !== '' ? ` (due ${due})` : ''}`,
     );
     if (note !== '') {
       lines.push(`    note: ${note}`);
@@ -174,7 +174,7 @@ function formatSubtasksLines(t) {
 /** @param {JsonRecord} c */
 export function formatComment(c) {
   const author = singleLine(firstNonEmptyField(c, ['byName', 'by']));
-  const agent = singleLine(c.agent);
+  const agent = singleLine(c['agent']);
   const who = `${author}${agent !== '' ? ` [${agent}]` : ''}`;
   const ownerTag = bool(c, 'needsOwner') ? ' [NEEDS OWNER]' : '';
   const editedTag = optNum(c, 'editedAt') !== undefined ? ' (edited)' : '';
@@ -205,7 +205,7 @@ export function formatTaskDetail(payload) {
   const subIssues = recs(data, 'subIssues');
   const comments = recs(data, 'comments');
   return [
-    ...formatTaskHeaderLines(t, data.rev),
+    ...formatTaskHeaderLines(t, data['rev']),
     ...formatTaskRelationsLines(t),
     ...formatTaskMediaLines(t),
     ...formatTaskChildrenLines(t, subIssues, comments),

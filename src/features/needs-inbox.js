@@ -1,7 +1,10 @@
-import { D, S, getRev } from '../core/store.js';
+import { D, S, getRev, proj, task } from '../core/store.js';
+import { canSeeProject, visibleProjectsOf } from '../core/domain/lookups.js';
 import { readAllInboxPages } from '../core/inbox-pages.js';
-import { workspaceApi, workspaceHeaders } from './workspace-api.js';
-import { createNeedsInboxController } from './mission-control.js';
+import { activeSyncSignal } from '../core/sync/engine.js';
+import { isCount, isFeedRow, isWireRecord, readJson } from '../core/sync/wire.js';
+import { requestWorkspace, workspaceApi } from './workspace-api.js';
+import { createNeedsInboxController, resolveActiveFilter } from './mission-control.js';
 
 /**
  * @typedef {import('../../types/fork-domain.js').WorkspaceData} WorkspaceData
@@ -14,7 +17,7 @@ import { createNeedsInboxController } from './mission-control.js';
  * @returns {value is WorkspaceNotif}
  */
 function isNotif(value) {
-  return typeof value === 'object' && value !== null && 'id' in value && typeof value.id === 'string';
+  return isFeedRow(value) && value.at !== null;
 }
 
 /**
@@ -22,44 +25,22 @@ function isNotif(value) {
  * @returns {WorkspaceInboxPage}
  */
 function parseInboxPage(value) {
-  if (
-    typeof value !== 'object' ||
-    value === null ||
-    !('rev' in value) ||
-    typeof value.rev !== 'number' ||
-    !('total' in value) ||
-    typeof value.total !== 'number' ||
-    !('notifications' in value) ||
-    !Array.isArray(value.notifications)
-  ) {
+  if (!isWireRecord(value)) {
     throw new Error('Invalid inbox page response.');
   }
-  /** @type {WorkspaceNotif[]} */
-  const notifications = value.notifications.filter(isNotif);
-  if ('inboxRev' in value && typeof value.inboxRev === 'number') {
-    return { rev: value.rev, inboxRev: value.inboxRev, total: value.total, notifications };
+  const { rev, total, notifications, inboxRev } = value;
+  if (!isCount(rev) || !isCount(total) || (inboxRev !== undefined && !isCount(inboxRev)) || !Array.isArray(notifications) || !notifications.every(isNotif)) {
+    throw new Error('Invalid inbox page response.');
   }
-  return { rev: value.rev, total: value.total, notifications };
+  return { rev, total, notifications, ...(inboxRev === undefined ? {} : { inboxRev }) };
 }
 
 /** @type {(() => void) | null} */
 let renderFn = null;
-/** @type {Promise<void>} */
-const renderReady = (async () => {
-  try {
-    const mod = await import('../shell/render.js');
-    renderFn = mod.render;
-  } catch {
-    /* ignore when shell render is unavailable */
-  }
-})();
 
-/** @returns {Promise<void>} */
-async function triggerRender() {
-  if (!renderFn) {
-    await renderReady;
-  }
-  renderFn?.();
+/** @param {() => void} render */
+export function registerNeedsInboxRenderer(render) {
+  renderFn = render;
 }
 
 const controller = createNeedsInboxController({
@@ -67,28 +48,30 @@ const controller = createNeedsInboxController({
   getRev,
   getRoute: () => S.ui.route,
   isEnabled: () => workspaceApi.length > 0,
-  fetchOlder: async () => {
-    const headers = await workspaceHeaders();
+  fetchOlder: async signal => {
     const page = await readAllInboxPages(async offset => {
-      const r = await fetch(`${workspaceApi}/inbox?type=blocker,mention&unread=true&offset=${offset}`, { headers });
+      const r = await requestWorkspace(`/inbox?type=blocker,mention&unread=true&offset=${offset}`, signal ? { signal } : {});
       if (!r.ok) {
         throw new Error('Cannot load older inbox items.');
       }
-      return parseInboxPage(await r.json());
+      const body = await readJson(r, 'Invalid inbox page response.');
+      signal?.throwIfAborted();
+      return parseInboxPage(body);
     });
     return page.notifications;
   },
-  patchRead: async id => {
-    const r = await fetch(`${workspaceApi}/inbox/${encodeURIComponent(id)}`, {
+  patchRead: async (id, signal) => {
+    const r = await requestWorkspace(`/inbox/${encodeURIComponent(id)}`, {
       method: 'PATCH',
-      headers: { ...(await workspaceHeaders()), 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ read: true }),
+      ...(signal ? { signal } : {}),
     });
     if (!r.ok) {
       throw new Error('Could not dismiss this inbox item.');
     }
   },
-  onUpdate: triggerRender,
+  onUpdate: () => renderFn?.(),
 });
 
 /** @returns {boolean} */
@@ -97,13 +80,20 @@ export const partialInbox = () => controller.partialInbox();
 export const needsInboxData = () => controller.needsInboxData();
 /** @returns {string} */
 export const inboxCoverage = () => controller.inboxCoverage();
-/** @returns {Promise<void>} */
-export const loadNeedsInbox = () => controller.load();
+/** @param {AbortSignal} [signal] @returns {AbortSignal | undefined} */
+function lifecycleSignal(signal) {
+  const active = activeSyncSignal();
+  return signal && active ? AbortSignal.any([signal, active]) : (signal ?? active);
+}
+
+/** @param {AbortSignal} [signal] @returns {Promise<void>} */
+export const loadNeedsInbox = signal => controller.load(lifecycleSignal(signal));
 /**
  * @param {string} id
+ * @param {AbortSignal} [signal]
  * @returns {Promise<void>}
  */
-export const dismissOlder = id => controller.dismissOlder(id);
+export const dismissOlder = (id, signal) => controller.dismissOlder(id, lifecycleSignal(signal));
 
 /** @param {'activity' | 'notifs'} kind @returns {boolean} */
 export function hasActiveFeedFilter(kind) {
@@ -114,6 +104,31 @@ export function hasActiveFeedFilter(kind) {
     }
     return ui.route === 'notifications' && ui.notifFilter === 'unread';
   }
-  const actFilter = typeof ui.actFilter === 'string' ? ui.actFilter : '';
-  return ui.route === 'activity' && ((actFilter.length > 0 && actFilter !== 'all') || Boolean(ui.actAgent) || Boolean(ui.actProject));
+  if (ui.route !== 'activity') {
+    return false;
+  }
+  const actFilter = typeof ui['actFilter'] === 'string' ? ui['actFilter'] : '';
+  if (actFilter.length > 0 && actFilter !== 'all') {
+    return true;
+  }
+  const data = D();
+  const projects = visibleProjectsOf(data);
+  const projectIds = projects.map(p => p.id);
+  const agents = [
+    ...new Set(
+      data.activity
+        .filter(a => {
+          const directProject = proj(a.project);
+          if (directProject && !canSeeProject(data, directProject)) {
+            return false;
+          }
+          const linkedTask = typeof a.task === 'string' && a.task.length > 0 ? task(a.task) : undefined;
+          const taskProject = linkedTask ? proj(linkedTask.project) : undefined;
+          return !taskProject || canSeeProject(data, taskProject);
+        })
+        .map(a => a.agent)
+        .filter(/** @returns {a is string} */ a => typeof a === 'string' && a.length > 0),
+    ),
+  ];
+  return resolveActiveFilter(ui, 'actAgent', agents).length > 0 || resolveActiveFilter(ui, 'actProject', projectIds).length > 0;
 }

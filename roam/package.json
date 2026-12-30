@@ -5,7 +5,9 @@
   "description": "Read and update Gr8r Studio projects, tasks, claims, comments, subtasks, and docs.",
   "license": "MIT",
   "type": "module",
-  "keywords": ["pi-roam-plugin"],
+  "keywords": [
+    "pi-roam-plugin"
+  ],
   "devDependencies": {
     "@earendil-works/pi-roam": "1.12.0"
   },

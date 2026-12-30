@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { StringEnum } from '@earendil-works/pi-ai';
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead, truncateToVisualLines } from '@earendil-works/pi-coding-agent';
 import { replaceControlCharacters, stripTerminalSequences, Text, TruncatedText } from '@earendil-works/pi-tui';
+import { resolveEffectiveApiBase } from '../cli/client.js';
 import { Gr8rTransports } from '../cli/transports.js';
 import { errorMessage, isRecord, optNum, optStr } from '../cli/json.js';
 import { branchEntries, registerRecovery } from './gr8r-recovery.js';
@@ -28,7 +29,7 @@ import { keyPattern, short } from './gr8r-shared.js';
  * @typedef {import('./gr8r-action-core.js').ActionResult} ActionResult
  * @typedef {import('./gr8r-action-core.js').ActionRow} ActionRow
  * @typedef {import('./gr8r-action-core.js').ActiveTaskSummary} ActiveTaskSummary
- * @typedef {import('./gr8r-action-core.js').Gr8rActionArgs} Gr8rActionArgs
+ * @typedef {import('./gr8r-action-args.js').Gr8rActionArgs} Gr8rActionArgs
  * @typedef {import('./gr8r-action-core.js').Gr8rStructuredResult} Gr8rStructuredResult
  * @typedef {import('./gr8r-action-core.js').Gr8rToolDetails} Gr8rToolDetails
  * @typedef {import('./gr8r-action-core.js').Gr8rToolResult} Gr8rToolResult
@@ -150,9 +151,9 @@ function buildCallFlagParts(args) {
     optStr(args, 'status') ?? '',
     optStr(args, 'priority') ?? '',
     optStr(args, 'assignee') ?? '',
-    args.force === true ? 'force' : '',
-    args.ready === true ? 'ready' : '',
-    args.unread === true ? 'unread' : '',
+    args['force'] === true ? 'force' : '',
+    args['ready'] === true ? 'ready' : '',
+    args['unread'] === true ? 'unread' : '',
     offset !== undefined && offset !== 0 ? `offset ${offset}` : '',
   ];
 }
@@ -168,11 +169,11 @@ function buildCallTargetParts(args) {
   const project = optStr(args, 'project');
   return [
     optStr(args, 'action') ?? '',
-    formatList(args.keys),
+    formatList(args['keys']),
     isNonEmptyString(project) ? `[${project}]` : '',
     optStr(args, 'doc') ?? '',
     optStr(args, 'commentId') ?? '',
-    args.all === true ? 'all' : formatList(args.targets),
+    args['all'] === true ? 'all' : formatList(args['targets']),
     isNonEmptyString(label) ? `"${short(label)}"` : '',
     ...buildCallFlagParts(args),
   ];
@@ -215,11 +216,11 @@ function resultSummary(output, action, count, args) {
  * @returns {string}
  */
 function extractResultText(result) {
-  const content = Array.isArray(result.content) ? result.content : [];
+  const content = Array.isArray(result['content']) ? result['content'] : [];
   return cleanText(
     content
-      .filter(part => isRecord(part) && part.type === 'text' && typeof part.text === 'string')
-      .map(part => (isRecord(part) && typeof part.text === 'string' ? part.text : ''))
+      .filter(part => isRecord(part) && part['type'] === 'text' && typeof part['text'] === 'string')
+      .map(part => (isRecord(part) && typeof part['text'] === 'string' ? part['text'] : ''))
       .join('\n'),
   );
 }
@@ -251,7 +252,7 @@ function renderResult(rawResult, { expanded, isPartial }, theme, context) {
     return new Text([theme.fg(color, output), ...sections].join('\n\n'), 0, 0);
   }
 
-  const details = isRecord(result.details) ? result.details : undefined;
+  const details = isRecord(result['details']) ? result['details'] : undefined;
   const detailAction = details ? optStr(details, 'action') : undefined;
   const detailCount = details ? (optNum(details, 'count') ?? 0) : 0;
   const success = !isError && detailAction !== undefined && Object.hasOwn(actionFields, detailAction);
@@ -282,9 +283,9 @@ function renderResult(rawResult, { expanded, isPartial }, theme, context) {
  */
 function extractSessionManager(rawCtx) {
   const ctx = isRecord(rawCtx) ? rawCtx : {};
-  const manager = isRecord(ctx.sessionManager) ? ctx.sessionManager : {};
-  const getSessionId = manager.getSessionId;
-  const getSessionName = manager.getSessionName;
+  const manager = isRecord(ctx['sessionManager']) ? ctx['sessionManager'] : {};
+  const getSessionId = manager['getSessionId'];
+  const getSessionName = manager['getSessionName'];
   return {
     getSessionId: () => {
       if (isCallable(getSessionId)) {
@@ -316,9 +317,9 @@ function extractViewContext(rawCtx) {
   const rawMode = optStr(ctx, 'mode');
   /** @type {ExtensionContext['mode']} */
   const mode = rawMode === 'tui' || rawMode === 'rpc' || rawMode === 'json' || rawMode === 'print' ? rawMode : 'print';
-  const ui = isRecord(ctx.ui) ? ctx.ui : {};
-  const selectFn = ui.select;
-  const customFn = ui.custom;
+  const ui = isRecord(ctx['ui']) ? ctx['ui'] : {};
+  const selectFn = ui['select'];
+  const customFn = ui['custom'];
   return {
     mode,
     ui: {
@@ -348,9 +349,9 @@ function extractViewContext(rawCtx) {
  */
 function notifyOrLog(rawCtx, text, type = 'info') {
   const ctx = isRecord(rawCtx) ? rawCtx : {};
-  const ui = isRecord(ctx.ui) ? ctx.ui : undefined;
-  const notify = ui?.notify;
-  if (ctx.hasUI === true && isCallable(notify)) {
+  const ui = isRecord(ctx['ui']) ? ctx['ui'] : undefined;
+  const notify = ui?.['notify'];
+  if (ctx['hasUI'] === true && isCallable(notify)) {
     notify.call(ui, text, type);
     return;
   }
@@ -401,7 +402,7 @@ async function runTaskPickerLoop(viewCtx, title, tasks, options, read, reportErr
  */
 async function quickView(args, rawCtx, transports) {
   const ctx = isRecord(rawCtx) ? rawCtx : {};
-  const hasUI = ctx.hasUI === true;
+  const hasUI = ctx['hasUI'] === true;
   /** @param {unknown} err */
   const reportError = err => {
     notifyOrLog(rawCtx, cleanLine(short(errorMessage(err))), 'error');
@@ -455,7 +456,7 @@ async function quickView(args, rawCtx, transports) {
  * @returns {boolean}
  */
 function hasToolSearchInList(entries) {
-  return Array.isArray(entries) && entries.some(tool => isRecord(tool) && tool.name === 'tool_search');
+  return Array.isArray(entries) && entries.some(tool => isRecord(tool) && tool['name'] === 'tool_search');
 }
 
 /**
@@ -464,12 +465,12 @@ function hasToolSearchInList(entries) {
  */
 function wasToolSearchRemoved(manager) {
   const lastEntry = branchEntries(manager).findLast(entry => {
-    if (!isRecord(entry) || entry.type !== 'message' || !isRecord(entry.message) || entry.message.role !== 'system') {
+    if (!isRecord(entry) || entry['type'] !== 'message' || !isRecord(entry['message']) || entry['message']['role'] !== 'system') {
       return false;
     }
-    return hasToolSearchInList(entry.message.toolsRemoved) || hasToolSearchInList(entry.message.toolsAdded);
+    return hasToolSearchInList(entry['message']['toolsRemoved']) || hasToolSearchInList(entry['message']['toolsAdded']);
   });
-  return isRecord(lastEntry) && isRecord(lastEntry.message) && hasToolSearchInList(lastEntry.message.toolsRemoved);
+  return isRecord(lastEntry) && isRecord(lastEntry['message']) && hasToolSearchInList(lastEntry['message']['toolsRemoved']);
 }
 
 /**
@@ -580,8 +581,8 @@ function truncatePageRows(candidate, heading) {
  *   details: Gr8rToolDetails;
  *   signal: AbortSignal | undefined;
  *   tempDirs: Set<string>;
- *   selectCandidateRows: typeof import('./gr8r-action-core.js').selectCandidateRows;
- *   formatPageBadge: typeof import('./gr8r-action-core.js').formatPageBadge;
+ *   selectCandidateRows: typeof import('./gr8r-action-format.js').selectCandidateRows;
+ *   formatPageBadge: typeof import('./gr8r-action-format.js').formatPageBadge;
  * }} params
  * @returns {Promise<Gr8rToolResult>}
  */
@@ -680,13 +681,14 @@ export default function gr8rExtension(pi) {
         }
         details.count += 1;
       };
-      const { buildErrorResult, formatPageBadge, parseToolArgs, selectCandidateRows } = await import('./gr8r-action-core.js');
+      const { parseToolArgs } = await import('./gr8r-action-args.js');
+      const { buildErrorResult, formatPageBadge, selectCandidateRows } = await import('./gr8r-action-format.js');
       /** @type {string | undefined} */
       let effectiveApiBase;
       try {
         signal?.throwIfAborted();
         const parsedArgs = parseToolArgs(rawArgs);
-        const { resolveEffectiveApiBase, runAction } = await import('./gr8r-actions.js');
+        const { runAction } = await import('./gr8r-actions.js');
         effectiveApiBase = resolveEffectiveApiBase();
         const actionArgs = parsedArgs.action === 'inbox' ? { ...parsedArgs, limit: parsedArgs.limit ?? PAGE_SIZE } : parsedArgs;
         const result = await runAction(actionArgs, extractSessionManager(ctx), signal, record, transports);

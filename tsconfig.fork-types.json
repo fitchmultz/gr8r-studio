@@ -1,24 +1,24 @@
 {
+  "extends": "./tsconfig.base.json",
   "compilerOptions": {
-    "strict": true,
-    "noUnusedLocals": true,
-    "noUnusedParameters": true,
-    "noImplicitReturns": true,
-    "noFallthroughCasesInSwitch": true,
-    "noImplicitOverride": true,
-    "noUncheckedIndexedAccess": true,
-    "exactOptionalPropertyTypes": true,
-    "noUncheckedSideEffectImports": true,
-    "forceConsistentCasingInFileNames": true,
-    "noCheck": false,
     "noEmit": true,
-    "skipLibCheck": false,
     "target": "ESNext",
-    "lib": ["ESNext", "ESNext.Disposable", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "types": []
+    "types": [],
+    "skipLibCheck": false,
+    "lib": ["ES2025", "ESNext.Disposable", "DOM", "DOM.Iterable"]
   },
-  "include": ["types/**/*.d.ts", "src/core/*.d.ts", "src/data/*.d.ts", "src/actions/*.d.ts", "src/overlays/*.d.ts", "src/shell/*.d.ts", "src/ui/*.d.ts"],
+  "include": [
+    "src/actions/*.d.ts",
+    "src/components/*.d.ts",
+    "src/core/*.d.ts",
+    "src/data/*.d.ts",
+    "src/overlays/*.d.ts",
+    "src/shell/*.d.ts",
+    "src/ui/*.d.ts",
+    "src/views/*.d.ts",
+    "types/**/*.d.ts"
+  ],
   "exclude": ["dist", "node_modules"]
 }

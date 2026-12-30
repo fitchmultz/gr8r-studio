@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
@@ -12,6 +15,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -19,40 +23,8 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - run: npm ci --ignore-scripts
-      - name: Lint workflows and shell snippets
-        shell: bash
-        run: |
-          set -euo pipefail
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
-          arch="$(uname -m)"
-          case "$arch" in
-            x86_64)
-              actionlint_arch="amd64"
-              actionlint_sha256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
-              shellcheck_arch="x86_64"
-              shellcheck_sha256="28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754"
-              ;;
-            aarch64 | arm64)
-              actionlint_arch="arm64"
-              actionlint_sha256="325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6"
-              shellcheck_arch="aarch64"
-              shellcheck_sha256="ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491"
-              ;;
-            *)
-              echo "Unsupported architecture: $arch" >&2
-              exit 1
-              ;;
-          esac
-          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_${actionlint_arch}.tar.gz" -o "$tmp/actionlint.tar.gz"
-          echo "${actionlint_sha256}  $tmp/actionlint.tar.gz" | sha256sum -c -
-          tar -xzf "$tmp/actionlint.tar.gz" -C "$tmp" actionlint
-          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.${shellcheck_arch}.tar.xz" -o "$tmp/shellcheck.tar.xz"
-          echo "${shellcheck_sha256}  $tmp/shellcheck.tar.xz" | sha256sum -c -
-          tar -xJf "$tmp/shellcheck.tar.xz" -C "$tmp" shellcheck-v0.12.0/shellcheck
-          "$tmp/actionlint" -shellcheck "$tmp/shellcheck-v0.12.0/shellcheck" .github/workflows/ci.yml
+      - name: Lint workflows and shell scripts
+        run: bash scripts/ci/install-lint-tools.sh
       - run: npm run lint
       - run: npm run format:check
       - run: npm run typecheck
@@ -60,8 +32,54 @@ jobs:
       - run: npm test
       - run: npm run test:roam
 
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Verify action and container image pins
+        run: node scripts/check-action-pins.mjs
+      - name: Enforce source file size caps
+        run: sh tools/check-size.sh
+      - name: Validate standards record and waiver probes
+        run: node tools/check-waivers.mjs --probe
+      - name: Verify untouched Tier 1 upstream files
+        run: bash scripts/check-tier1-upstream.sh
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Audit npm dependency tree
+        run: npm audit
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Verify packed consumer artifact
+        run: node scripts/check-packed-consumer.mjs
+
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Check Docker inputs
@@ -75,12 +93,15 @@ jobs:
           fi
           git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
           changed="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD -- \
-            Dockerfile .dockerignore package.json package-lock.json vite.config.js index.html public server src)"
+            Dockerfile .dockerignore docker-compose.yml package.json package-lock.json vite.config.js index.html public server src)"
           if [ -n "$changed" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Validate Docker Compose config
+        if: steps.docker.outputs.run == 'true'
+        run: GR8R_TOKEN=ci-smoke docker compose config >/dev/null
       - name: Set up Docker Buildx
         if: steps.docker.outputs.run == 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -90,13 +111,58 @@ jobs:
         with:
           context: .
           push: false
+          load: true
+          tags: gr8r-studio:ci-smoke
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Smoke-test live container
+        if: steps.docker.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cid=""
+          cleanup() {
+            if [ -n "${cid:-}" ]; then
+              docker rm -f "$cid" >/dev/null 2>&1 || true
+            fi
+            trap - EXIT INT TERM
+          }
+          trap cleanup EXIT
+          trap 'cleanup; exit 130' INT
+          trap 'cleanup; exit 143' TERM
+
+          cid="$(docker run -d -p 127.0.0.1:14180:4180 -e GR8R_TOKEN=ci-smoke -e GR8R_DOCKER_LOOPBACK=1 gr8r-studio:ci-smoke)"
+          ready=0
+          for _ in $(seq 1 30); do
+            status="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:14180/api/config || true)"
+            if [ "$status" = "200" ]; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            docker logs "$cid" >&2 || true
+            exit 1
+          fi
+          docker stop -t 10 "$cid" >/dev/null
+          exit_code="$(docker inspect --format='{{.State.ExitCode}}' "$cid")"
+          if [ "$exit_code" != "0" ]; then
+            docker logs "$cid" >&2 || true
+            echo "Container exited with unexpected code: $exit_code" >&2
+            exit 1
+          fi
 
   build:
-    needs: [test, docker]
+    needs: [test, policy, supply-chain, package, docker]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Require both jobs to pass
-        run: test "${{ needs.test.result }}" = success && test "${{ needs.docker.result }}" = success
+      - name: Require all CI jobs to pass
+        run: |
+          test "${{ needs.test.result }}" = success \
+            && test "${{ needs.policy.result }}" = success \
+            && test "${{ needs.supply-chain.result }}" = success \
+            && test "${{ needs.package.result }}" = success \
+            && test "${{ needs.docker.result }}" = success

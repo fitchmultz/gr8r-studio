@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { findPackageJSON } from 'node:module';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -50,9 +50,12 @@ const strictEqual = assert.strictEqual;
 
 /** @type {readonly CellId[]} */
 const ALL_CELLS = [1, 2, 3, 4, 5, 6];
-export const DEFAULT_HOSTS_DIR = '/Volumes/Scratch/pi-subagents-6cell-hosts';
-export const DEFAULT_VANILLA_DIR = '/Users/mitchfultz/.local/share/pi-vanilla/lib/node_modules/@earendil-works/pi-coding-agent';
-export const DEFAULT_FITCH_DIR = '/Users/mitchfultz/.local/share/npm-global/lib/node_modules/@earendil-works/pi-coding-agent';
+const HOME_DIR = homedir();
+export const DEFAULT_HOSTS_DIR = process.env['GR8R_COMPAT_HOSTS_DIR'] ?? '/Volumes/Scratch/pi-subagents-6cell-hosts';
+export const DEFAULT_VANILLA_DIR =
+  process.env['GR8R_COMPAT_VANILLA_DIR'] ?? join(HOME_DIR, '.local/share/pi-vanilla/lib/node_modules/@earendil-works/pi-coding-agent');
+export const DEFAULT_FITCH_DIR =
+  process.env['GR8R_COMPAT_FITCH_DIR'] ?? join(HOME_DIR, '.local/share/npm-global/lib/node_modules/@earendil-works/pi-coding-agent');
 
 const STRIPPED_ENV_KEYS = new Set([
   'NODE_OPTIONS',
@@ -184,10 +187,10 @@ export function assertConstructor(value, label) {
  * @returns {unknown}
  */
 export function getProp(obj, key) {
-  if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) {
+  if (!isRecord(obj)) {
     return;
   }
-  return Reflect.get(obj, key);
+  return obj[key];
 }
 
 /**
@@ -197,8 +200,9 @@ export function getProp(obj, key) {
  * @returns {unknown}
  */
 export function callMethod(obj, method, ...args) {
-  const fn = assertFunction(getProp(obj, method), method);
-  return Reflect.apply(fn, obj, args);
+  const target = assertRecord(obj, method);
+  const fn = assertFunction(target[method], method);
+  return fn.call(target, ...args);
 }
 
 /**
@@ -209,6 +213,41 @@ export function callMethod(obj, method, ...args) {
  */
 export async function callAsyncMethod(obj, method, ...args) {
   return await Promise.resolve(callMethod(obj, method, ...args));
+}
+
+/**
+ * @template T
+ * @param {Readonly<Record<string, string | undefined>>} overrides
+ * @param {() => Promise<T> | T} fn
+ * @returns {Promise<T>}
+ */
+export async function withEnv(overrides, fn) {
+  /** @type {Array<readonly [string, string | undefined]>} */
+  const previous = [];
+  for (const [key, value] of Object.entries(overrides)) {
+    previous.push([key, process.env[key]]);
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    for (let i = previous.length - 1; i >= 0; i -= 1) {
+      const entry = previous[i];
+      if (entry === undefined) {
+        continue;
+      }
+      const [key, value] = entry;
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
 }
 
 /**
@@ -227,7 +266,7 @@ export async function importDynamicModule(filePath) {
  * @returns {string}
  */
 export function createShortTempDir(prefix) {
-  const overrideBase = process.env.GR8R_COMPAT_TMP_ROOT;
+  const overrideBase = process.env['GR8R_COMPAT_TMP_ROOT'];
   let base;
   if (overrideBase !== undefined && overrideBase !== '') {
     mkdirSync(overrideBase, { recursive: true });
@@ -239,7 +278,13 @@ export function createShortTempDir(prefix) {
   } else {
     base = '/tmp';
   }
-  return realpathSync(mkdtempSync(join(base, prefix)));
+  const created = mkdtempSync(join(base, prefix));
+  try {
+    return realpathSync(created);
+  } catch (error) {
+    removeTempDir(created);
+    throw error;
+  }
 }
 
 /**
@@ -264,8 +309,8 @@ export function cleanHostEnv() {
       delete env[key];
     }
   }
-  env.NO_PROXY = '127.0.0.1,localhost';
-  env.no_proxy = '127.0.0.1,localhost';
+  env['NO_PROXY'] = '127.0.0.1,localhost';
+  env['no_proxy'] = '127.0.0.1,localhost';
   return env;
 }
 
@@ -313,7 +358,7 @@ export function readPackageVersion(packageDir) {
   /** @type {unknown} */
   const parsed = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
   const manifest = assertRecord(parsed, `${packageDir}/package.json`);
-  return assertString(manifest.version, `${packageDir}/package.json version`);
+  return assertString(manifest['version'], `${packageDir}/package.json version`);
 }
 
 /**
@@ -339,8 +384,8 @@ function discoverWorkspacePackages(rootDir) {
       }
       /** @type {unknown} */
       const parsed = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
-      if (isRecord(parsed) && typeof parsed.name === 'string') {
-        workspaces.set(parsed.name, realpathSync(pkgDir));
+      if (isRecord(parsed) && typeof parsed['name'] === 'string') {
+        workspaces.set(parsed['name'], realpathSync(pkgDir));
       }
     }
   }
@@ -493,27 +538,51 @@ export function runCommandSync(command, args, options = {}) {
 
 /**
  * @param {number} pid
- * @param {() => void} [fallback]
- * @returns {void}
+ * @param {NodeJS.Signals} signal
+ * @param {((sig: NodeJS.Signals) => void) | undefined} fallback
+ * @returns {boolean}
  */
-export function killProcessGroup(pid, fallback) {
+function signalProcessGroup(pid, signal, fallback) {
   if (process.platform !== 'win32') {
     try {
-      process.kill(-pid, 'SIGKILL');
-      return;
+      process.kill(-pid, signal);
+      return true;
     } catch {
       // Fall back to direct PID termination if the process group already exited.
     }
   }
   if (fallback !== undefined) {
-    fallback();
-    return;
+    fallback(signal);
+    return true;
   }
   try {
-    process.kill(pid, 'SIGKILL');
+    process.kill(pid, signal);
+    return true;
   } catch {
-    // Process already exited.
+    return false;
   }
+}
+
+/**
+ * Send SIGTERM first, then escalate to SIGKILL after `graceMs` if the target has not exited.
+ * Returns a cancel function to clear the escalation timer once the child exits cleanly.
+ *
+ * @param {number} pid
+ * @param {(signal: NodeJS.Signals) => void} [fallback]
+ * @param {number} [graceMs]
+ * @returns {(() => void) | undefined}
+ */
+export function killProcessGroup(pid, fallback, graceMs = 1500) {
+  if (!signalProcessGroup(pid, 'SIGTERM', fallback)) {
+    return;
+  }
+  const escalation = setTimeout(() => {
+    signalProcessGroup(pid, 'SIGKILL', fallback);
+  }, graceMs);
+  escalation.unref();
+  return () => {
+    clearTimeout(escalation);
+  };
 }
 
 /**
@@ -554,13 +623,22 @@ export async function runNodeChild(args, options) {
     });
   }
   const timeoutMs = options.timeoutMs ?? 240_000;
+  /** @type {(() => void) | undefined} */
+  let cancelEscalation;
   const timer = setTimeout(() => {
     if (childPid !== undefined) {
-      killProcessGroup(childPid, () => {
-        child.kill('SIGKILL');
+      cancelEscalation = killProcessGroup(childPid, signal => {
+        child.kill(signal);
       });
     } else {
-      child.kill('SIGKILL');
+      child.kill('SIGTERM');
+      const fallbackKill = setTimeout(() => {
+        child.kill('SIGKILL');
+      }, 1500);
+      fallbackKill.unref();
+      cancelEscalation = () => {
+        clearTimeout(fallbackKill);
+      };
     }
   }, timeoutMs);
   try {
@@ -568,6 +646,9 @@ export async function runNodeChild(args, options) {
     return { status: child.exitCode, stdout, stderr };
   } finally {
     clearTimeout(timer);
+    if (cancelEscalation !== undefined) {
+      cancelEscalation();
+    }
     if (childPid !== undefined) {
       options.activePids?.delete(childPid);
     }
@@ -582,8 +663,9 @@ function parseBuildInfoPayload(stdout) {
   try {
     /** @type {unknown} */
     const parsed = JSON.parse(stdout);
-    if (isRecord(parsed) && isRecord(parsed.package) && parsed.package.name === '@earendil-works/pi-coding-agent' && 'fork' in parsed) {
-      const commit = isRecord(parsed.fork) && typeof parsed.fork.commit === 'string' && parsed.fork.commit !== '' ? parsed.fork.commit : null;
+    if (isRecord(parsed) && isRecord(parsed['package']) && parsed['package']['name'] === '@earendil-works/pi-coding-agent' && 'fork' in parsed) {
+      const fork = parsed['fork'];
+      const commit = isRecord(fork) && typeof fork['commit'] === 'string' && fork['commit'] !== '' ? fork['commit'] : null;
       return { isFitch: true, commit };
     }
   } catch {
@@ -601,8 +683,8 @@ export function probeCodingAgentBuildInfo(hostRoot) {
   /** @type {unknown} */
   const parsed = JSON.parse(readFileSync(join(realRoot, 'package.json'), 'utf8'));
   const manifest = assertRecord(parsed, `${realRoot}/package.json`);
-  const bin = assertRecord(manifest.bin, `${realRoot}/package.json#bin`);
-  const piBin = assertString(bin.pi, `${realRoot}/package.json#bin.pi`);
+  const bin = assertRecord(manifest['bin'], `${realRoot}/package.json#bin`);
+  const piBin = assertString(bin['pi'], `${realRoot}/package.json#bin.pi`);
   const cli = realpathSync(join(realRoot, piBin));
   const hasForkChangelog = existsSync(join(realRoot, 'FORK_CHANGELOG.md'));
 
@@ -800,16 +882,16 @@ export function writeReportFile(filePath, report) {
  */
 export async function startEphemeralGr8rServer(repoRoot, options = {}) {
   const serverMod = await importDynamicModule(join(repoRoot, 'server/server.js'));
-  const startServer = assertFunction(serverMod.startServer, 'server/server.js#startServer');
+  const startServer = assertFunction(serverMod['startServer'], 'server/server.js#startServer');
   const dir = createShortTempDir('gr8r-6cell-srv-');
   const distDir = join(dir, 'dist');
-  mkdirSync(distDir, { recursive: true });
   const dataFile = join(dir, 'gr8r.sqlite');
   const token = options.token ?? `compat-token-${Date.now()}`;
 
   /** @type {DynamicFn | undefined} */
   let closeFn;
   try {
+    mkdirSync(distDir, { recursive: true });
     const started = assertRecord(
       await Promise.resolve(
         startServer({
@@ -823,17 +905,17 @@ export async function startEphemeralGr8rServer(repoRoot, options = {}) {
       ),
       'startServer result',
     );
-    const port = assertNumber(started.port, 'started.port');
+    const port = assertNumber(started['port'], 'started.port');
     const url = `http://127.0.0.1:${port}`;
-    closeFn = assertFunction(started.close, 'started.close');
+    closeFn = assertFunction(started['close'], 'started.close');
     /** @type {RecordedHttpRequest[]} */
     const requests = [];
-    const httpServer = started.server;
-    if (isRecord(httpServer) && isCallable(httpServer.on)) {
+    const httpServer = started['server'];
+    if (isRecord(httpServer) && isCallable(httpServer['on'])) {
       callMethod(httpServer, 'on', 'request', (/** @type {unknown} */ req, /** @type {unknown} */ res) => {
         const method = typeof getProp(req, 'method') === 'string' ? String(getProp(req, 'method')) : '';
         const reqUrl = typeof getProp(req, 'url') === 'string' ? String(getProp(req, 'url')) : '';
-        if (isRecord(res) && isCallable(res.on)) {
+        if (isRecord(res) && isCallable(res['on'])) {
           callMethod(res, 'on', 'finish', () => {
             const code = getProp(res, 'statusCode');
             requests.push({ method, url: reqUrl, statusCode: typeof code === 'number' ? code : 0 });

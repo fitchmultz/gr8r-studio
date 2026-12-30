@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { seed } from '../../src/data/seed.js';
 import { VIEW_GROUP_OPTIONS, VIEW_SORT_LABELS, VIEW_SORT_OPTIONS } from '../../src/core/constants.js';
-import { createDefaultState, isTaskPrUrl, validateWorkspaceImport } from '../../src/core/domain.js';
+import { createDefaultState } from '../../src/core/domain/base.js';
+import { isTaskPrUrl } from '../../src/core/domain/links.js';
+import { validateWorkspaceImport } from '../../src/core/domain/import.js';
 import {
   activeHiddenMissionProjectIds,
   boardColumn,
@@ -42,8 +44,8 @@ function isRecord(value) {
 function itemIds(value) {
   assert.ok(Array.isArray(value));
   return value.map(item => {
-    assert.ok(isRecord(item) && typeof item.id === 'string');
-    return item.id;
+    assert.ok(isRecord(item) && typeof item['id'] === 'string');
+    return item['id'];
   });
 }
 
@@ -128,20 +130,20 @@ await test('mission lanes rank unassigned ready work, respect expiring claims, a
   /** @type {unknown} */
   const lanes = missionLanes(data, true, 50);
   assert.ok(isRecord(lanes));
-  assert.deepEqual(itemIds(lanes.ready), ['urgent', 'expired', 'ready']);
-  assert.deepEqual(itemIds(lanes.active), ['block', 'claim']);
-  assert.deepEqual(itemIds(lanes.needs), ['help']);
-  assert.deepEqual(itemIds(lanes.shipped), ['recent', 'old']);
+  assert.deepEqual(itemIds(lanes['ready']), ['urgent', 'expired', 'ready']);
+  assert.deepEqual(itemIds(lanes['active']), ['block', 'claim']);
+  assert.deepEqual(itemIds(lanes['needs']), ['help']);
+  assert.deepEqual(itemIds(lanes['shipped']), ['recent', 'old']);
   /** @type {unknown} */
   const allLanes = missionLanes(data, false, 50);
   assert.ok(isRecord(allLanes));
-  assert.ok(itemIds(allLanes.ready).includes('money'));
+  assert.ok(itemIds(allLanes['ready']).includes('money'));
 
   // Explicit hiddenProjects in prefs hides arbitrary project IDs/keys instead of hardcoding 'FIN'.
   /** @type {unknown} */
   const customLanes = missionLanes(data, { hidePersonal: true, hiddenProjects: ['ENG'] }, 50);
   assert.ok(isRecord(customLanes));
-  assert.deepEqual(itemIds(customLanes.ready), ['money']);
+  assert.deepEqual(itemIds(customLanes['ready']), ['money']);
   assert.deepEqual([...hiddenMissionProjectIds(data.projects, { hiddenProjects: ['IDLE'] })], ['IDLE']);
 
   // Effective hidden state requires hidePersonal so toggling FIN from default prefs hides it instead of no-oping.
@@ -154,13 +156,13 @@ await test('mission lanes rank unassigned ready work, respect expiring claims, a
   assert.deepEqual(hidEngOnly, { hidden: true, hidePersonal: true, hiddenProjects: ['ENG'] });
 });
 
-await test('resolveActiveFilter keeps valid filter ids and clears stale archived or deleted ids', () => {
+await test('resolveActiveFilter keeps valid filter ids and returns empty for stale ids without mutating ui', () => {
   const ui = { shipProject: 'ENG', actProject: 'ARCH' };
   assert.equal(resolveActiveFilter(ui, 'shipProject', ['ENG', 'FIN']), 'ENG');
   assert.equal(resolveActiveFilter(ui, 'actProject', ['ENG', 'FIN']), '');
-  assert.equal(ui.actProject, '');
+  assert.equal(ui.actProject, 'ARCH');
   assert.equal(resolveActiveFilter(ui, 'shipProject', ['FIN']), '');
-  assert.equal(ui.shipProject, '');
+  assert.equal(ui.shipProject, 'ENG');
 });
 
 await test('recentProject normalizes legacy minutes-ago last values and validateWorkspaceImport rejects malformed records', () => {
@@ -176,8 +178,8 @@ await test('recentProject normalizes legacy minutes-ago last values and validate
   const valid = createDefaultState();
   /** @type {unknown} */
   const validImported = validateWorkspaceImport(valid);
-  assert.ok(isRecord(validImported) && isRecord(validImported.data) && isRecord(validImported.data.ws));
-  assert.equal(validImported.data.ws.name, valid.data.ws.name);
+  assert.ok(isRecord(validImported) && isRecord(validImported['data']) && isRecord(validImported['data']['ws']));
+  assert.equal(validImported['data']['ws']['name'], valid.data.ws.name);
 
   const cloneRaw = () => {
     const copy = structuredClone(valid);
@@ -211,19 +213,19 @@ await test('recentProject normalizes legacy minutes-ago last values and validate
   /** @type {Array<(d: ReturnType<typeof cloneRaw>['data']) => void>} */
   const colorMutators = [
     d => {
-      d.ws.c = xssColor;
+      d.ws['c'] = xssColor;
     },
     d => {
       assert.ok(d.members[0]);
-      d.members[0].c = xssColor;
+      d.members[0]['c'] = xssColor;
     },
     d => {
       assert.ok(d.labels[0]);
-      d.labels[0].c = xssColor;
+      d.labels[0]['c'] = xssColor;
     },
     d => {
       assert.ok(d.workspaces[0]);
-      d.workspaces[0].c = xssColor;
+      d.workspaces[0]['c'] = xssColor;
     },
   ];
   for (const mutate of colorMutators) {
@@ -276,20 +278,20 @@ await test('recentProject normalizes legacy minutes-ago last values and validate
     roundTrip.views = { 'p:p1': { filters: [], sort: { f: sortField, dir: 1 }, group: 'due', hidden: [], colW: { title: 6000 } } };
     /** @type {unknown} */
     const imported = validateWorkspaceImport(roundTrip);
-    assert.ok(isRecord(imported) && isRecord(imported.views) && isRecord(imported.views['p:p1']));
-    const view = imported.views['p:p1'];
-    assert.ok(isRecord(view.sort) && isRecord(view.colW));
-    assert.equal(view.sort.f, sortField);
-    assert.equal(view.group, 'due');
-    assert.equal(view.colW.title, 4000);
+    assert.ok(isRecord(imported) && isRecord(imported['views']) && isRecord(imported['views']['p:p1']));
+    const view = imported['views']['p:p1'];
+    assert.ok(isRecord(view['sort']) && isRecord(view['colW']));
+    assert.equal(view['sort']['f'], sortField);
+    assert.equal(view['group'], 'due');
+    assert.equal(view['colW']['title'], 4000);
   }
   for (const [groupField] of VIEW_GROUP_OPTIONS) {
     const roundTrip = structuredClone(valid);
     roundTrip.views = { tasks: { filters: [], sort: { f: 'assignee', dir: -1 }, group: groupField, hidden: [], colW: {} } };
     /** @type {unknown} */
     const imported = validateWorkspaceImport(roundTrip);
-    assert.ok(isRecord(imported) && isRecord(imported.views) && isRecord(imported.views.tasks));
-    assert.equal(imported.views.tasks.group, groupField);
+    assert.ok(isRecord(imported) && isRecord(imported['views']) && isRecord(imported['views']['tasks']));
+    assert.equal(imported['views']['tasks']['group'], groupField);
   }
   for (const col of ['title', 'status', 'priority', 'assignee', 'due', 'start', 'labels', 'deps', 'estimate', 'created', 'project']) {
     const sortable = Object.hasOwn(VIEW_SORT_LABELS, col);
@@ -301,10 +303,10 @@ await test('recentProject normalizes legacy minutes-ago last values and validate
     roundTrip.views = { 'p:p1': { filters: [], sort: { f: col, dir: 1 }, group: 'status', hidden: [], colW: {} } };
     /** @type {unknown} */
     const imported = validateWorkspaceImport(roundTrip);
-    assert.ok(isRecord(imported) && isRecord(imported.views) && isRecord(imported.views['p:p1']));
-    const view = imported.views['p:p1'];
-    assert.ok(isRecord(view.sort));
-    assert.equal(view.sort.f, col);
+    assert.ok(isRecord(imported) && isRecord(imported['views']) && isRecord(imported['views']['p:p1']));
+    const view = imported['views']['p:p1'];
+    assert.ok(isRecord(view['sort']));
+    assert.equal(view['sort']['f'], col);
   }
 });
 
@@ -353,7 +355,7 @@ await test('createNeedsInboxController does not loop on failure at the same rev 
   /** @type {unknown} */
   const inboxData = ctl.needsInboxData();
   assert.ok(isRecord(inboxData));
-  assert.ok(itemIds(inboxData.notifs).includes('older-1'));
+  assert.ok(itemIds(inboxData['notifs']).includes('older-1'));
 
   route = 'shipped';
   await ctl.load();
@@ -385,9 +387,9 @@ await test('project work counts exclude canceled, completed, and archived work, 
   /** @type {unknown} */
   const idle = work.get('IDLE');
   assert.ok(isRecord(eng) && isRecord(idle));
-  assert.equal(eng.open, 6);
-  assert.equal(idle.open, 0);
-  assert.equal(eng.claimed, false);
+  assert.equal(eng['open'], 6);
+  assert.equal(idle['open'], 0);
+  assert.equal(eng['claimed'], false);
 });
 
 await test('Done column shows latest completions first unless an explicit sort was applied', () => {
@@ -576,11 +578,11 @@ await test('closing a desktop task drawer keeps the document selected while it w
     { id: 'b', slug: 'doc-b', project: 'ENG', title: 'Doc B' },
   ];
   load();
-  assert.equal(ui.params.doc, 'a');
+  assert.equal(ui.params['doc'], 'a');
   open('old');
 
   assert.ok(ui.docSel);
-  ui.docSel.ENG = 'b';
+  ui.docSel['ENG'] = 'b';
   ui.params = { ...ui.params, doc: 'b' };
   syncRouteHistory(ui, data, { replace: true });
   assert.equal(location.hash, '#/task/GS-103');
@@ -588,11 +590,29 @@ await test('closing a desktop task drawer keeps the document selected while it w
 
   assert.equal(close(), true);
   assert.equal(location.hash, '#/project/gs/docs/doc-b');
-  assert.equal(ui.params.doc, 'b');
+  assert.equal(ui.params['doc'], 'b');
   assert.equal(ui.drawer, null);
   history.go(1);
-  assert.equal(ui.params.doc, 'b');
+  assert.equal(ui.params['doc'], 'b');
   assert.equal(ui.drawer, 'old');
+});
+
+await test('explicit unknown project doc slug resolves to unresolved 404 instead of falling back', () => {
+  const data = workspace();
+  assert.ok(data.projects[0]);
+  data.projects[0].key = 'GS';
+  data.docs = [{ id: 'a', slug: 'doc-a', project: 'ENG', title: 'Doc A' }];
+  assert.deepEqual(parseRouteHash('#/project/gs/docs/missing-doc', data), {
+    route: '404',
+    params: {},
+    drawer: null,
+    unresolved: true,
+  });
+  assert.deepEqual(parseRouteHash('#/project/gs/docs/doc-a', data), {
+    route: 'project',
+    params: { id: 'ENG', tab: 'docs', doc: 'a' },
+    drawer: null,
+  });
 });
 
 await test('prototype keys are neither routes nor trusted underlying history pages', () => {
@@ -680,6 +700,54 @@ await test('height-only and visual viewport resize keep the picker open and insi
   assert.equal(closed, false);
 });
 
+await test('watchPopoverViewport ignores visual viewport events after cleanup even without removeEventListener', () => {
+  /** @type {Array<() => void>} */
+  const visualResize = [];
+  /** @type {Array<() => void>} */
+  const visualScroll = [];
+  /** @type {Array<() => void>} */
+  const winResize = [];
+  const viewport = {
+    innerWidth: 400,
+    innerHeight: 800,
+    visualViewport: {
+      addEventListener(/** @type {string} */ type, /** @type {() => void} */ listener) {
+        if (type === 'resize') {
+          visualResize.push(listener);
+        } else if (type === 'scroll') {
+          visualScroll.push(listener);
+        }
+      },
+    },
+    addEventListener(/** @type {string} */ type, /** @type {() => void} */ listener) {
+      if (type === 'resize') {
+        winResize.push(listener);
+      }
+    },
+  };
+  let placed = 0;
+  let closed = 0;
+  const stop = watchPopoverViewport(viewport, {
+    place: () => {
+      placed++;
+    },
+    close: () => {
+      closed++;
+    },
+  });
+  visualResize[0]?.();
+  visualScroll[0]?.();
+  assert.equal(placed, 2);
+
+  stop();
+  viewport.innerWidth = 500;
+  winResize[0]?.();
+  visualResize[0]?.();
+  visualScroll[0]?.();
+  assert.equal(placed, 2);
+  assert.equal(closed, 0);
+});
+
 await test('only touch activation skips picker search focus', () => {
   let focused = 0;
   const search = {
@@ -704,8 +772,8 @@ await test('workspace import normalizes PR lists and preserves only valid HTTP(S
   /** @type {Array<Record<string, unknown>>} */
   const rawTasks = state.data.tasks.map(t => ({ ...t }));
   assert.ok(rawTasks[0] && rawTasks[1] && rawTasks[2]);
-  rawTasks[0].prs = {};
-  rawTasks[1].prs = [
+  rawTasks[0]['prs'] = {};
+  rawTasks[1]['prs'] = [
     null,
     { repo: { toString: null }, number: 1 },
     { repo: 'owner/repo', number: '2', url: 'https://git.example.com/custom/2' },
@@ -713,21 +781,21 @@ await test('workspace import normalizes PR lists and preserves only valid HTTP(S
     { repo: 'owner/repo', number: 4, url: 'https://[invalid' },
     { repo: 'owner/repo', number: 5, url: 'http://git.example.com/custom/5' },
   ];
-  delete rawTasks[2].prs;
+  delete rawTasks[2]['prs'];
   const importPayload = { ...state, data: { ...state.data, tasks: rawTasks } };
   /** @type {unknown} */
   const imported = validateWorkspaceImport(importPayload);
-  assert.ok(isRecord(imported) && isRecord(imported.data) && Array.isArray(imported.data.tasks));
-  const tasks = imported.data.tasks;
+  assert.ok(isRecord(imported) && isRecord(imported['data']) && Array.isArray(imported['data']['tasks']));
+  const tasks = imported['data']['tasks'];
   assert.ok(isRecord(tasks[0]) && isRecord(tasks[1]) && isRecord(tasks[2]));
-  assert.deepEqual(tasks[0].prs, []);
-  assert.deepEqual(tasks[2].prs, []);
-  assert.deepEqual(rawTasks[0].prs, {});
-  assert.ok(Array.isArray(tasks[1].prs));
+  assert.deepEqual(tasks[0]['prs'], []);
+  assert.deepEqual(tasks[2]['prs'], []);
+  assert.deepEqual(rawTasks[0]['prs'], {});
+  assert.ok(Array.isArray(tasks[1]['prs']));
   assert.deepEqual(
-    tasks[1].prs.map(pr => {
+    tasks[1]['prs'].map(pr => {
       assert.ok(isRecord(pr));
-      return [pr.number, pr.url];
+      return [pr['number'], pr['url']];
     }),
     [
       [2, 'https://git.example.com/custom/2'],
@@ -737,9 +805,9 @@ await test('workspace import normalizes PR lists and preserves only valid HTTP(S
     ],
   );
   assert.ok(
-    tasks[1].prs.every(pr => {
-      assert.ok(isRecord(pr) && typeof pr.url === 'string');
-      return isTaskPrUrl(pr.url);
+    tasks[1]['prs'].every(pr => {
+      assert.ok(isRecord(pr) && typeof pr['url'] === 'string');
+      return isTaskPrUrl(pr['url']);
     }),
   );
   for (const url of ['javascript:alert(1)', 'data:text/plain,PR', 'https://[invalid', '//example.com']) {

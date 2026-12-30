@@ -2,7 +2,7 @@
 import { $, MOD, MONL, TODAY, WD, addD, dOff, diffD, esc, fmtDate, iso, parse } from '../core/utils.js';
 import { ic, wsLogo } from '../core/icons.js';
 import { PRIOS, PSTAT, STATUSES, VIEW_GROUP_OPTIONS, VIEW_SORT_OPTIONS } from '../core/constants.js';
-import { isDescendantTask } from '../core/domain.js';
+import { isDescendantTask } from '../core/domain/validation.js';
 import { D, S, canSee, labelsList, me, mem, pColor, proj, task, visibleProjects } from '../core/store.js';
 import { av, avStack, prIcon, stIcon } from '../ui/helpers.js';
 import { focusKey, render } from '../shell/render.js';

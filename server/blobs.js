@@ -1,4 +1,5 @@
-import { buildAttachmentBlobUrl } from '../src/core/domain.js';
+import { buildAttachmentBlobUrl } from '../src/core/domain/files.js';
+import { isPlainObject } from '../src/core/domain/base.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeFileAtomic } from './atomic-file.js';
@@ -14,6 +15,9 @@ import { writeFileAtomic } from './atomic-file.js';
  *   hasBlob: ((blobId: string) => boolean) | undefined;
  * }} SanitizeContext
  */
+
+const BLOB_ID_RE = /^[0-9a-f]{64}$/;
+const ORPHAN_META_RE = /^[0-9a-f]{64}\.json$/;
 
 export const SAFE_INLINE_BLOB_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf', 'text/plain']);
 /** @type {Readonly<Record<string, string>>} */
@@ -34,6 +38,11 @@ export const EXT_BLOB_MIMES = {
   '.zip': 'application/zip',
 };
 
+/** @param {unknown} blobId @returns {boolean} */
+function isValidBlobId(blobId) {
+  return typeof blobId === 'string' && BLOB_ID_RE.test(blobId);
+}
+
 /** @param {unknown} value @returns {string} */
 export function safeMime(value) {
   if (typeof value !== 'string') {
@@ -45,27 +54,27 @@ export function safeMime(value) {
 
 /** @param {unknown} raw @returns {BlobMeta | null} */
 export function parseBlobMeta(raw) {
-  if (!isRecord(raw) || Array.isArray(raw)) {
+  if (!isPlainObject(raw)) {
     return null;
   }
   /** @type {BlobMeta} */
-  const meta = { mime: safeMime(raw.mime) };
-  if (typeof raw.name === 'string') {
-    meta.name = raw.name;
+  const meta = { mime: safeMime(raw['mime']) };
+  if (typeof raw['name'] === 'string') {
+    meta.name = raw['name'];
   }
-  if (typeof raw.sizeBytes === 'number' && Number.isFinite(raw.sizeBytes)) {
-    meta.sizeBytes = raw.sizeBytes;
+  if (typeof raw['sizeBytes'] === 'number' && Number.isFinite(raw['sizeBytes'])) {
+    meta.sizeBytes = raw['sizeBytes'];
   }
-  if (typeof raw.pending === 'boolean') {
-    meta.pending = raw.pending;
+  if (typeof raw['pending'] === 'boolean') {
+    meta.pending = raw['pending'];
   }
-  if (typeof raw.deletedUntil === 'number' && Number.isFinite(raw.deletedUntil)) {
-    meta.deletedUntil = raw.deletedUntil;
+  if (typeof raw['deletedUntil'] === 'number' && Number.isFinite(raw['deletedUntil'])) {
+    meta.deletedUntil = raw['deletedUntil'];
   }
-  if (Array.isArray(raw.leases)) {
+  if (Array.isArray(raw['leases'])) {
     /** @type {number[]} */
     const leases = [];
-    for (const exp of raw.leases) {
+    for (const exp of raw['leases']) {
       if (typeof exp === 'number' && Number.isFinite(exp)) {
         leases.push(exp);
       }
@@ -114,33 +123,23 @@ export function resolveUploadNameAndMime(hdrName, queryName, contentType) {
     }
   }
   const fallback = rawName !== '' ? rawName : (queryName ?? 'attachment.bin');
-  const name = fallback.replace(/[/\\]/g, '_').trim();
+  const cleaned = fallback
+    .replace(/\p{Cc}/gu, '')
+    .replace(/[/\\]/g, '_')
+    .trim();
+  const name = cleaned !== '' ? cleaned : 'attachment.bin';
   const hdrType = safeMime(contentType);
   const extMime = EXT_BLOB_MIMES[path.extname(name).toLowerCase()];
   const mime = hdrType === '' || hdrType === 'application/octet-stream' ? (extMime ?? 'application/octet-stream') : hdrType;
   return { name, mime };
 }
 
-/**
- * @param {unknown} value
- * @returns {value is UnknownRecord}
- */
-function isRecord(value) {
-  return value !== null && typeof value === 'object';
-}
-
-/**
- * @param {unknown} value
- * @returns {string}
- */
+/** @param {unknown} value @returns {string} */
 function nonEmptyString(value) {
   return typeof value === 'string' ? value : '';
 }
 
-/**
- * @param {unknown} raw
- * @returns {string | null}
- */
+/** @param {unknown} raw @returns {string | null} */
 export function normalizeBlobRef(raw) {
   if (raw === undefined || raw === null || raw === '') {
     return null;
@@ -149,14 +148,10 @@ export function normalizeBlobRef(raw) {
     return 'invalid';
   }
   const norm = raw.trim().toLowerCase();
-  return /^[0-9a-f]{64}$/.test(norm) ? norm : 'invalid';
+  return BLOB_ID_RE.test(norm) ? norm : 'invalid';
 }
 
-/**
- * @param {Map<string, number>} counts
- * @param {unknown} rawBlobId
- * @returns {boolean}
- */
+/** @param {Map<string, number>} counts @param {unknown} rawBlobId @returns {boolean} */
 function recordBlobRef(counts, rawBlobId) {
   const bid = normalizeBlobRef(rawBlobId);
   if (bid === null || bid === 'invalid') {
@@ -166,67 +161,63 @@ function recordBlobRef(counts, rawBlobId) {
   return true;
 }
 
-/**
- * @param {Map<string, number>} counts
- * @param {unknown} tasks
- * @param {Set<string>} seenFileIds
- * @returns {void}
- */
+/** @param {Map<string, number>} counts @param {unknown} tasks @param {Set<string>} seenFileIds @returns {void} */
 function collectTaskAttachmentRefs(counts, tasks, seenFileIds) {
   if (!Array.isArray(tasks)) {
     return;
   }
-  for (const task of tasks) {
-    if (!isRecord(task) || !Array.isArray(task.attachments)) {
+  /** @type {readonly unknown[]} */
+  const taskList = tasks;
+  for (const task of taskList) {
+    if (!isPlainObject(task) || !Array.isArray(task['attachments'])) {
       continue;
     }
-    for (const att of task.attachments) {
-      if (!isRecord(att)) {
+    /** @type {readonly unknown[]} */
+    const attachments = task['attachments'];
+    for (const att of attachments) {
+      if (!isPlainObject(att)) {
         continue;
       }
-      if (typeof att.id === 'string' && att.id !== '' && seenFileIds.has(att.id)) {
+      const id = att['id'];
+      if (typeof id === 'string' && id !== '' && seenFileIds.has(id)) {
         continue;
       }
-      recordBlobRef(counts, att.blobId);
+      recordBlobRef(counts, att['blobId']);
     }
   }
 }
 
-/**
- * @param {unknown} data
- * @returns {Map<string, number>}
- */
+/** @param {unknown} data @returns {Map<string, number>} */
 export function blobRefCounts(data) {
   /** @type {Map<string, number>} */
   const counts = new Map();
-  if (!isRecord(data)) {
+  if (!isPlainObject(data)) {
     return counts;
   }
   /** @type {Set<string>} */
   const seenFileIds = new Set();
-  if (Array.isArray(data.files)) {
-    for (const file of data.files) {
-      if (!isRecord(file)) {
+  if (Array.isArray(data['files'])) {
+    /** @type {readonly unknown[]} */
+    const files = data['files'];
+    for (const file of files) {
+      if (!isPlainObject(file)) {
         continue;
       }
-      if (recordBlobRef(counts, file.blobId) && typeof file.id === 'string' && file.id !== '') {
-        seenFileIds.add(file.id);
+      const id = file['id'];
+      if (recordBlobRef(counts, file['blobId']) && typeof id === 'string' && id !== '') {
+        seenFileIds.add(id);
       }
     }
   }
-  collectTaskAttachmentRefs(counts, data.tasks, seenFileIds);
+  collectTaskAttachmentRefs(counts, data['tasks'], seenFileIds);
   return counts;
 }
 
-/**
- * @param {SanitizeContext} ctx
- * @param {UnknownRecord} rec
- * @returns {void}
- */
+/** @param {SanitizeContext} ctx @param {UnknownRecord} rec @returns {void} */
 function noteDropped(ctx, rec) {
-  const id = nonEmptyString(rec.id);
-  const name = nonEmptyString(rec.name);
-  const blobId = nonEmptyString(rec.blobId);
+  const id = nonEmptyString(rec['id']);
+  const name = nonEmptyString(rec['name']);
+  const blobId = nonEmptyString(rec['blobId']);
   const key = id !== '' ? id : `${name}:${blobId}`;
   if (!ctx.droppedKeys.has(key)) {
     ctx.droppedKeys.add(key);
@@ -240,40 +231,32 @@ function noteDropped(ctx, rec) {
   }
 }
 
-/**
- * @param {SanitizeContext} ctx
- * @param {UnknownRecord} item
- * @param {string} bid
- * @returns {void}
- */
+/** @param {SanitizeContext} ctx @param {UnknownRecord} item @param {string} bid @returns {void} */
 function normalizeValidBlob(ctx, item, bid) {
-  if (item.blobId !== bid) {
-    item.blobId = bid;
+  if (item['blobId'] !== bid) {
+    item['blobId'] = bid;
     ctx.changed = true;
   }
-  if (typeof item.url === 'string' && item.url.startsWith('/api/blobs/')) {
+  const url = item['url'];
+  if (typeof url === 'string' && url.startsWith('/api/blobs/')) {
     const nextUrl = buildAttachmentBlobUrl({
       blobId: bid,
-      ...(typeof item.name === 'string' ? { name: item.name } : {}),
-      ...(typeof item.mime === 'string' ? { mime: item.mime } : {}),
+      ...(typeof item['name'] === 'string' ? { name: item['name'] } : {}),
+      ...(typeof item['mime'] === 'string' ? { mime: item['mime'] } : {}),
     });
-    if (item.url !== nextUrl) {
-      item.url = nextUrl;
+    if (url !== nextUrl) {
+      item['url'] = nextUrl;
       ctx.changed = true;
     }
   }
 }
 
-/**
- * @param {SanitizeContext} ctx
- * @param {unknown} item
- * @returns {boolean}
- */
+/** @param {SanitizeContext} ctx @param {unknown} item @returns {boolean} */
 function keepSanitizedRecord(ctx, item) {
-  if (!isRecord(item)) {
+  if (!isPlainObject(item)) {
     return true;
   }
-  const bid = normalizeBlobRef(item.blobId);
+  const bid = normalizeBlobRef(item['blobId']);
   if (bid === null) {
     return true;
   }
@@ -283,21 +266,17 @@ function keepSanitizedRecord(ctx, item) {
   }
   ctx.changed = true;
   noteDropped(ctx, item);
-  if (typeof item.dataUrl === 'string' && item.dataUrl !== '') {
-    delete item.blobId;
-    if (typeof item.url === 'string' && item.url.startsWith('/api/blobs/')) {
-      delete item.url;
+  if (typeof item['dataUrl'] === 'string' && item['dataUrl'] !== '') {
+    delete item['blobId'];
+    if (typeof item['url'] === 'string' && item['url'].startsWith('/api/blobs/')) {
+      delete item['url'];
     }
     return true;
   }
   return false;
 }
 
-/**
- * @param {SanitizeContext} ctx
- * @param {unknown[]} list
- * @returns {unknown[]}
- */
+/** @param {SanitizeContext} ctx @param {unknown[]} list @returns {unknown[]} */
 function sanitizeList(ctx, list) {
   /** @type {unknown[]} */
   const kept = [];
@@ -327,21 +306,23 @@ export function sanitizeStateBlobs(data, prevCounts, hasBlob) {
     prevCounts,
     hasBlob,
   };
-  if (!isRecord(data)) {
+  if (!isPlainObject(data)) {
     return { changed: ctx.changed, droppedFiles: ctx.droppedFiles };
   }
-  if (Array.isArray(data.files)) {
-    const nextFiles = sanitizeList(ctx, data.files);
-    if (nextFiles.length !== data.files.length) {
-      data.files = nextFiles;
+  if (Array.isArray(data['files'])) {
+    const nextFiles = sanitizeList(ctx, data['files']);
+    if (nextFiles.length !== data['files'].length) {
+      data['files'] = nextFiles;
     }
   }
-  if (Array.isArray(data.tasks)) {
-    for (const task of data.tasks) {
-      if (isRecord(task) && Array.isArray(task.attachments)) {
-        const nextAtts = sanitizeList(ctx, task.attachments);
-        if (nextAtts.length !== task.attachments.length) {
-          task.attachments = nextAtts;
+  if (Array.isArray(data['tasks'])) {
+    /** @type {readonly unknown[]} */
+    const tasks = data['tasks'];
+    for (const task of tasks) {
+      if (isPlainObject(task) && Array.isArray(task['attachments'])) {
+        const nextAtts = sanitizeList(ctx, task['attachments']);
+        if (nextAtts.length !== task['attachments'].length) {
+          task['attachments'] = nextAtts;
         }
       }
     }
@@ -367,20 +348,38 @@ export function sanitizeStateBlobs(data, prevCounts, hasBlob) {
  * }}
  */
 export function createBlobStore(blobsDir, { getData, blobLeaseMs, blobDeleteGraceMs }) {
-  /** @type {Set<NodeJS.Timeout>} */
-  const sweepTimers = new Set();
+  /** @type {NodeJS.Timeout | null} */
+  let sweepTimer = null;
+  let sweepDueAt = Number.POSITIVE_INFINITY;
 
   /** @param {string} blobId @returns {BlobMeta | null} */
   const readBlobMeta = blobId => {
-    try {
-      return parseBlobMeta(/** @type {unknown} */ (JSON.parse(fs.readFileSync(path.join(blobsDir, `${blobId}.json`), 'utf8'))));
-    } catch {
+    if (!isValidBlobId(blobId)) {
       return null;
+    }
+    /** @type {string} */
+    let raw;
+    try {
+      raw = fs.readFileSync(path.join(blobsDir, `${blobId}.json`), 'utf8');
+    } catch (err) {
+      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+        return null;
+      }
+      throw err;
+    }
+    try {
+      return parseBlobMeta(/** @type {unknown} */ (JSON.parse(raw)));
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        console.error(`Corrupt blob metadata for ${blobId}:`, err);
+        return null;
+      }
+      throw err;
     }
   };
   /** @param {string} blobId @returns {boolean} */
   const hasBlob = blobId => {
-    if (!/^[0-9a-f]{64}$/.test(blobId) || !fs.existsSync(path.join(blobsDir, blobId))) {
+    if (!isValidBlobId(blobId) || !fs.existsSync(path.join(blobsDir, blobId))) {
       return false;
     }
     const meta = readBlobMeta(blobId);
@@ -397,9 +396,14 @@ export function createBlobStore(blobsDir, { getData, blobLeaseMs, blobDeleteGrac
   };
   /** @param {string} blobId @param {string} blobPath @param {BlobMeta | null} meta @returns {boolean} */
   const isReadableBlob = (blobId, blobPath, meta) =>
-    fs.existsSync(blobPath) && ((meta?.deletedUntil ?? 0) === 0 || hasLiveLease(meta, Date.now()) || blobRefCounts(getData()).has(blobId));
+    isValidBlobId(blobId) &&
+    fs.existsSync(blobPath) &&
+    ((meta?.deletedUntil ?? 0) === 0 || hasLiveLease(meta, Date.now()) || blobRefCounts(getData()).has(blobId));
   /** @param {string} blobId @param {BlobMeta} meta @returns {void} */
   const writeBlobMeta = (blobId, meta) => {
+    if (!isValidBlobId(blobId)) {
+      throw new Error('Invalid blob id');
+    }
     const dest = path.join(blobsDir, blobId);
     if (!fs.existsSync(dest)) {
       return;
@@ -411,6 +415,9 @@ export function createBlobStore(blobsDir, { getData, blobLeaseMs, blobDeleteGrac
   };
   /** @param {string} blobId @returns {void} */
   const unlinkBlob = blobId => {
+    if (!isValidBlobId(blobId)) {
+      return;
+    }
     try {
       fs.rmSync(path.join(blobsDir, blobId), { force: true });
       fs.rmSync(path.join(blobsDir, `${blobId}.json`), { force: true });
@@ -420,23 +427,44 @@ export function createBlobStore(blobsDir, { getData, blobLeaseMs, blobDeleteGrac
   };
   /** @param {number} delayMs @returns {void} */
   const scheduleSweep = delayMs => {
-    const tm = setTimeout(
-      () => {
-        sweepTimers.delete(tm);
-        try {
-          sweepPendingBlobs();
-        } catch (err) {
-          console.error(err);
-        }
-      },
-      Math.max(1, delayMs) + 25,
-    );
-    tm.unref();
-    sweepTimers.add(tm);
+    const clampedDelay = Math.max(1, delayMs) + 25;
+    const dueAt = Date.now() + clampedDelay;
+    if (sweepTimer !== null && sweepDueAt <= dueAt) {
+      return;
+    }
+    if (sweepTimer !== null) {
+      clearTimeout(sweepTimer);
+    }
+    sweepDueAt = dueAt;
+    sweepTimer = setTimeout(() => {
+      sweepTimer = null;
+      sweepDueAt = Number.POSITIVE_INFINITY;
+      try {
+        sweepPendingBlobs(Date.now(), { armTimers: true });
+      } catch (err) {
+        console.error(err);
+      }
+    }, clampedDelay);
+    sweepTimer.unref();
   };
 
-  /** @param {string} blobId @param {Buffer} buf @param {string} name @param {string} mime */
+  /** @param {BlobMeta | null} prev @param {string} name @param {string} mime @param {number} sizeBytes @param {number[]} leases @param {string} blobId @returns {BlobMeta} */
+  function buildUploadMeta(prev, name, mime, sizeBytes, leases, blobId) {
+    return {
+      name: prev?.name !== undefined && prev.name !== '' ? prev.name : name,
+      mime: prev !== null && prev.mime !== '' ? prev.mime : mime,
+      sizeBytes,
+      pending: prev?.pending !== false && !blobRefCounts(getData()).has(blobId),
+      deletedUntil: 0,
+      leases,
+    };
+  }
+
+  /** @param {string} blobId @param {Buffer} buf @param {string} name @param {string} mime @returns {void} */
   function saveUpload(blobId, buf, name, mime) {
+    if (!isValidBlobId(blobId)) {
+      throw new Error('Invalid blob id');
+    }
     fs.mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
     const dest = path.join(blobsDir, blobId);
     const created = !fs.existsSync(dest);
@@ -448,17 +476,14 @@ export function createBlobStore(blobsDir, { getData, blobLeaseMs, blobDeleteGrac
     const leases = prev?.leases?.filter(exp => exp > now) ?? [];
     leases.push(now + blobLeaseMs);
     try {
-      writeBlobMeta(blobId, {
-        name: prev?.name !== undefined && prev.name !== '' ? prev.name : name,
-        mime: prev !== null && prev.mime !== '' ? prev.mime : mime,
-        sizeBytes: buf.length,
-        pending: prev?.pending !== false && !blobRefCounts(getData()).has(blobId),
-        deletedUntil: 0,
-        leases,
-      });
+      writeBlobMeta(blobId, buildUploadMeta(prev, name, mime, buf.length, leases, blobId));
     } catch (err) {
       if (created) {
-        fs.rmSync(dest, { force: true });
+        try {
+          fs.rmSync(dest, { force: true });
+        } catch {
+          // Preserve the original metadata write error if rollback fails.
+        }
       }
       throw err;
     }
@@ -504,14 +529,15 @@ export function createBlobStore(blobsDir, { getData, blobLeaseMs, blobDeleteGrac
       return;
     }
     const refCounts = blobRefCounts(getData());
-    for (const file of fs.readdirSync(blobsDir, { withFileTypes: true })) {
-      if (!file.isFile()) {
-        continue;
-      }
+    const entries = fs.readdirSync(blobsDir, { withFileTypes: true }).filter(file => file.isFile());
+    const presentBlobs = new Set(entries.map(file => file.name).filter(name => BLOB_ID_RE.test(name)));
+    for (const file of entries) {
       if (file.name.endsWith('.tmp')) {
         fs.rmSync(path.join(blobsDir, file.name), { force: true });
-      } else if (/^[0-9a-f]{64}$/.test(file.name) && !refCounts.has(file.name)) {
+      } else if (BLOB_ID_RE.test(file.name) && !refCounts.has(file.name)) {
         sweepOneBlob(file.name, now, sweepAllUnreferenced, armTimers);
+      } else if (ORPHAN_META_RE.test(file.name) && !presentBlobs.has(file.name.slice(0, 64))) {
+        fs.rmSync(path.join(blobsDir, file.name), { force: true });
       }
     }
   }
@@ -564,10 +590,11 @@ export function createBlobStore(blobsDir, { getData, blobLeaseMs, blobDeleteGrac
   };
 
   const dispose = () => {
-    for (const tm of sweepTimers) {
-      clearTimeout(tm);
+    if (sweepTimer !== null) {
+      clearTimeout(sweepTimer);
+      sweepTimer = null;
     }
-    sweepTimers.clear();
+    sweepDueAt = Number.POSITIVE_INFINITY;
   };
 
   sweepPendingBlobs(Date.now(), { armTimers: true });

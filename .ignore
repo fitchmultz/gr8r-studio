@@ -1,0 +1,9 @@
+dist/
+node_modules/
+package-lock.json
+screenshots/
+docs/screenshots/
+docs/preview.png
+server/data/
+*.tsbuildinfo
+.ruff_cache/

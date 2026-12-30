@@ -2,7 +2,7 @@
 import { esc, fmtDate } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { PSTAT } from '../core/constants.js';
-import { sortProjects } from '../core/domain.js';
+import { sortProjects } from '../core/domain/activity.js';
 import { D, S, canSee, progressOf, tasksOf, visibleProjects } from '../core/store.js';
 import { empty, pIcon, pStatus, progBar } from '../ui/helpers.js';
 import { projectAge } from '../ui/execution.js';

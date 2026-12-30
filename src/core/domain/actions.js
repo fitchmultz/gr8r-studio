@@ -1,6 +1,6 @@
 import { isClosedStatus } from '../constants.js';
 import { formatDateWith, todayDate, uid } from '../dates.js';
-import { DomainError, DEFAULT_CLAIM_TTL_MS, notificationPreferences, hasText, hasNumber, nonEmpty } from './base.js';
+import { DomainError, DEFAULT_CLAIM_TTL_MS, UNSAFE_OBJECT_IDS, notificationPreferences, hasText, hasNumber, nonEmpty, optionalString } from './base.js';
 import { findMember, findProject, openDepsOfTask, isClaimActive, requireTask, resolveMember, validMemberId, requireSubtask } from './lookups.js';
 import { validateStatus, validateOptionalDate, normalizeAgentName, releasesClaim, assertClaimNotArchived, clearClaim, setClaim } from './validation.js';
 import { mentionsWorkspaceOwner, pushNotif, touchTask, logActivity } from './activity.js';
@@ -60,9 +60,10 @@ export function claimTask(data, taskOrRef, opts = {}) {
   }
 
   function claimIdentity() {
+    const rawSessionId = optionalString(opts.sessionId, 'sessionId must be a string');
     const nextPrevClaim = isClaimActive(t, now) ? t.claimedBy : null;
     const nextSessionId =
-      opts.sessionId === undefined && nextPrevClaim === agent ? (t.claimedSessionId ?? null) : (nonEmpty((opts.sessionId ?? '').trim()) ?? null);
+      opts.sessionId === undefined && nextPrevClaim === agent ? (t.claimedSessionId ?? null) : (nonEmpty((rawSessionId ?? '').trim()) ?? null);
     if (hasText(nextPrevClaim) && nextPrevClaim !== agent && !upgradesLegacyClaim(nextPrevClaim, nextSessionId) && opts.force !== true) {
       throw new DomainError(`Task ${t.key} is already claimed by ${nextPrevClaim}`, 409);
     }
@@ -146,7 +147,7 @@ export function updateSubtask(data, taskOrRef, subRef, patch = {}, opts = {}) {
   updateSubtaskStatus();
   updateSubtaskSchedule();
   if (patch.note !== undefined) {
-    s.note = patch.note ?? '';
+    s.note = optionalString(patch.note, 'Subtask note must be a string') ?? '';
     touchTask(data, t, now);
   }
   return s;
@@ -163,6 +164,9 @@ export function updateSubtask(data, taskOrRef, subRef, patch = {}, opts = {}) {
 
   function updateSubtaskStatus() {
     if (patch.title !== undefined) {
+      if (typeof patch.title !== 'string') {
+        throw new DomainError('Subtask title must be a string', 400);
+      }
       const v = patch.title.trim();
       if (v === '') {
         throw new DomainError('Subtask title cannot be empty');
@@ -324,12 +328,15 @@ export function deleteComment(data, commentId) {
 
 /** @param {WorkspaceData} data @param {string} commentId @param {string} emoji */
 export function toggleReaction(data, commentId, emoji, actor = data.me) {
+  if (typeof emoji !== 'string' || emoji === '' || UNSAFE_OBJECT_IDS.has(emoji)) {
+    throw new DomainError('Invalid reaction emoji', 400);
+  }
   const c = data.comments.find(x => x.id === commentId);
   if (!c) {
     throw new DomainError(`Comment not found: ${commentId}`, 404);
   }
   c.re = c.re || {};
-  const list = c.re[emoji] || [];
+  const list = Object.hasOwn(c.re, emoji) && Array.isArray(c.re[emoji]) ? c.re[emoji] : [];
   c.re[emoji] = list.includes(actor) ? list.filter(x => x !== actor) : [...list, actor];
   return c;
 }

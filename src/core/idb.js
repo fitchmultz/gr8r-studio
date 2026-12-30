@@ -1,197 +1,218 @@
+import { FEED_KINDS, isCount, isWireRecord, isWorkspaceState } from './sync/wire.js';
+
+/** @import { WorkspaceState } from '../../types/fork-domain.js' */
 /**
- * @typedef {{
- *   addEventListener?: (type: string, listener: () => void, options?: { once?: boolean }) => void;
- * }} EventTargetLike
- * @typedef {EventTargetLike & {
- *   result: unknown;
- *   error: Error | null;
- *   onsuccess: (() => void) | null;
- *   onerror: (() => void) | null;
- * }} IdbGetRequestLike
- * @typedef {{
- *   get: (key: string) => IdbGetRequestLike;
- *   put: (value: unknown, key: string) => unknown;
- * }} IdbStoreLike
- * @typedef {EventTargetLike & {
- *   error: Error | null;
- *   objectStore: (name: string) => IdbStoreLike;
- *   oncomplete: (() => void) | null;
- *   onabort: (() => void) | null;
- * }} IdbTransactionLike
- * @typedef {EventTargetLike & {
- *   objectStoreNames: { contains: (name: string) => boolean };
- *   createObjectStore: (name: string) => unknown;
- *   close: () => void;
- *   transaction: (name: string, mode?: 'readonly' | 'readwrite') => IdbTransactionLike;
- *   onversionchange: (() => void) | null;
- * }} IdbDatabaseLike
- * @typedef {EventTargetLike & {
- *   result: IdbDatabaseLike;
- *   error: Error | null;
- *   onupgradeneeded: (() => void) | null;
- *   onblocked: (() => void) | null;
- *   onerror: (() => void) | null;
- *   onsuccess: (() => void) | null;
- * }} IdbOpenRequestLike
- * @typedef {{ open: (name: string, version: number) => IdbOpenRequestLike }} IdbFactoryLike
+ * @typedef {WorkspaceState & { rev: number; pending?: boolean; base?: WorkspaceState; editBase?: WorkspaceState;
+ *   backfilledFeeds?: Array<typeof FEED_KINDS[number]> }} CacheRecord
+ * @typedef {{ addEventListener: (event: string, listener: () => void, options?: { once?: boolean }) => void }} CacheEvents
+ * @typedef {CacheEvents & { result: unknown; error: Error | null }} GetRequest
+ * @typedef {{ get: (key: string) => GetRequest; put: (value: CacheRecord, key: string) => unknown }} CacheStore
+ * @typedef {CacheEvents & { error: Error | null; objectStore: (name: string) => CacheStore }} CacheTransaction
+ * @typedef {CacheEvents & { objectStoreNames: { contains: (name: string) => boolean };
+ *   createObjectStore: (name: string) => unknown; close: () => void;
+ *   transaction: (name: string, mode?: 'readonly' | 'readwrite') => CacheTransaction }} CacheDatabase
+ * @typedef {CacheEvents & { result: CacheDatabase }} OpenRequest
+ * @typedef {{ open: (name: string, version: number) => OpenRequest }} CacheFactory
+ * @typedef {{ ready: Promise<CacheDatabase | null>; close: () => void }} CacheConnection
  */
 
-/**
- * @param {unknown} value
- * @returns {value is IdbFactoryLike}
- */
-function isIdbFactory(value) {
-  return typeof value === 'object' && value !== null && 'open' in value && typeof value.open === 'function';
-}
-
-/**
- * @param {unknown} root
- * @returns {IdbFactoryLike | null}
- */
+/** @param {unknown} root @returns {CacheFactory | null} */
 function readIndexedDb(root) {
   try {
-    if (typeof root === 'object' && root !== null && 'indexedDB' in root && isIdbFactory(root.indexedDB)) {
-      return root.indexedDB;
+    if (typeof root !== 'object' || root === null || !('indexedDB' in root)) {
+      return null;
+    }
+    const factory = root.indexedDB;
+    if (isCacheFactory(factory)) {
+      return factory;
     }
   } catch {
-    return null;
+    // Storage access may be blocked.
   }
   return null;
 }
 
-/**
- * @param {EventTargetLike} target
- * @param {string} eventName
- * @param {() => void} handler
- */
-function listenOnce(target, eventName, handler) {
-  if (typeof target.addEventListener === 'function') {
-    target.addEventListener(eventName, handler, { once: true });
-    return;
-  }
-  Reflect.set(target, `on${eventName}`, handler);
+/** @param {unknown} factory @returns {factory is CacheFactory} */
+function isCacheFactory(factory) {
+  return typeof factory === 'object' && factory !== null && 'open' in factory && typeof factory.open === 'function';
 }
 
-// A single transaction stores the current workspace and its offline edit base together.
-/** @type {Promise<IdbDatabaseLike | null> | undefined} */
-let opening;
-/** @type {unknown} */
-let memorySnapshot;
-let readFailed = false;
+/** @param {unknown} value @returns {value is CacheRecord} */
+function isCacheRecord(value) {
+  if (!isWireRecord(value) || !isWorkspaceState(value)) {
+    return false;
+  }
+  const { rev, pending, base, editBase, backfilledFeeds } = value;
+  return (
+    isCount(rev) &&
+    (pending === undefined || typeof pending === 'boolean') &&
+    (base === undefined || isWorkspaceState(base)) &&
+    (editBase === undefined || isWorkspaceState(editBase)) &&
+    (backfilledFeeds === undefined || (Array.isArray(backfilledFeeds) && backfilledFeeds.every(kind => FEED_KINDS.some(key => key === kind))))
+  );
+}
+
+const cache = {
+  /** @type {CacheConnection | null} */
+  connection: null,
+  /** @type {CacheRecord | undefined} */
+  snapshot: undefined,
+  readFailed: false,
+};
 
 export function clearReadFailure() {
-  readFailed = false;
+  cache.readFailed = false;
 }
 
-/** @returns {Promise<IdbDatabaseLike | null>} */
-function database() {
-  const idb = readIndexedDb(globalThis);
-  if (!idb) {
-    return Promise.resolve(null);
-  }
-  if (opening) {
-    return opening;
-  }
-  /** @type {Promise<IdbDatabaseLike>} */
-  const opened = new Promise((resolve, reject) => {
-    let abandoned = false;
-    /** @type {IdbOpenRequestLike} */
-    let request;
-    try {
-      request = idb.open('gr8r-cache-v1', 1);
-    } catch (err) {
-      reject(err instanceof Error ? err : new Error(String(err)));
+export function closeCache() {
+  const connection = cache.connection;
+  cache.connection = null;
+  connection?.close();
+}
+
+/** @param {OpenRequest} request @returns {CacheConnection} */
+function openConnection(request) {
+  /** @type {PromiseWithResolvers<CacheDatabase | null>} */
+  const { promise: ready, resolve } = Promise.withResolvers();
+  /** @type {CacheDatabase | null} */
+  let database = null;
+  let closed = false;
+  /** @type {CacheConnection} */
+  const connection = { ready, close };
+  function close() {
+    if (closed) {
       return;
     }
-    listenOnce(request, 'upgradeneeded', () => {
+    closed = true;
+    database?.close();
+    database = null;
+    resolve(null);
+    if (cache.connection === connection) {
+      cache.connection = null;
+    }
+  }
+  request.addEventListener('blocked', close, { once: true });
+  request.addEventListener('error', close, { once: true });
+  request.addEventListener(
+    'upgradeneeded',
+    () => {
       if (!request.result.objectStoreNames.contains('workspace')) {
         request.result.createObjectStore('workspace');
       }
-    });
-    listenOnce(request, 'blocked', () => {
-      abandoned = true;
-      reject(new Error('IndexedDB open blocked'));
-    });
-    listenOnce(request, 'error', () => {
-      abandoned = true;
-      reject(request.error ?? new Error('IndexedDB open failed'));
-    });
-    listenOnce(request, 'success', () => {
+    },
+    { once: true },
+  );
+  request.addEventListener(
+    'success',
+    () => {
       const db = request.result;
-      if (abandoned) {
+      if (closed) {
         db.close();
         return;
       }
-      listenOnce(db, 'versionchange', () => {
-        db.close();
-        if (opening === attempt) {
-          opening = undefined;
-        }
-      });
+      database = db;
+      db.addEventListener('versionchange', close, { once: true });
       resolve(db);
-    });
-  });
-  /** @type {Promise<IdbDatabaseLike | null>} */
-  const attempt = opened.catch(() => {
-    if (opening === attempt) {
-      opening = undefined;
-    }
-    return null;
-  });
-  opening = attempt;
-  return attempt;
+    },
+    { once: true },
+  );
+  return connection;
 }
 
-/** @returns {Promise<unknown>} */
-export async function readCache() {
-  if (!readIndexedDb(globalThis)) {
-    return structuredClone(memorySnapshot);
-  }
+/** @param {CacheFactory} idb @returns {CacheConnection | null} */
+function getConnection(idb) {
   try {
-    const db = await database();
-    if (!db) {
+    cache.connection ??= openConnection(idb.open('gr8r-cache-v1', 1));
+    return cache.connection;
+  } catch {
+    return null;
+  }
+}
+
+/** @param {CacheDatabase} db @returns {Promise<unknown>} */
+function readSnapshot(db) {
+  return new Promise((resolve, reject) => {
+    const request = db.transaction('workspace').objectStore('workspace').get('snapshot');
+    request.addEventListener(
+      'success',
+      () => {
+        resolve(request.result);
+      },
+      { once: true },
+    );
+    request.addEventListener(
+      'error',
+      () => {
+        reject(request.error ?? new Error('IndexedDB read failed'));
+      },
+      { once: true },
+    );
+  });
+}
+
+/** @returns {Promise<CacheRecord | undefined>} */
+export async function readCache() {
+  const idb = readIndexedDb(globalThis);
+  if (!idb) {
+    return structuredClone(cache.snapshot);
+  }
+  const connection = getConnection(idb);
+  try {
+    const db = await connection?.ready;
+    if (!db || cache.connection !== connection) {
       throw new Error('Offline cache storage is unavailable.');
     }
-    /** @type {Promise<unknown>} */
-    const pending = new Promise((resolve, reject) => {
-      const req = db.transaction('workspace').objectStore('workspace').get('snapshot');
-      listenOnce(req, 'success', () => {
-        resolve(req.result);
-      });
-      listenOnce(req, 'error', () => {
-        reject(req.error ?? new Error('IndexedDB read failed'));
-      });
-    });
-    const value = await pending;
-    readFailed = false;
+    const value = await readSnapshot(db);
+    if (cache.connection !== connection) {
+      throw new Error('Offline cache connection closed.');
+    }
+    if (value !== undefined && !isCacheRecord(value)) {
+      throw new Error('Invalid offline workspace cache.');
+    }
+    cache.readFailed = false;
     return value;
-  } catch (err) {
-    readFailed = true;
-    throw err;
+  } catch (error) {
+    cache.readFailed = true;
+    throw error;
   }
 }
 
-/**
- * @param {unknown} value
- * @returns {Promise<boolean>}
- */
+/** @param {CacheConnection | null} connection @returns {boolean} */
+function canWrite(connection) {
+  return cache.connection === connection && !cache.readFailed;
+}
+
+/** @param {CacheRecord} value @returns {Promise<boolean>} */
 export async function writeCache(value) {
-  if (readFailed) {
+  if (cache.readFailed) {
     return false;
   }
-  const db = await database();
-  if (!db) {
-    memorySnapshot = structuredClone(value);
+  const idb = readIndexedDb(globalThis);
+  if (!idb) {
+    cache.snapshot = structuredClone(value);
+    return false;
+  }
+  const connection = getConnection(idb);
+  const db = await connection?.ready;
+  if (!db || !canWrite(connection)) {
     return false;
   }
   return new Promise((resolve, reject) => {
     const tx = db.transaction('workspace', 'readwrite');
+    tx.addEventListener(
+      'complete',
+      () => {
+        resolve(true);
+      },
+      { once: true },
+    );
+    tx.addEventListener(
+      'abort',
+      () => {
+        reject(tx.error ?? new Error('IndexedDB write aborted'));
+      },
+      { once: true },
+    );
     tx.objectStore('workspace').put(value, 'snapshot');
-    listenOnce(tx, 'complete', () => {
-      resolve(true);
-    });
-    listenOnce(tx, 'abort', () => {
-      reject(tx.error ?? new Error('IndexedDB write aborted'));
-    });
   });
 }

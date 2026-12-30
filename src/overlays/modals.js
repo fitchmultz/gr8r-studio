@@ -6,6 +6,8 @@ import { S, mem, pColor, proj, task } from '../core/store.js';
 import { FT, av, filePrev, lbl, prPill, resolveAttachmentPreviewUrl, stPill } from '../ui/helpers.js';
 import { focusKey, render, syncHashToState } from '../shell/render.js';
 
+let focusTimer;
+
 export function openModal(m) {
   S.ui.modalOpeners = S.ui.modalOpeners || [];
   if (m.type === 'task' || m.type === 'project') {
@@ -21,7 +23,8 @@ export function openModal(m) {
   S.ui.pop = null;
   S.ui.mnav = false;
   render();
-  setTimeout(() => {
+  clearTimeout(focusTimer);
+  focusTimer = setTimeout(() => {
     const all = $$('.modal');
     const last = all[all.length - 1];
     const af = last?.querySelector('[autofocus]');
@@ -29,6 +32,7 @@ export function openModal(m) {
   }, 30);
 }
 export function closeModal() {
+  clearTimeout(focusTimer);
   const closed = S.ui.modals.pop();
   S.ui.pop = null;
   if (closed?.type === 'filePreview' && S.ui.params.file) {
@@ -36,6 +40,8 @@ export function closeModal() {
     syncHashToState(true);
   }
   render();
+  // Render restores focus first. Without a mounted shell, discard the unused opener here.
+  if (closed && S.ui.modalOpeners?.length > S.ui.modals.length) S.ui.modalOpeners.pop();
   closed?.onCancel?.();
 }
 export function modalHtml(m) {

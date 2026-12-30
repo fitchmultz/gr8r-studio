@@ -1,10 +1,12 @@
 import { dayBucket, esc, workspaceDate } from '../core/utils.js';
 import { ic } from '../core/icons.js';
-import { isTaskPrUrl, visibleProjectsOf } from '../core/domain.js';
+import { isTaskPrUrl } from '../core/domain/links.js';
+import { visibleProjectsOf } from '../core/domain/lookups.js';
+import { completedTime } from '../core/domain/query.js';
 import { D, S } from '../core/store.js';
-import { activeFilter, filterSelect, taskLink } from '../ui/execution.js';
+import { activeFilter, filterSelect, readTaskReceipt, taskLink } from '../ui/execution.js';
 import { empty } from '../ui/helpers.js';
-import { completedTime, latestShipped } from '../features/mission-control.js';
+import { latestShipped } from '../features/mission-control.js';
 import { workRow } from '../components/work-row.js';
 
 /**
@@ -16,7 +18,7 @@ import { workRow } from '../components/work-row.js';
  * @returns {string}
  */
 function receiptAgent(t) {
-  return typeof t.receipt?.agent === 'string' ? t.receipt.agent : '';
+  return readTaskReceipt(t.receipt)?.agent ?? '';
 }
 
 /**
@@ -24,7 +26,7 @@ function receiptAgent(t) {
  * @returns {string}
  */
 function receiptSummary(t) {
-  return typeof t.receipt?.summary === 'string' ? t.receipt.summary : '';
+  return readTaskReceipt(t.receipt)?.summary ?? '';
 }
 
 /**
@@ -100,9 +102,10 @@ function receiptPrUrl(pr) {
  * @returns {string}
  */
 function shippedRowExtra(t, followUps) {
-  const commit = typeof t.receipt?.commit === 'string' ? t.receipt.commit : '';
-  const verified = typeof t.receipt?.verified === 'string' ? t.receipt.verified : '';
-  const pr = typeof t.receipt?.pr === 'string' ? t.receipt.pr : '';
+  const receipt = readTaskReceipt(t.receipt);
+  const commit = receipt?.commit ?? '';
+  const verified = receipt?.verified ?? '';
+  const pr = receipt?.pr ?? '';
   const follows = followUps.get(t.id) ?? [];
   const commitHtml = commit.length > 0 ? `<code title="Commit: ${esc(commit)}">${ic('git-commit-horizontal', 12)}${esc(commit.slice(0, 12))}</code>` : '';
   const verifiedHtml = verified.length > 0 ? `<span>${ic('check-check', 12)} ${esc(verified)}</span>` : '';
@@ -127,7 +130,7 @@ export function pageShipped() {
   const agents = [...new Set(shipped.map(receiptAgent).filter(a => a.length > 0))].sort((a, b) => a.localeCompare(b));
   const shipProject = activeFilter('shipProject', [...ids]);
   const shipAgent = activeFilter('shipAgent', agents);
-  const rawQuery = typeof S.ui.shipQ === 'string' ? S.ui.shipQ : '';
+  const rawQuery = typeof S.ui['shipQ'] === 'string' ? S.ui['shipQ'] : '';
   const q = rawQuery.trim().toLowerCase();
   const tasks = shipped.filter(
     t =>

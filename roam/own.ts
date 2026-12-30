@@ -7,11 +7,15 @@ import * as promptApi from '@earendil-works/pi-roam/v1/prompt';
 type SkillsRegistry = Registry<readonly { id: string; text: string }[], unknown>;
 
 function isSkillsRegistry(value: unknown): value is SkillsRegistry {
-  return typeof value === 'object' && value !== null && Reflect.get(value, 'kind') === 'registry';
+  return typeof value === 'object' && value !== null && 'kind' in value && value.kind === 'registry';
 }
 
 export function contributeSkills(self: FacetSelf): void {
-  const registry: unknown = Reflect.get(promptApi, 'PluginSkills');
+  const promptModule: unknown = promptApi;
+  if (typeof promptModule !== 'object' || promptModule === null || !('PluginSkills' in promptModule)) {
+    return;
+  }
+  const registry: unknown = promptModule.PluginSkills;
   if (!isSkillsRegistry(registry)) {
     return;
   }

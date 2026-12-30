@@ -1,0 +1,11 @@
+{
+  "actions": {
+    "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "actions/setup-node": "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+    "docker/setup-buildx-action": "f87e5991a6d7451dcb8d9637bfbc97413f497069",
+    "docker/build-push-action": "c3c9e263c25d99ce0380d002d59b67737d91b0dc"
+  },
+  "dockerImages": {
+    "node:26-alpine": "sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33"
+  }
+}

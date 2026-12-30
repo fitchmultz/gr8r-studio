@@ -1,6 +1,6 @@
 import { minsAgo, uid } from '../dates.js';
-import { stripMarkdownCodeAndComments } from '../markdown.js';
-import { DomainError, MAX_SUMMARY_CHARS, nonZero, nonEmpty, notificationPreferences, hasText, rowsOf } from './base.js';
+import { stripMarkdownCodeAndComments } from '../markdown/plain-text.js';
+import { DomainError, MAX_SUMMARY_CHARS, nonZero, nonEmpty, notificationPreferences, hasText, rowsOf, optionalString } from './base.js';
 import { isArchived, findMember, findProject, findTask, projectProgress, ensureTeams, requireProject, requireTask, validMemberId } from './lookups.js';
 import { normalizeAgentName } from './validation.js';
 /** @import { WorkspaceProject, WorkspaceTask, WorkspaceNotif, WorkspaceData, TaskRef, ProjectRef, MutationOptions, QueryFilters } from '../../../types/fork-domain.js' */
@@ -53,8 +53,6 @@ export function mentionsWorkspaceOwner(data, rawText) {
       }
       if (nameParts.length > 1) {
         ownerTokens.add(nameParts.join(''));
-      }
-      if (nameParts.length > 1) {
         ownerTokens.add(nameParts.join('-'));
       }
       const emailLocal = (owner.email ?? '').split('@')[0]?.toLowerCase();
@@ -68,7 +66,11 @@ export function mentionsWorkspaceOwner(data, rawText) {
 /** @param {WorkspaceData} data @param {{type?:string,agent?:string|null,by?:string|null,task?:TaskRef|null,project?:ProjectRef|null,text?:string,snippet?:string,read?:boolean}} fields @param {MutationOptions} opts */
 export function pushNotif(data, fields = {}, opts = {}) {
   const now = opts.now ?? Date.now();
-  const type = fields.type !== undefined && NOTIF_TYPES.includes(fields.type) ? fields.type : 'update';
+  const rawType = optionalString(fields.type, `Invalid notification type. Expected one of: ${NOTIF_TYPES.join(', ')}`);
+  const type = rawType !== undefined && rawType !== '' ? rawType : 'update';
+  if (!NOTIF_TYPES.includes(type)) {
+    throw new DomainError(`Invalid notification type "${type}". Expected one of: ${NOTIF_TYPES.join(', ')}`);
+  }
   const agent = normalizeAgentName(fields.agent ?? opts.agent);
   if (hasText(opts.agent) && opts.source !== 'github' && type !== 'blocker' && type !== 'mention') {
     return null;

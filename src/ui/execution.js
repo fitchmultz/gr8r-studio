@@ -1,6 +1,8 @@
 import { ago, esc } from '../core/utils.js';
 import { ic } from '../core/icons.js';
-import { isClaimActive, isTaskPrUrl, projectLastAt } from '../core/domain.js';
+import { isClaimActive } from '../core/domain/lookups.js';
+import { isTaskPrUrl } from '../core/domain/links.js';
+import { projectLastAt } from '../core/domain/activity.js';
 import { D, S } from '../core/store.js';
 import { agentBadge, stIcon } from './helpers.js';
 import { resolveActiveFilter } from '../features/mission-control.js';
@@ -9,7 +11,33 @@ import { resolveActiveFilter } from '../features/mission-control.js';
  * @typedef {import('../../types/fork-domain.js').TaskPrLink} TaskPrLink
  * @typedef {import('../../types/fork-domain.js').WorkspaceProject} WorkspaceProject
  * @typedef {import('../../types/fork-domain.js').WorkspaceTask} WorkspaceTask
+ * @typedef {{ summary: string; commit: string; pr: string; verified: string; agent: string }} TaskReceiptView
  */
+
+/**
+ * @param {Record<string, unknown> | null | undefined} raw
+ * @returns {TaskReceiptView | null}
+ */
+export function readTaskReceipt(raw) {
+  if (!raw) {
+    return null;
+  }
+  return {
+    summary: typeof raw['summary'] === 'string' ? raw['summary'] : '',
+    commit: typeof raw['commit'] === 'string' ? raw['commit'] : '',
+    pr: typeof raw['pr'] === 'string' ? raw['pr'] : '',
+    verified: typeof raw['verified'] === 'string' ? raw['verified'] : '',
+    agent: typeof raw['agent'] === 'string' ? raw['agent'] : '',
+  };
+}
+
+/**
+ * @param {string | null | undefined} repo
+ * @returns {string}
+ */
+function safeRepoLeaf(repo) {
+  return typeof repo === 'string' ? (repo.split('/').pop() ?? '') : '';
+}
 
 /**
  * @param {WorkspaceProject | null | undefined} p
@@ -50,7 +78,7 @@ export const taskLink = t =>
  */
 export function prLink(pr, detailed = false) {
   const state = pr.state === 'open' && pr.draft === true ? 'draft' : (pr.state ?? '');
-  const repoLeaf = pr.repo.split('/').pop() ?? '';
+  const repoLeaf = safeRepoLeaf(pr.repo);
   const label = `${repoLeaf}#${pr.number}`;
   const body = `${ic(state === 'merged' ? 'git-merge' : 'git-pull-request', 12)}${esc(label)}${detailed ? ` · ${esc(state)}` : ''}`;
   const title = typeof pr.title === 'string' && pr.title.length > 0 ? pr.title : label;
@@ -63,7 +91,7 @@ export function prLink(pr, detailed = false) {
  * @returns {string}
  */
 export function taskSignals(t) {
-  const needs = t.hasNeedsOwner === true || D().notifs.some(n => n.task === t.id && n.type === 'blocker' && n.read !== true);
+  const needs = t['hasNeedsOwner'] === true || D().notifs.some(n => n.task === t.id && n.type === 'blocker' && n.read !== true);
   return `${isClaimActive(t) ? agentBadge(t.claimedBy) : ''}${needs ? needsPill : ''}${(t.prs ?? []).map(pr => prLink(pr)).join('')}`;
 }
 

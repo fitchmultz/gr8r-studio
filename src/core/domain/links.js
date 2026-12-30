@@ -1,4 +1,6 @@
-import { htmlToMarkdown, markdownToHtml, stripMarkdownCodeAndComments } from '../markdown.js';
+import { stripMarkdownCodeAndComments } from '../markdown/plain-text.js';
+import { markdownToHtml } from '../markdown/to-html.js';
+import { htmlToMarkdown } from '../markdown/to-markdown.js';
 import { isPlainObject, hasNumber } from './base.js';
 import { taskDescription } from './validation.js';
 /** @import { TaskPrLink, WorkspaceTask } from '../../../types/fork-domain.js' */
@@ -13,29 +15,50 @@ export function normalizeTaskPrLinks(raw) {
   return Array.isArray(raw) ? raw.map(normalizeTaskPrLink).filter(item => item !== null) : [];
 }
 
+const VALID_PR_STATES = new Set(['open', 'closed', 'merged']);
+
+/** @param {unknown} rawState @param {unknown} merged @returns {'open' | 'closed' | 'merged' | null} */
+function normalizePrState(rawState, merged) {
+  let normalized = '';
+  if (rawState !== undefined && rawState !== null && rawState !== '') {
+    if (typeof rawState !== 'string') {
+      return null;
+    }
+    normalized = rawState.trim().toLowerCase();
+    if (!VALID_PR_STATES.has(normalized)) {
+      return null;
+    }
+  }
+  if (Boolean(merged) || normalized === 'merged') {
+    return 'merged';
+  }
+  return normalized === 'closed' ? 'closed' : 'open';
+}
+
 /** @param {unknown} input */
 export function normalizeTaskPrLink(input) {
-  if (!isPlainObject(input) || typeof input.repo !== 'string' || !['string', 'number'].includes(typeof input.number)) {
+  if (!isPlainObject(input) || typeof input['repo'] !== 'string' || !['string', 'number'].includes(typeof input['number'])) {
     return null;
   }
   const raw = input;
-  const repo = input.repo.trim();
-  const number = Number(raw.number);
+  const repo = input['repo'].trim();
+  const number = Number(raw['number']);
   if (repo === '' || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0) {
     return null;
   }
-  const rawUrl = typeof raw.url === 'string' ? raw.url.trim() : '';
-  const url = isTaskPrUrl(rawUrl) ? rawUrl : `https://github.com/${repo}/pull/${number}`;
-  let state = raw.state === 'closed' ? 'closed' : 'open';
-  if (Boolean(raw.merged) || raw.state === 'merged') {
-    state = 'merged';
+  const state = normalizePrState(raw['state'], raw['merged']);
+  if (state === null) {
+    return null;
   }
+  const prState = state;
+  const rawUrl = typeof raw['url'] === 'string' ? raw['url'].trim() : '';
+  const url = isTaskPrUrl(rawUrl) ? rawUrl : `https://github.com/${repo}/pull/${number}`;
   const out = linkMetadata();
   addLinkHistory();
   return out;
   function addLinkHistory() {
     for (const key of /** @type {const} */ (['createdAt', 'observedOpenAt', 'linkedSeq', 'mergedSeq', 'mergedAt'])) {
-      if ((key === 'mergedSeq' || key === 'mergedAt') && state !== 'merged') {
+      if ((key === 'mergedSeq' || key === 'mergedAt') && prState !== 'merged') {
         continue;
       }
       const value = raw[key];
@@ -43,10 +66,10 @@ export function normalizeTaskPrLink(input) {
         out[key] = value;
       }
     }
-    if (state === 'merged' && Boolean(raw.mergedAtExact)) {
+    if (prState === 'merged' && Boolean(raw['mergedAtExact'])) {
       out.mergedAtExact = true;
     }
-    if (raw.source === 'mention') {
+    if (raw['source'] === 'mention') {
       out.source = 'mention';
     }
   }
@@ -56,13 +79,13 @@ export function normalizeTaskPrLink(input) {
     const nextOut = {
       repo,
       number,
-      title: typeof raw.title === 'string' ? raw.title.trim() : '',
+      title: typeof raw['title'] === 'string' ? raw['title'].trim() : '',
       url,
-      headRef: typeof raw.headRef === 'string' ? raw.headRef.trim() : '',
-      state,
-      draft: state === 'open' ? Boolean(raw.draft) : false,
-      closing: raw.closing !== undefined ? Boolean(raw.closing) : true,
-      updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
+      headRef: typeof raw['headRef'] === 'string' ? raw['headRef'].trim() : '',
+      state: prState,
+      draft: prState === 'open' ? Boolean(raw['draft']) : false,
+      closing: raw['closing'] !== undefined ? Boolean(raw['closing']) : true,
+      updatedAt: typeof raw['updatedAt'] === 'number' && Number.isFinite(raw['updatedAt']) ? raw['updatedAt'] : 0,
     };
 
     return nextOut;

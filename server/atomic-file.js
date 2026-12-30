@@ -14,6 +14,42 @@ import path from 'node:path';
  * }} AtomicWriteOptions
  */
 
+const UNSUPPORTED_DIR_FSYNC_CODES = new Set(['EINVAL', 'EPERM', 'EBADF']);
+
+/**
+ * @param {unknown} err
+ * @returns {string}
+ */
+function errorCode(err) {
+  return err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : '';
+}
+
+/**
+ * @param {string} dir
+ * @returns {void}
+ */
+function fsyncDir(dir) {
+  /** @type {number} */
+  let fd;
+  try {
+    fd = fs.openSync(dir, 'r');
+  } catch (err) {
+    if (UNSUPPORTED_DIR_FSYNC_CODES.has(errorCode(err))) {
+      return;
+    }
+    throw err;
+  }
+  try {
+    fs.fsyncSync(fd);
+  } catch (err) {
+    if (!UNSUPPORTED_DIR_FSYNC_CODES.has(errorCode(err))) {
+      throw err;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * @param {number} fd
  * @param {number} gid
@@ -46,6 +82,7 @@ function writeExclusive(file, data, { mode, finalMode, preserveGid }) {
         const nextMode = preserveGid !== undefined && !preserveGroup(fd, preserveGid) ? finalMode & 0o700 : finalMode;
         fs.fchmodSync(fd, nextMode);
       }
+      fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
@@ -67,25 +104,31 @@ function writeExclusive(file, data, { mode, finalMode, preserveGid }) {
  */
 export function writeFileAtomic(file, data, opts = {}) {
   const { replace = true, ...options } = opts;
-  const tmp = path.join(path.dirname(file), `.gr8r-${randomUUID()}.tmp`);
+  const dir = path.dirname(file);
+  const tmp = path.join(dir, `.gr8r-${randomUUID()}.tmp`);
   writeExclusive(tmp, data, options);
   try {
     if (replace) {
       fs.renameSync(tmp, file);
+      fsyncDir(dir);
       return;
     }
     // A hard link publishes the complete file only if the destination doesn't exist.
     try {
       fs.linkSync(tmp, file);
     } catch (err) {
-      const code = err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : '';
-      if (!['EPERM', 'ENOTSUP', 'EXDEV'].includes(code)) {
+      if (!['EPERM', 'ENOTSUP', 'EXDEV'].includes(errorCode(err))) {
         throw err;
       }
       fs.rmSync(tmp, { force: true });
       writeExclusive(file, data, options);
     }
+    fsyncDir(dir);
   } finally {
-    fs.rmSync(tmp, { force: true });
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // Preserve the original atomic publish error if temp cleanup fails.
+    }
   }
 }

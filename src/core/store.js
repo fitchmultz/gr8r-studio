@@ -1,87 +1,119 @@
-/* ---------- store ---------- */
 import { parse, todayDate } from './dates.js';
 import { PCOLORS } from './constants.js';
 import { seed } from '../data/seed.js';
 import { clearReadFailure, readCache, writeCache } from './idb.js';
-import {
-  DEFAULT_PREFS,
-  UNSAFE_OBJECT_IDS,
-  applyWorkspacePatch,
-  childrenOfTask,
-  diffWorkspacePatch,
-  ensureLabels,
-  ensureTeams,
-  isTaskOverdue,
-  isWorkspacePatchEmpty,
-  logActivity,
-  scrubViewFilters,
-} from './domain.js';
+import { DEFAULT_PREFS } from './domain/base.js';
+import { diffWorkspacePatch, isWorkspacePatchEmpty } from './domain/diff.js';
+import { childrenOfTask, ensureLabels, isTaskOverdue, scrubViewFilters } from './domain/lookups.js';
+import { applyWorkspacePatch } from './domain/merge.js';
+import { logActivity } from './domain/activity.js';
+import { createFeedBackfill, mergeDeltas, mergeFeedRows, rebaseFeedWindows } from './store-deltas.js';
+import { FEED_COUNT_KEYS, isCount, isFeedRow, isWireRecord, isWorkspacePrefs, isWorkspaceViews } from './sync/wire.js';
 
-export let TODAY = todayDate();
+/** @import { AppStoreState, SavedView, WorkspaceComment, WorkspaceData, WorkspaceDelta, WorkspaceLabel,
+ * WorkspaceMember, WorkspacePrefs, WorkspaceProject, WorkspaceState, WorkspaceTask } from '../../types/fork-domain.js' */
+/** @import { CacheRecord } from './idb.js' */
+/** @import { FeedKind } from './store-deltas.js' */
+/**
+ * @typedef {WorkspaceState & { rev: number }} Snapshot
+ * @typedef {Pick<WorkspaceState, 'collapsed' | 'views' | 'prefs'>} ViewState
+ * @typedef {Partial<Pick<WorkspaceData, typeof FEED_COUNT_KEYS[number]>>} FeedCounts
+ * @typedef {typeof UNDO_COLLECTIONS[number]} UndoCollection
+ * @typedef {{ [K in UndoCollection]?: (row: WorkspaceData[K][number]) => boolean | readonly string[] }} UndoSelection
+ * @typedef {WorkspaceData[UndoCollection][number]} UndoRow
+ * @typedef {{ key: UndoCollection; index: number; id: string; row: UndoRow; values: Record<string, unknown>; whole: boolean }} UndoSnapshot
+ */
+
+export const TODAY = todayDate();
 export function refreshToday() {
-  TODAY = todayDate(Date.now(), S.prefs.tz);
+  TODAY.setTime(todayDate(Date.now(), S.prefs.tz).getTime());
 }
+
 // Previous and Next move from the period on screen, even if midnight passed since render.
+/** @returns {Date} */
 export const calendarDate = () => parse(S.ui.calDate) ?? TODAY;
 const UI_KEY = 'gr8r.ui';
-let localUI;
+/** @type {ViewState | null} */
+let localUI = null;
 export { DEFAULT_PREFS };
 
-const LOCAL_PREF_KEYS = new Set(['theme', 'accent', 'side', 'density', 'motion']);
+const LOCAL_PREF_KEYS = /** @type {const} */ (['theme', 'accent', 'side', 'density', 'motion']);
+const UNDO_COLLECTIONS = /** @type {const} */ ([
+  'projects',
+  'tasks',
+  'comments',
+  'activity',
+  'notifs',
+  'files',
+  'docs',
+  'events',
+  'savedViews',
+  'members',
+  'teams',
+  'labels',
+]);
 const CACHE_READ_ERROR = 'Offline cache could not be read; the saved workspace was not overwritten.';
 
-/** @param {unknown} prefs @returns {Record<string, unknown>} */
+/** @param {WorkspacePrefs | undefined} prefs @returns {WorkspacePrefs} */
 function pickLocalPrefs(prefs) {
-  /** @type {Record<string, unknown>} */
+  /** @type {WorkspacePrefs} */
   const out = {};
-  if (!prefs || typeof prefs !== 'object') return out;
-  for (const key of LOCAL_PREF_KEYS) {
-    if (Object.hasOwn(prefs, key)) out[key] = prefs[key];
+  if (prefs) {
+    for (const key of LOCAL_PREF_KEYS) {
+      const value = prefs[key];
+      if (value !== undefined) {
+        out[key] = value;
+      }
+    }
   }
   return out;
 }
 
-/** @param {{ prefs?: Record<string, unknown> } | null} blob */
+/** @param {WorkspacePrefs} [prefs] @param {WorkspacePrefs} [local] @returns {WorkspacePrefs} */
+function workspacePrefs(prefs, local) {
+  return { ...DEFAULT_PREFS, hiddenProjects: [...DEFAULT_PREFS.hiddenProjects], ...structuredClone(prefs ?? {}), ...pickLocalPrefs(local) };
+}
+
+/** @param {WorkspaceState | null} blob */
 function alignLocalPrefs(blob) {
-  if (blob?.prefs && typeof blob.prefs === 'object') Object.assign(blob.prefs, pickLocalPrefs(S.prefs));
+  if (blob) {
+    Object.assign(blob.prefs, pickLocalPrefs(S.prefs));
+  }
 }
 
 function syncLocalPrefsToBases() {
-  alignLocalPrefs(syncedBase);
-  alignLocalPrefs(editBase);
+  alignLocalPrefs(runtime.syncedBase);
+  alignLocalPrefs(runtime.editBase);
 }
 
-const cleanBlob = b => ({
-  data: structuredClone(b.data),
-  prefs: structuredClone(b.prefs || {}),
-  views: structuredClone(b.views || {}),
-  collapsed: !!b.collapsed,
-});
+/** @param {WorkspaceState} blob @returns {WorkspaceState} */
+function cleanBlob(blob) {
+  const { data, prefs, views, collapsed } = blob;
+  return structuredClone({ data, prefs, views, collapsed });
+}
 
-function readLocal(key) {
+/** @returns {ViewState | null} */
+function readLocalViewState() {
   try {
-    return JSON.parse(localStorage.getItem(key));
+    const raw = localStorage.getItem(UI_KEY);
+    const value = /** @type {unknown} */ (raw === null ? null : JSON.parse(raw));
+    if (!isWireRecord(value)) {
+      return null;
+    }
+    const { views, prefs, collapsed } = value;
+    if (!isWorkspaceViews(views) || typeof collapsed !== 'boolean' || (prefs !== undefined && !isWorkspacePrefs(prefs))) {
+      return null;
+    }
+    return { views, prefs: prefs ?? {}, collapsed };
   } catch {
     return null;
   }
 }
 
-/* rev is the sync server's revision for this workspace; 0 when never synced. */
-let rev = 0;
-export const getRev = () => rev;
-let pendingSave = null;
-export const getPendingSave = () => pendingSave;
-let syncedBase = null;
-export const getSyncedBase = () => syncedBase;
-let editBase = null;
-export const getEditBase = () => editBase;
-const backfilledFeeds = new Set();
-const backfilledRowIds = { activity: new Set(), notifs: new Set() };
-const compareFeedRows = (a, b) => (b.at || 0) - (a.at || 0);
-
+/** @type {AppStoreState} */
 export const S = {
-  data: null,
-  prefs: {},
+  data: seed(),
+  prefs: workspacePrefs(),
   views: {},
   ui: {
     fx: {},
@@ -127,38 +159,74 @@ export const S = {
     drafts: {},
   },
 };
-hydrate(null);
 
+const runtime = {
+  rev: 0,
+  generation: 0,
+  /** @type {Snapshot | null} */
+  pendingSave: null,
+  /** @type {WorkspaceState | null} */
+  syncedBase: null,
+  /** @type {WorkspaceState | null} */
+  editBase: cleanBlob({ data: S.data, prefs: S.prefs, views: {}, collapsed: false }),
+  backfilled: createFeedBackfill(),
+  /** @type {((message: string) => void) | null} */
+  onPersistError: null,
+  /** @type {(() => void) | null} */
+  onSave: null,
+};
+
+/** @returns {number} */
+export const getRev = () => runtime.rev;
+/** @returns {Snapshot | null} */
+export const getPendingSave = () => runtime.pendingSave;
+/** @returns {WorkspaceState | null} */
+export const getSyncedBase = () => runtime.syncedBase;
+/** @returns {WorkspaceState | null} */
+export const getEditBase = () => runtime.editBase;
+
+export function resetWorkspaceRuntime() {
+  runtime.generation++;
+  runtime.rev = 0;
+  runtime.pendingSave = null;
+  runtime.syncedBase = null;
+  runtime.editBase = null;
+  runtime.backfilled = createFeedBackfill();
+}
+
+/** @param {CacheRecord} saved */
+function restoreCacheBases(saved) {
+  runtime.rev = saved.rev;
+  const synced = saved.base ?? (saved.pending === false && saved.rev > 0 ? saved : null);
+  runtime.syncedBase = synced ? cleanBlob(synced) : null;
+  const editBase = saved.editBase ?? saved.base ?? (saved.pending === false ? blobNow(saved.rev) : null);
+  runtime.editBase = editBase ? cleanBlob(editBase) : null;
+  runtime.pendingSave = saved.pending === false ? null : { rev: saved.rev, ...cleanBlob(saved) };
+  for (const kind of saved.backfilledFeeds ?? []) {
+    runtime.backfilled.feeds.add(kind);
+  }
+  syncLocalPrefsToBases();
+  alignLocalPrefs(runtime.pendingSave);
+}
+
+/** @returns {Promise<void>} */
 export async function loadCache() {
-  localUI = readLocal(UI_KEY);
-  let saved;
+  localUI = readLocalViewState();
   try {
-    saved = await readCache();
+    const saved = await readCache();
+    const hadLocalUI = localUI !== null;
+    hydrate(saved);
+    if (saved) {
+      restoreCacheBases(saved);
+      if (!hadLocalUI) {
+        saveViewState();
+      }
+    }
+    setPersistError('');
   } catch {
     hydrate(null);
-    rev = 0;
-    syncedBase = null;
-    pendingSave = null;
-    editBase = structuredClone(blobNow(0));
     setPersistError(CACHE_READ_ERROR);
-    return;
   }
-  hydrate(saved);
-  for (const kind of saved?.backfilledFeeds || []) backfilledFeeds.add(kind);
-  if (saved && !localUI) saveViewState();
-  setPersistError('');
-  rev = saved?.rev || 0;
-  syncedBase = saved?.base?.data ? cleanBlob(saved.base) : saved?.pending === false && rev > 0 ? cleanBlob(saved) : null;
-  editBase = saved?.editBase?.data
-    ? cleanBlob(saved.editBase)
-    : saved?.base?.data
-      ? cleanBlob(saved.base)
-      : !saved || saved.pending === false
-        ? structuredClone(blobNow(rev))
-        : null;
-  pendingSave = saved?.data && saved.pending !== false ? { rev, ...cleanBlob(saved) } : null;
-  syncLocalPrefsToBases();
-  alignLocalPrefs(pendingSave);
 }
 
 export function saveViewState() {
@@ -170,533 +238,456 @@ export function saveViewState() {
   }
 }
 
-/* hydrate: point S's persisted sections at a saved blob (or the seed when absent). */
-export function hydrate(b) {
-  pendingSave = null;
-  backfilledFeeds.clear();
-  backfilledRowIds.activity.clear();
-  backfilledRowIds.notifs.clear();
-  S.data = b?.data ? structuredClone(b.data) : seed();
-  S.prefs = Object.assign({}, DEFAULT_PREFS, b?.prefs ? structuredClone(b.prefs) : {}, pickLocalPrefs(localUI?.prefs));
-  S.views = localUI?.views ?? structuredClone(b?.views ?? {});
-  S.ui.collapsed = localUI?.collapsed ?? !!b?.collapsed;
-  if (b?.data && reconcileViews()) saveViewState();
-  editBase = structuredClone(blobNow(b?.rev || 0));
+/** @param {(Partial<WorkspaceState> & { rev?: number }) | null | undefined} blob */
+export function hydrate(blob) {
+  resetWorkspaceRuntime();
+  const { data, prefs, views, collapsed, rev } = blob ?? {};
+  S.data = data ? structuredClone(data) : seed();
+  S.prefs = workspacePrefs(prefs, localUI?.prefs);
+  S.views = localUI?.views ?? structuredClone(views ?? {});
+  S.ui.collapsed = localUI?.collapsed ?? collapsed ?? false;
+  if (data && reconcileViews()) {
+    saveViewState();
+  }
+  runtime.editBase = cleanBlob(blobNow(rev ?? 0));
 }
 
+/** @returns {boolean} */
 function reconcileViews() {
-  const labels = new Set(ensureLabels(S.data).map(l => l.id));
-  const members = new Set((S.data.members || []).map(m => m.id));
+  const labels = new Set(ensureLabels(S.data).map(label => label.id));
+  const members = new Set(S.data.members.map(member => member.id));
   members.add('none');
-  const projects = new Set((S.data.projects || []).map(p => p.id));
-  let changed = scrubViewFilters(S.data.savedViews, S.views, 'labels', labels);
-  if (scrubViewFilters(S.data.savedViews, S.views, 'assignee', members)) changed = true;
-  if (scrubViewFilters(S.data.savedViews, S.views, 'project', projects)) changed = true;
-  return changed;
+  const projects = new Set(S.data.projects.map(project => project.id));
+  return [
+    scrubViewFilters(S.data.savedViews, S.views, 'labels', labels),
+    scrubViewFilters(S.data.savedViews, S.views, 'assignee', members),
+    scrubViewFilters(S.data.savedViews, S.views, 'project', projects),
+  ].some(Boolean);
 }
 
 export function setColdWorkspace() {
+  resetWorkspaceRuntime();
   Object.assign(S.data, { projects: [], tasks: [], projOrder: [] });
-  editBase = structuredClone(blobNow(0));
+  runtime.editBase = cleanBlob(blobNow(0));
 }
 
-/* The persisted blob: everything a device needs to boot, plus the last-synced rev. */
-export function blobNow(r) {
-  return { rev: r, data: S.data, prefs: S.prefs, views: syncedBase?.views ?? {}, collapsed: syncedBase?.collapsed ?? false };
+/** @param {number} rev @returns {Snapshot} */
+export function blobNow(rev) {
+  return { rev, data: S.data, prefs: S.prefs, views: runtime.syncedBase?.views ?? {}, collapsed: runtime.syncedBase?.collapsed ?? false };
 }
-let onPersistError = null;
-export const setOnPersistError = fn => (onPersistError = fn);
+
+/** @param {((message: string) => void) | null} fn @returns {((message: string) => void) | null} */
+export function setOnPersistError(fn) {
+  runtime.onPersistError = fn;
+  return fn;
+}
+
+/** @param {string} message */
 function setPersistError(message) {
-  if (S.ui.persistError === message) return;
+  if (S.ui.persistError === message) {
+    return;
+  }
   S.ui.persistError = message;
-  onPersistError?.(message);
+  runtime.onPersistError?.(message);
 }
+
 function persist() {
-  writeCache({
-    ...(pendingSave || syncedBase || blobNow(rev)),
+  const { rev, pendingSave, syncedBase, editBase, backfilled, generation } = runtime;
+  void writeCache({
+    ...(pendingSave ?? syncedBase ?? blobNow(rev)),
     rev,
-    pending: !!pendingSave,
-    ...(backfilledFeeds.size ? { backfilledFeeds: [...backfilledFeeds] } : {}),
+    pending: pendingSave !== null,
+    ...(backfilled.feeds.size > 0 ? { backfilledFeeds: [...backfilled.feeds] } : {}),
     ...(pendingSave && syncedBase ? { base: syncedBase } : {}),
     ...(pendingSave && !syncedBase && editBase ? { editBase } : {}),
   }).then(
     ok => {
-      setPersistError(ok ? '' : S.ui.persistError === CACHE_READ_ERROR ? CACHE_READ_ERROR : 'Offline cache storage is unavailable.');
+      if (runtime.generation !== generation || (!ok && S.ui.persistError === CACHE_READ_ERROR)) {
+        return;
+      }
+      setPersistError(ok ? '' : 'Offline cache storage is unavailable.');
     },
-    err => {
-      setPersistError(err instanceof Error ? err.message : String(err));
-      console.error('Failed to persist workspace cache:', err);
+    (/** @type {unknown} */ error) => {
+      if (runtime.generation !== generation) {
+        return;
+      }
+      setPersistError(error instanceof Error ? error.message : String(error));
+      console.error('Failed to persist workspace cache:', error);
     },
   );
 }
-/* Only acknowledge the exact snapshot that was pushed. A newer save remains
-   pending, and its contents must not be overwritten by an older response. */
-export function stampRev(r, blob) {
-  rev = r;
-  if (blob?.data) {
-    syncedBase = cleanBlob(blob);
-    editBase = structuredClone(syncedBase);
+
+/** Only acknowledge the exact snapshot uploaded. A newer save remains pending.
+ * @param {number} rev @param {WorkspaceState | null} [blob] */
+export function stampRev(rev, blob) {
+  runtime.rev = rev;
+  if (blob) {
+    runtime.syncedBase = cleanBlob(blob);
+    runtime.editBase = cleanBlob(blob);
     syncLocalPrefsToBases();
   }
-  if (blob === pendingSave) pendingSave = null;
+  if (blob === runtime.pendingSave) {
+    runtime.pendingSave = null;
+  }
   persist();
 }
 
-export function adoptSyncedState(r, state) {
+/** @param {number} rev @param {Partial<WorkspaceState> | null | undefined} state */
+export function adoptSyncedState(rev, state) {
   clearReadFailure();
   hydrate(state);
-  rev = r;
-  syncedBase = state?.data ? cleanBlob(state) : null;
-  editBase = syncedBase ? structuredClone(syncedBase) : structuredClone(blobNow(0));
+  runtime.rev = rev;
+  runtime.syncedBase = state?.data
+    ? cleanBlob({ data: state.data, prefs: state.prefs ?? {}, views: state.views ?? {}, collapsed: state.collapsed ?? false })
+    : null;
+  runtime.editBase = cleanBlob(runtime.syncedBase ?? blobNow(0));
   syncLocalPrefsToBases();
   persist();
 }
 
 export function clearSyncedBase() {
-  editBase = syncedBase ? structuredClone(syncedBase) : editBase;
-  rev = 0;
-  syncedBase = null;
+  if (runtime.syncedBase) {
+    runtime.editBase = cleanBlob(runtime.syncedBase);
+  }
+  runtime.rev = 0;
+  runtime.syncedBase = null;
   persist();
 }
 
-function isValidDeltaRow(row) {
-  return !!row && typeof row === 'object' && !Array.isArray(row) && typeof row.id === 'string' && row.id.length > 0;
-}
-
-function isValidDeltaPosition(entry) {
-  return Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && typeof entry[1] === 'number' && Number.isInteger(entry[1]);
-}
-
-const WORKSPACE_TABLE_KEYS = new Set(['projects', 'tasks', 'comments', 'docs', 'files', 'activity', 'notifs']);
-const STRUCTURED_DATA_KEYS = new Set([
-  'ws',
-  'workspaces',
-  'me',
-  'members',
-  'teams',
-  'labels',
-  'events',
-  'projOrder',
-  'savedViews',
-  'recentSearches',
-  'notifPrefs',
-  'notifications',
-  'prefs',
-  'activityTotal',
-  'notifTotal',
-  'unreadInboxCount',
-]);
-const FEED_COUNT_KEYS = new Set(['activityTotal', 'notifTotal', 'unreadInboxCount']);
-
-function isSafeDeltaKey(key) {
-  return typeof key === 'string' && key.length > 0 && !UNSAFE_OBJECT_IDS.has(key);
-}
-
-function isValidWatermarkMap(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  for (const [k, v] of Object.entries(value)) {
-    if (!isSafeDeltaKey(k) || typeof v !== 'number' || !Number.isFinite(v)) return false;
-  }
-  return true;
-}
-
-function isStructuredDataMetaKey(key) {
-  if (typeof key !== 'string' || !key.startsWith('data.')) return false;
-  const field = key.slice(5);
-  return STRUCTURED_DATA_KEYS.has(field) || WORKSPACE_TABLE_KEYS.has(field);
-}
-
-function resolveDeltaMetaTarget(next, key) {
-  if (typeof key !== 'string') return null;
-  if (key === 'data') return null;
-  if (key.startsWith('data.')) {
-    const field = key.slice(5);
-    if (!isSafeDeltaKey(field) || WORKSPACE_TABLE_KEYS.has(field) || STRUCTURED_DATA_KEYS.has(field)) return null;
-    return { target: next.data, field };
-  }
-  if (key.startsWith('state.')) {
-    const field = key.slice(6);
-    return isSafeDeltaKey(field) && field !== 'data' ? { target: next, field } : null;
-  }
-  return null;
-}
-
-// Lite caches use feed-window changes, including backfills from older history.
+/** @param {WorkspaceState | null} state @param {unknown} deltas @returns {WorkspaceState | null} */
 export function applyDeltas(state, deltas) {
-  if (!state || typeof state !== 'object' || !state.data || typeof state.data !== 'object') return state;
-  if (!Array.isArray(deltas)) throw new TypeError('Invalid sync deltas: expected an array.');
-  const next = { ...state, data: { ...state.data } };
-  const lite = Object.hasOwn(next.data, 'activityTotal');
-  for (const delta of deltas) {
-    if (!delta || typeof delta !== 'object' || Array.isArray(delta)) continue;
-    const upserts = delta.upserts && typeof delta.upserts === 'object' && !Array.isArray(delta.upserts) ? delta.upserts : {};
-    const deletes = delta.deletes && typeof delta.deletes === 'object' && !Array.isArray(delta.deletes) ? delta.deletes : {};
-    const positions = delta.positions && typeof delta.positions === 'object' && !Array.isArray(delta.positions) ? delta.positions : {};
-    const tables = new Set([...Object.keys(upserts), ...Object.keys(deletes), ...Object.keys(positions)].filter(k => WORKSPACE_TABLE_KEYS.has(k)));
-    for (const key of tables) {
-      const existing = Object.hasOwn(next.data, key) && Array.isArray(next.data[key]) ? next.data[key] : [];
-      const isFeed = key === 'activity' || key === 'notifs';
-      const windowLimit = key === 'notifs' ? 400 : 200;
-      const backfilled = isFeed && (backfilledFeeds.has(key) || existing.length > windowLimit);
-      if (lite && delta.liteFeeds && isFeed && backfilled) {
-        const rows = new Map(existing.map(row => [row.id, row]));
-        const tailAt = existing.at(-1)?.at ?? Infinity;
-        const delIds = Object.hasOwn(deletes, key) && Array.isArray(deletes[key]) ? deletes[key] : [];
-        for (const id of delIds) rows.delete(id);
-        const posList = Object.hasOwn(positions, key) && Array.isArray(positions[key]) ? positions[key].filter(isValidDeltaPosition) : [];
-        const inserted = new Map(posList.map(([id, index]) => [id, index]));
-        const litePos =
-          delta.liteFeeds.positions && Object.hasOwn(delta.liteFeeds.positions, key) && Array.isArray(delta.liteFeeds.positions[key])
-            ? delta.liteFeeds.positions[key].filter(isValidDeltaPosition)
-            : [];
-        const liteInserted = new Set(litePos.map(([id]) => id));
-        const upsRows = Object.hasOwn(upserts, key) && Array.isArray(upserts[key]) ? upserts[key] : [];
-        for (const row of upsRows) {
-          if (!isValidDeltaRow(row)) continue;
-          if (rows.has(row.id) || liteInserted.has(row.id) || (inserted.has(row.id) && (inserted.get(row.id) <= rows.size || (row.at ?? 0) >= tailAt))) {
-            rows.set(row.id, row);
-          }
-        }
-        next.data[key] = [...rows.values()].sort(compareFeedRows);
-        continue;
-      }
-      const changes = lite && delta.liteFeeds && isFeed ? delta.liteFeeds : delta;
-      const chDel = changes.deletes && Object.hasOwn(changes.deletes, key) && Array.isArray(changes.deletes[key]) ? changes.deletes[key] : [];
-      const chUps = changes.upserts && Object.hasOwn(changes.upserts, key) && Array.isArray(changes.upserts[key]) ? changes.upserts[key] : [];
-      const chPosRaw =
-        changes.positions && Object.hasOwn(changes.positions, key) && Array.isArray(changes.positions[key])
-          ? changes.positions[key].filter(isValidDeltaPosition)
-          : [];
-      const rows = new Map(existing.map(row => [row.id, row]));
-      for (const id of chDel) rows.delete(id);
-      for (const row of chUps) {
-        if (!isValidDeltaRow(row)) continue;
-        rows.set(row.id, row);
-      }
-      const placed = new Map();
-      const moving = new Set();
-      for (const [id, index] of chPosRaw) {
-        if (index < 0 || index >= rows.size || !rows.has(id) || placed.has(index) || moving.has(id)) continue;
-        placed.set(index, rows.get(id));
-        moving.add(id);
-      }
-      const unchanged = [...rows.values()].filter(row => !moving.has(row.id));
-      let i = 0;
-      next.data[key] = Array.from({ length: rows.size }, (_, index) => placed.get(index) ?? unchanged[i++]);
-    }
-    if (delta.metaChanged && typeof delta.metaChanged === 'object' && !Array.isArray(delta.metaChanged)) {
-      for (const [key, value] of Object.entries(delta.metaChanged)) {
-        if (isStructuredDataMetaKey(key)) return null;
-        const resolved = resolveDeltaMetaTarget(next, key);
-        if (!resolved) continue;
-        if (key === 'data.prWatermarks' && !isValidWatermarkMap(value)) continue;
-        Object.defineProperty(resolved.target, resolved.field, { value, writable: true, enumerable: true, configurable: true });
-      }
-    }
-    if (delta.metaPatched && typeof delta.metaPatched === 'object' && !Array.isArray(delta.metaPatched)) {
-      for (const [key, patch] of Object.entries(delta.metaPatched)) {
-        if (isStructuredDataMetaKey(key)) return null;
-        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) continue;
-        const isPrWatermarks = key === 'data.prWatermarks';
-        const resolved = resolveDeltaMetaTarget(next, key);
-        if (!resolved) continue;
-        const { target, field } = resolved;
-        const prev = Object.hasOwn(target, field) ? target[field] : undefined;
-        const cur = prev && typeof prev === 'object' && !Array.isArray(prev) ? { ...prev } : {};
-        if (Array.isArray(patch.unset)) {
-          for (const k of patch.unset) {
-            if (typeof k === 'string' && (!isPrWatermarks || isSafeDeltaKey(k)) && Object.hasOwn(cur, k)) delete cur[k];
-          }
-        }
-        if (patch.set && typeof patch.set === 'object' && !Array.isArray(patch.set)) {
-          for (const [k, v] of Object.entries(patch.set)) {
-            if (isPrWatermarks && (!isSafeDeltaKey(k) || typeof v !== 'number' || !Number.isFinite(v))) continue;
-            Object.defineProperty(cur, k, { value: v, writable: true, enumerable: true, configurable: true });
-          }
-        }
-        Object.defineProperty(target, field, { value: cur, writable: true, enumerable: true, configurable: true });
-      }
-    }
-    if (Array.isArray(delta.metaDeleted)) {
-      for (const key of delta.metaDeleted) {
-        if (lite && (key === 'data.notifs' || key === 'data.activity')) continue;
-        if (isStructuredDataMetaKey(key)) return null;
-        const resolved = resolveDeltaMetaTarget(next, key);
-        if (resolved && Object.hasOwn(resolved.target, resolved.field)) delete resolved.target[resolved.field];
-      }
-    }
-    if (lite && delta.liteFeeds?.counts && typeof delta.liteFeeds.counts === 'object' && !Array.isArray(delta.liteFeeds.counts)) {
-      for (const [k, v] of Object.entries(delta.liteFeeds.counts)) {
-        if (FEED_COUNT_KEYS.has(k) && typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) {
-          Object.defineProperty(next.data, k, { value: v, writable: true, enumerable: true, configurable: true });
-        }
-      }
-    }
-  }
-  return next;
+  return state ? mergeDeltas(state, deltas, runtime.backfilled.feeds) : null;
 }
 
-export function adoptDeltas(r, deltas) {
-  const local = applyDeltas(blobNow(rev), structuredClone(deltas));
-  const nextBase = applyDeltas(syncedBase, deltas);
-  if (!local || !nextBase) return false;
+/** @param {number} rev @param {readonly WorkspaceDelta[]} deltas @returns {boolean} */
+export function adoptDeltas(rev, deltas) {
+  const local = applyDeltas(blobNow(runtime.rev), structuredClone(deltas));
+  const nextBase = applyDeltas(runtime.syncedBase, deltas);
+  if (!local || !nextBase) {
+    return false;
+  }
   S.data = local.data;
-  S.prefs = { ...DEFAULT_PREFS, ...local.prefs, ...pickLocalPrefs(S.prefs) };
-  syncedBase = nextBase;
+  S.prefs = workspacePrefs(local.prefs, S.prefs);
+  runtime.syncedBase = nextBase;
+  runtime.editBase = cleanBlob(nextBase);
   syncLocalPrefsToBases();
-  editBase = structuredClone(syncedBase);
-  rev = r;
+  runtime.rev = rev;
   persist();
   return true;
 }
 
+/** @param {FeedKind} kind @param {readonly Record<string, unknown>[]} rows @param {FeedCounts} [counts] @param {number} [pageRev] @returns {boolean} */
 export function appendFeedPage(kind, rows, counts = {}, pageRev) {
-  if (typeof pageRev === 'number' && rev > 0 && pageRev !== rev) return false;
-  backfilledFeeds.add(kind);
-  const tracked = backfilledRowIds[kind];
-  const baseIds = new Set((syncedBase?.data?.[kind] || S.data[kind] || []).map(r => r.id));
-  for (const r of rows) if (r?.id && !baseIds.has(r.id)) tracked?.add(r.id);
-  const mergeInto = list => {
-    const seen = new Set(list.map(r => r.id));
-    const added = rows.filter(r => r?.id && !seen.has(r.id));
-    return [...list, ...added].sort(compareFeedRows);
-  };
-  S.data[kind] = mergeInto(S.data[kind] || []);
-  Object.assign(S.data, counts);
-  if (pendingSave?.data) {
-    pendingSave.data[kind] = mergeInto(pendingSave.data[kind] || []);
-    Object.assign(pendingSave.data, counts);
+  const { pendingSave, syncedBase, editBase, rev, backfilled } = runtime;
+  if (pageRev !== undefined && rev > 0 && pageRev !== rev) {
+    return false;
   }
-  if (syncedBase?.data) {
-    syncedBase.data[kind] = mergeInto(syncedBase.data[kind] || []);
-    Object.assign(syncedBase.data, counts);
+  const validRows = rows.filter(isFeedRow);
+  const baseIds = new Set((syncedBase?.data[kind] ?? S.data[kind]).map(row => row.id));
+  backfilled.feeds.add(kind);
+  for (const row of validRows) {
+    if (!baseIds.has(row.id)) {
+      backfilled.rows[kind].add(row.id);
+    }
   }
-  if (editBase?.data) {
-    editBase.data[kind] = mergeInto(editBase.data[kind] || []);
-    Object.assign(editBase.data, counts);
+  for (const data of [S.data, pendingSave?.data, syncedBase?.data, editBase?.data]) {
+    if (!data) {
+      continue;
+    }
+    mergeFeedRows(data, kind, validRows);
+    patchFeedCounts(data, counts);
   }
   persist();
   return true;
 }
 
-/* Rebase any newer local clicks made while `ackedBlob` was in flight onto `serverState`. */
-export function rebasePendingSave(newRev, serverState, ackedBlob) {
-  const latestLocal = pendingSave || blobNow(newRev);
-  if (ackedBlob === latestLocal) return adoptSyncedState(newRev, serverState);
-  const newerPatch = diffWorkspacePatch(ackedBlob, latestLocal);
-  if (isWorkspacePatchEmpty(newerPatch)) return adoptSyncedState(newRev, serverState);
-  const mergedLocal = cleanBlob(serverState);
-  const baseLocal = cleanBlob(serverState);
-  const lite = 'activityTotal' in (mergedLocal.data || {});
-  const keptBackfilled = [];
-  const keptBackfilledRowIds = { activity: new Set(), notifs: new Set() };
-  if (lite) {
-    for (const kind of ['activity', 'notifs']) {
-      const ackedTailId = ackedBlob?.data?.[kind]?.at(-1)?.id;
-      const serverIds = new Set((mergedLocal.data[kind] || []).map(r => r.id));
-      const deletedInNewer = new Set(newerPatch[kind]?.deleted || []);
-      const gapAtTail = Boolean(ackedTailId && !serverIds.has(ackedTailId) && !deletedInNewer.has(ackedTailId));
-      if (gapAtTail) {
-        if (newerPatch[kind]?.created) {
-          newerPatch[kind].created = newerPatch[kind].created.filter(r => !backfilledRowIds[kind].has(r.id));
-          if (!newerPatch[kind].created.length && !newerPatch[kind].updated?.length && !newerPatch[kind].deleted?.length) {
-            delete newerPatch[kind];
-          }
-        }
-      } else if (backfilledFeeds.has(kind)) {
-        keptBackfilled.push(kind);
-        keptBackfilledRowIds[kind] = new Set(backfilledRowIds[kind]);
-      }
-      const feedPatch = newerPatch[kind];
-      if (!feedPatch) continue;
-      const missingIds = [...Object.keys(feedPatch.updated || {}), ...(feedPatch.deleted || [])].filter(id => !serverIds.has(id));
-      if (missingIds.length === 0) continue;
-      const serverRows = mergedLocal.data[kind] ?? [];
-      const anchorId = serverRows.at(-1)?.id;
-      const ackedRows = Array.isArray(ackedBlob?.data?.[kind]) ? ackedBlob.data[kind] : [];
-      const anchorIndex = typeof anchorId === 'string' ? ackedRows.findIndex(row => row?.id === anchorId) : -1;
-      if (anchorIndex < 0) continue;
-      const extraRows = ackedRows.slice(anchorIndex + 1).filter(row => row && typeof row.id === 'string' && !serverIds.has(row.id));
-      if (extraRows.length === 0) continue;
-      for (const row of extraRows) {
-        (mergedLocal.data[kind] ??= []).push(structuredClone(row));
-        (baseLocal.data[kind] ??= []).push(structuredClone(row));
-      }
-      mergedLocal.data[kind].sort(compareFeedRows);
-      baseLocal.data[kind].sort(compareFeedRows);
-      if (!keptBackfilled.includes(kind)) keptBackfilled.push(kind);
-      keptBackfilledRowIds[kind] = new Set(backfilledRowIds[kind]);
+/** @param {WorkspaceData} data @param {FeedCounts} counts */
+function patchFeedCounts(data, counts) {
+  for (const key of FEED_COUNT_KEYS) {
+    const count = counts[key];
+    if (isCount(count)) {
+      data[key] = count;
     }
-    if (isWorkspacePatchEmpty(newerPatch)) return adoptSyncedState(newRev, serverState);
   }
-  applyWorkspacePatch(mergedLocal, newerPatch);
-  const views = S.views,
-    collapsed = S.ui.collapsed;
-  hydrate(mergedLocal);
-  for (const kind of keptBackfilled) {
-    backfilledFeeds.add(kind);
-    for (const id of keptBackfilledRowIds[kind]) backfilledRowIds[kind].add(id);
+}
+
+/** Rebase local edits made while the acknowledged snapshot was in flight.
+ * @param {number} rev @param {WorkspaceState} server @param {WorkspaceState} acknowledged */
+export function rebasePendingSave(rev, server, acknowledged) {
+  const latest = runtime.pendingSave ?? blobNow(rev);
+  if (acknowledged === latest) {
+    adoptSyncedState(rev, server);
+    return;
   }
+  const patch = diffWorkspacePatch(acknowledged, latest);
+  if (isWorkspacePatchEmpty(patch)) {
+    adoptSyncedState(rev, server);
+    return;
+  }
+  const base = cleanBlob(server);
+  const backfilled = rebaseFeedWindows(base, acknowledged, patch, runtime.backfilled);
+  if (isWorkspacePatchEmpty(patch)) {
+    adoptSyncedState(rev, server);
+    return;
+  }
+  const local = cleanBlob(base);
+  applyWorkspacePatch(local, patch);
+  const {
+    views,
+    ui: { collapsed },
+  } = S;
+  hydrate(local);
   S.views = views;
   S.ui.collapsed = collapsed;
-  rev = newRev;
-  syncedBase = cleanBlob(baseLocal);
-  alignLocalPrefs(syncedBase);
-  pendingSave = { rev: newRev, ...cleanBlob(mergedLocal) };
-  alignLocalPrefs(pendingSave);
+  runtime.backfilled = backfilled;
+  runtime.rev = rev;
+  runtime.syncedBase = base;
+  runtime.pendingSave = { rev, ...cleanBlob(local) };
+  alignLocalPrefs(runtime.syncedBase);
+  alignLocalPrefs(runtime.pendingSave);
   persist();
 }
 
-let onSave = null;
-export const setOnSave = fn => (onSave = fn);
+/** @param {(() => void) | null} fn @returns {(() => void) | null} */
+export function setOnSave(fn) {
+  runtime.onSave = fn;
+  return fn;
+}
+
 export function save() {
   saveViewState();
   syncLocalPrefsToBases();
-  pendingSave = structuredClone(blobNow(rev));
+  runtime.pendingSave = structuredClone(blobNow(runtime.rev));
   persist();
-  onSave?.();
+  runtime.onSave?.();
 }
 
-// Capture just the selected records before a mutation. Finish immediately after
-// the mutation so the toast retains only its inverse, not live workspace objects.
-export function captureUndo(select, trackCreations = []) {
-  const before = [];
-  for (const [key, choose] of Object.entries(select)) {
-    (D()[key] || []).forEach((row, index) => {
-      const fields = choose(row);
-      if (fields)
-        before.push({
-          key,
-          index,
-          id: row.id,
-          values: structuredClone(fields === true ? row : Object.fromEntries(fields.map(k => [k, row[k]]))),
-          whole: fields === true,
-        });
+/** @param {UndoRow} row @returns {Record<string, unknown>} */
+function rowFields(row) {
+  return isWireRecord(row) ? row : {};
+}
+
+/** @template {UndoCollection} K @param {UndoSelection} select @param {K} key @returns {UndoSnapshot[]} */
+function snapshotUndo(select, key) {
+  const choose = select[key];
+  if (!choose) {
+    return [];
+  }
+  const rows = /** @type {WorkspaceData[K][number][]} */ (D()[key]);
+  /** @type {UndoSnapshot[]} */
+  const snapshots = [];
+  rows.forEach((row, index) => {
+    const fields = choose(row);
+    if (fields === false) {
+      return;
+    }
+    const saved = structuredClone(row);
+    const values = rowFields(saved);
+    const whole = fields === true;
+    snapshots.push({ key, index, id: saved.id, row: saved, whole, values: whole ? values : Object.fromEntries(fields.map(field => [field, values[field]])) });
+  });
+  return snapshots;
+}
+
+/** @param {UndoSnapshot} before @param {Array<() => void>} undo */
+function undoChangedRow(before, undo) {
+  const { key, index, id, values, whole } = before;
+  const row = D()[key].find(item => item.id === id);
+  if (!row) {
+    if (whole) {
+      undo.push(() => {
+        const rows = /** @type {UndoRow[]} */ (D()[key]);
+        if (!rows.some(item => item.id === id)) {
+          rows.splice(index, 0, before.row);
+        }
+      });
+    }
+    return;
+  }
+  const currentFields = rowFields(row);
+  const fields = whole ? new Set([...Object.keys(values), ...Object.keys(row)]) : Object.keys(values);
+  for (const field of fields) {
+    const prior = values[field];
+    const after = JSON.stringify(currentFields[field]);
+    if (JSON.stringify(prior) === after) {
+      continue;
+    }
+    undo.push(() => {
+      const current = D()[key].find(item => item.id === id);
+      if (!current) {
+        return;
+      }
+      const record = rowFields(current);
+      if (JSON.stringify(record[field]) !== after) {
+        return;
+      }
+      if (prior === undefined) {
+        delete record[field];
+      } else {
+        Object.defineProperty(record, field, { value: prior, writable: true, enumerable: true, configurable: true });
+      }
     });
   }
-  const ids = new Map(trackCreations.map(k => [k, new Set((D()[k] || []).map(r => r.id))]));
+}
+
+/** @param {UndoCollection} key @param {Set<string>} old @returns {(() => void) | null} */
+function undoCreatedRows(key, old) {
+  const rows = D()[key];
+  const created = new Set(rows.filter(row => !old.has(row.id)).map(row => row.id));
+  if (created.size === 0) {
+    return null;
+  }
   return () => {
+    const remaining = D()[key].filter(row => !created.has(row.id));
+    Object.defineProperty(D(), key, { value: remaining, writable: true, enumerable: true, configurable: true });
+  };
+}
+
+/** Capture selected records before a mutation; finish immediately to retain only its inverse.
+ * @param {UndoSelection} select @param {readonly UndoCollection[]} [trackCreations] @returns {() => () => void} */
+export function captureUndo(select, trackCreations = []) {
+  const before = UNDO_COLLECTIONS.flatMap(key => snapshotUndo(select, key));
+  const ids = new Map(trackCreations.map(key => [key, new Set(D()[key].map(row => row.id))]));
+  return () => {
+    /** @type {Array<() => void>} */
     const undo = [];
-    for (const { key, index, id, values, whole } of before) {
-      const row = D()[key]?.find(r => r.id === id);
-      if (!row && whole)
-        undo.push(() => {
-          const rows = (D()[key] ??= []);
-          if (!rows.some(r => r.id === id)) rows.splice(index, 0, values);
-        });
-      if (!row) continue;
-      const fields = whole ? new Set([...Object.keys(values), ...Object.keys(row)]) : Object.keys(values);
-      for (const field of fields) {
-        const prior = values[field],
-          after = JSON.stringify(row[field]);
-        if (JSON.stringify(prior) === after) continue;
-        undo.push(() => {
-          const current = D()[key]?.find(r => r.id === id);
-          if (!current || JSON.stringify(current[field]) !== after) return;
-          if (prior === undefined) delete current[field];
-          else current[field] = prior;
-        });
-      }
+    for (const snapshot of before) {
+      undoChangedRow(snapshot, undo);
     }
     for (const [key, old] of ids) {
-      const rows = D()[key];
-      const created = new Set(rows.filter(r => !old.has(r.id)).map(r => r.id));
-      if (created.size)
-        undo.push(() => {
-          D()[key] = D()[key].filter(r => !created.has(r.id));
-        });
+      const revert = undoCreatedRows(key, old);
+      if (revert) {
+        undo.push(revert);
+      }
     }
     return () => {
-      for (const run of undo) run();
+      for (const revert of undo) {
+        revert();
+      }
       save();
     };
   };
 }
 
+/** @param {readonly string[]} ids @param {string} [project] @returns {() => () => void} */
 export function captureTaskRemoval(ids, project) {
   const selected = new Set(ids);
-  const attached = row => selected.has(row.task) || (!!project && row.project === project);
+  /** @param {string | null | undefined} id */
+  const removed = id => typeof id === 'string' && selected.has(id);
+  /** @param {{ task?: string | null; project?: string | null }} row */
+  const attached = row => removed(row.task) || (project !== undefined && row.project === project);
+  /** @param {SavedView} row */
   const affectedSavedView = row =>
-    attached(row) || (!!project && Array.isArray(row.filters) && row.filters.some(f => f.f === 'project' && f.v?.includes(project)) && ['filters']);
+    attached(row) || (project !== undefined && row.filters?.some(filter => filter.f === 'project' && filter.v.includes(project)) === true && ['filters']);
   const finish = captureUndo({
-    tasks: t =>
-      selected.has(t.id) ||
-      ((selected.has(t.parent) || t.deps?.some(id => selected.has(id)) || selected.has(t.discoveredFrom)) && ['parent', 'deps', 'discoveredFrom']),
+    tasks: row => removed(row.id) || ((removed(row.parent) || row.deps.some(removed) || removed(row.discoveredFrom)) && ['parent', 'deps', 'discoveredFrom']),
     comments: attached,
     files: attached,
     notifs: attached,
-    ...(project ? { projects: p => p.id === project, docs: attached, savedViews: affectedSavedView, events: attached } : {}),
+    ...(project !== undefined && project.length > 0
+      ? { projects: row => row.id === project, docs: attached, savedViews: affectedSavedView, events: attached }
+      : {}),
   });
-  const order = project ? D().projOrder.indexOf(project) : -1;
+  const order = project === undefined ? -1 : D().projOrder.indexOf(project);
   return () => {
     const undo = finish();
     return () => {
-      if (order >= 0 && !D().projOrder.includes(project)) D().projOrder.splice(order, 0, project);
+      if (project !== undefined && order >= 0 && !D().projOrder.includes(project)) {
+        D().projOrder.splice(order, 0, project);
+      }
       undo();
     };
   };
 }
 
 /* ---------- lookups ---------- */
+/** @returns {WorkspaceData} */
 export const D = () => S.data;
-export const unreadNotifCount = () => D().unreadInboxCount ?? D().notifs.filter(n => !n.read).length;
+/** @returns {number} */
+export const unreadNotifCount = () => D().unreadInboxCount ?? D().notifs.filter(n => n.read !== true).length;
+/** @param {FeedKind} kind @returns {number} */
 export function remainingFeedCount(kind) {
   const total = D()[kind === 'notifs' ? 'notifTotal' : 'activityTotal'] ?? 0;
-  const syncedLen = (syncedBase?.data?.[kind] ?? D()[kind] ?? []).length;
+  const syncedLen = (runtime.syncedBase?.data[kind] ?? D()[kind]).length;
   return Math.max(0, total - syncedLen);
 }
+/** @param {FeedKind} kind @returns {boolean} */
 export const hasMoreFeed = kind => remainingFeedCount(kind) > 0;
+/** @param {number} delta */
 export function adjustUnreadCount(delta) {
-  if ('unreadInboxCount' in D()) D().unreadInboxCount = Math.max(0, (D().unreadInboxCount || 0) + delta);
+  if (Object.hasOwn(D(), 'unreadInboxCount')) {
+    D().unreadInboxCount = Math.max(0, (D().unreadInboxCount ?? 0) + delta);
+  }
 }
+/** @returns {WorkspaceMember | undefined} */
 export const me = () => D().members.find(m => m.id === D().me);
+/** @param {string | null | undefined} id @returns {WorkspaceMember | undefined} */
 export const mem = id => D().members.find(m => m.id === id);
+/** @param {string | null | undefined} id @returns {WorkspaceProject | undefined} */
 export const proj = id => D().projects.find(p => p.id === id);
+/** @param {string | null | undefined} id @returns {WorkspaceTask | undefined} */
 export const task = id => D().tasks.find(t => t.id === id);
-export const pColor = p => PCOLORS[p?.color] || PCOLORS.slate;
+const projectColors = new Map(Object.entries(PCOLORS));
+/** @param {WorkspaceProject | null | undefined} p @returns {string} */
+export const pColor = p => projectColors.get(p?.color ?? '') ?? projectColors.get('slate') ?? '#6B7280';
+/** @returns {WorkspaceProject[]} */
 export const visibleProjects = () =>
   D()
     .projOrder.map(proj)
-    .filter(Boolean)
-    .filter(p => !p.archived);
-export const canSee = p => !p.private || p.members.includes(D().me);
-export const tasksOf = pid => D().tasks.filter(t => t.project === pid && !t.archived);
+    .filter(p => p !== undefined)
+    .filter(p => p.archived !== true);
+/** @param {WorkspaceProject} p @returns {boolean} */
+export const canSee = p => p.private !== true || p.members?.includes(D().me) === true;
+/** @param {string} pid @returns {WorkspaceTask[]} */
+export const tasksOf = pid => D().tasks.filter(t => t.project === pid && t.archived !== true);
+/** @returns {WorkspaceTask[]} */
 export const allTasks = () =>
   D().tasks.filter(t => {
     const p = proj(t.project);
-    return !t.archived && p && !p.archived && canSee(p);
+    return t.archived !== true && p !== undefined && p.archived !== true && canSee(p);
   });
+/** @param {WorkspaceTask} t @returns {boolean} */
 export const isOver = t => isTaskOverdue(t, TODAY);
+/** @param {string} tid @returns {WorkspaceComment[]} */
 export const commentsOf = tid => D().comments.filter(c => c.task === tid);
+/** @param {string} tid @returns {WorkspaceTask[]} */
 export const childrenOf = tid => childrenOfTask(D(), tid);
+/** @param {string} pid @returns {number} */
 export function progressOf(pid) {
   const active = tasksOf(pid).filter(t => t.status !== 'canceled');
-  if (!active.length) return 0;
+  if (active.length === 0) {
+    return 0;
+  }
   return Math.round((active.filter(t => t.status === 'done').length / active.length) * 100);
 }
+/** @type {Readonly<Record<string, number>>} */
+const statusProgress = { backlog: 0, todo: 5, progress: 45, review: 80 };
+/** @param {WorkspaceTask} t @returns {number} */
 export function taskProg(t) {
-  if (t.status === 'done') return 100;
-  if (t.status === 'canceled') return 0;
-  if (t.subtasks.length) return Math.round((t.subtasks.filter(s => s.done).length / t.subtasks.length) * 100);
-  return { backlog: 0, todo: 5, progress: 45, review: 80 }[t.status] || 0;
+  if (t.status === 'done') {
+    return 100;
+  }
+  if (t.status === 'canceled') {
+    return 0;
+  }
+  if (t.subtasks.length > 0) {
+    return Math.round((t.subtasks.filter(s => s.done).length / t.subtasks.length) * 100);
+  }
+  return Object.hasOwn(statusProgress, t.status) ? (statusProgress[t.status] ?? 0) : 0;
 }
 
 /* ---------- activity + notification helpers ---------- */
+/** @param {string} verb @param {WorkspaceTask | null} t @param {string} [extra] */
 export function logAct(verb, t, extra = '') {
   logActivity(D(), verb, t, extra, { by: D().me });
 }
 
-/* ---------- teams (workspace data, seeded on first use) ---------- */
-function teamsList() {
-  return ensureTeams(D());
-}
-export function team(id) {
-  return teamsList().find(t => t.id === id) || null;
-}
 /* ---------- workspace labels ---------- */
+/** @returns {WorkspaceLabel[]} */
 export function labelsList() {
   return ensureLabels(D());
 }
+/** @param {string} id @returns {WorkspaceLabel | null} */
 export function labelOf(id) {
   return labelsList().find(l => l.id === id) || null;
 }

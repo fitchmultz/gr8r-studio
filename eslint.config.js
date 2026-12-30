@@ -6,14 +6,14 @@ const SHARED_CORE = [
   'src/core/constants.js',
   'src/core/dates.js',
   'src/core/inbox-pages.js',
-  'src/core/markdown.js',
-  'src/core/domain.js',
+  'src/core/markdown/**/*.js',
   'src/core/domain/**/*.js',
   'src/data/**/*.js',
 ];
 const SHARED_CORE_MESSAGE = 'SHARED_CORE runs in both Node and the browser; keep it pure and DOM-free.';
 
-export default [
+/** @type {import('eslint').Linter.Config[]} */
+const config = [
   { ignores: ['dist/'] },
   js.configs.recommended,
   {
@@ -43,7 +43,7 @@ export default [
             {
               target: SHARED_CORE,
               from: './',
-              except: ['src/core/constants.js', 'src/core/dates.js', 'src/core/markdown.js', 'src/core/domain.js', 'src/core/domain', 'src/data'],
+              except: ['src/core/constants.js', 'src/core/dates.js', 'src/core/inbox-pages.js', 'src/core/markdown', 'src/core/domain', 'src/data'],
               message: SHARED_CORE_MESSAGE,
             },
           ],
@@ -74,7 +74,7 @@ export default [
     },
   },
   {
-    files: ['vite.config.js', 'eslint.config.js', 'server/**/*.js', 'cli/**/*.js', 'extensions/**/*.js', 'scripts/**/*.mjs'],
+    files: ['vite.config.js', 'eslint.config.js', 'server/**/*.js', 'cli/**/*.js', 'extensions/**/*.js', 'scripts/**/*.mjs', 'tools/**/*.mjs'],
     languageOptions: { globals: { ...globals.node } },
   },
   {
@@ -98,3 +98,5 @@ export default [
     },
   },
 ];
+
+export default config;

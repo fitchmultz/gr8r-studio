@@ -1,22 +1,11 @@
 {
+  "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "allowJs": true,
     "allowImportingTsExtensions": true,
     "checkJs": true,
     "noEmit": true,
-    "strict": true,
-    "noUnusedLocals": true,
-    "noUnusedParameters": true,
-    "noImplicitReturns": true,
-    "noFallthroughCasesInSwitch": true,
-    "noImplicitOverride": true,
-    "noUncheckedIndexedAccess": true,
-    "exactOptionalPropertyTypes": true,
-    "noUncheckedSideEffectImports": true,
-    "forceConsistentCasingInFileNames": true,
-    "noCheck": false,
     "target": "ESNext",
-    "lib": ["ESNext", "ESNext.Disposable"],
     "module": "nodenext",
     "moduleResolution": "nodenext",
     "types": ["node"],
@@ -24,14 +13,23 @@
   },
   "include": [
     "cli/**/*.js",
+    "eslint.config.js",
     "extensions/**/*.js",
     "scripts/**/*.mjs",
     "server/**/*.js",
     "src/core/dates.js",
-    "src/core/domain.js",
     "src/core/domain/**/*.js",
     "src/core/inbox-pages.js",
-    "src/core/markdown.js"
+    "src/core/markdown/**/*.js",
+    "tools/**/*.mjs"
   ],
-  "exclude": ["dist", "node_modules"]
+  "exclude": [
+    "dist",
+    "node_modules",
+    "server/test/inbox-pages.test.js",
+    "server/test/server-sqlite-sync.test.js",
+    "server/test/store-deltas.test.js",
+    "server/test/sync.test.js",
+    "server/test/ui-mission-control.test.js"
+  ]
 }

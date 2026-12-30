@@ -18,6 +18,7 @@ import {
   runCommandSync,
   startEphemeralGr8rServer,
   verifyPackageGraph,
+  withEnv,
   writeReportFile,
 } from './common.mjs';
 
@@ -39,24 +40,7 @@ import {
  * }} RoamHost
  */
 
-const STAGED_REPO_PATHS = [
-  'package.json',
-  'roam',
-  'skills/gr8r-studio/SKILL.md',
-  'extensions/durable',
-  'extensions/gr8r-schema.js',
-  'extensions/gr8r-action-core.js',
-  'extensions/gr8r-shared.js',
-  'cli/client-helpers.js',
-  'cli/task-format.js',
-  'cli/json.js',
-  'src/core/constants.js',
-  'src/core/dates.js',
-  'src/core/domain.js',
-  'src/core/markdown.js',
-  'src/core/domain',
-  'src/data',
-];
+const STAGED_REPO_PATHS = ['package.json', 'roam', 'skills', 'extensions', 'cli', 'src'];
 
 /**
  * @param {string} repoRoot
@@ -161,7 +145,7 @@ async function loadRoamHost(cell, roamRoot, expectedAncestor, stagedRoot) {
   /** @type {unknown} */
   const rawManifest = JSON.parse(readFileSync(join(stagedRoot, 'roam/plugin.json'), 'utf8'));
   const manifest = assertRecord(rawManifest, 'roam/plugin.json');
-  assert.strictEqual(manifest.name, 'fitchmultz.gr8r', `Expected roam plugin name fitchmultz.gr8r, got ${String(manifest.name)}`);
+  assert.strictEqual(manifest['name'], 'fitchmultz.gr8r', `Expected roam plugin name fitchmultz.gr8r, got ${String(manifest['name'])}`);
   graph['fitchmultz.gr8r'] = stagedRoot;
 
   const [v1, serverApi, worker, testing] = await Promise.all([
@@ -170,20 +154,20 @@ async function loadRoamHost(cell, roamRoot, expectedAncestor, stagedRoot) {
     importDynamicModule(join(roamRoot, 'dist/src/api/v1/worker.js')),
     importDynamicModule(join(roamRoot, 'dist/src/api/v1/testing.js')),
   ]);
-  assert.ok(serverApi.ServerRuntime !== undefined, 'pi-roam/v1/server must export ServerRuntime');
+  assert.ok(serverApi['ServerRuntime'] !== undefined, 'pi-roam/v1/server must export ServerRuntime');
 
   return {
     graph,
     host: {
-      backgroundContext: v1.BACKGROUND_CONTEXT,
-      serverRuntime: serverApi.ServerRuntime,
-      testServer: assertFunction(testing.testServer, 'testing.testServer'),
-      testHarness: assertFunction(testing.testHarness, 'testing.testHarness'),
-      builtInPlugin: assertFunction(testing.builtInPlugin, 'testing.builtInPlugin'),
-      testModelProvider: assertString(testing.TEST_MODEL_PROVIDER, 'testing.TEST_MODEL_PROVIDER'),
-      fauxAssistantMessage: assertFunction(worker.fauxAssistantMessage, 'worker.fauxAssistantMessage'),
-      fauxText: assertFunction(worker.fauxText, 'worker.fauxText'),
-      fauxToolCall: assertFunction(worker.fauxToolCall, 'worker.fauxToolCall'),
+      backgroundContext: v1['BACKGROUND_CONTEXT'],
+      serverRuntime: serverApi['ServerRuntime'],
+      testServer: assertFunction(testing['testServer'], 'testing.testServer'),
+      testHarness: assertFunction(testing['testHarness'], 'testing.testHarness'),
+      builtInPlugin: assertFunction(testing['builtInPlugin'], 'testing.builtInPlugin'),
+      testModelProvider: assertString(testing['TEST_MODEL_PROVIDER'], 'testing.TEST_MODEL_PROVIDER'),
+      fauxAssistantMessage: assertFunction(worker['fauxAssistantMessage'], 'worker.fauxAssistantMessage'),
+      fauxText: assertFunction(worker['fauxText'], 'worker.fauxText'),
+      fauxToolCall: assertFunction(worker['fauxToolCall'], 'worker.fauxToolCall'),
     },
   };
 }
@@ -196,14 +180,14 @@ function messageText(message) {
   if (!isRecord(message)) {
     return '';
   }
-  const content = message.content;
+  const content = message['content'];
   if (typeof content === 'string') {
     return content;
   }
   if (!Array.isArray(content)) {
     return '';
   }
-  return content.map(part => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('\n');
+  return content.map(part => (isRecord(part) && typeof part['text'] === 'string' ? part['text'] : '')).join('\n');
 }
 
 /**
@@ -211,10 +195,10 @@ function messageText(message) {
  * @returns {string}
  */
 function latestUserText(ctx) {
-  const msgs = assertArray(ctx.messages, 'ctx.messages');
+  const msgs = assertArray(ctx['messages'], 'ctx.messages');
   for (let i = msgs.length - 1; i >= 0; i -= 1) {
     const msg = msgs[i];
-    if (isRecord(msg) && msg.role === 'user') {
+    if (isRecord(msg) && msg['role'] === 'user') {
       return messageText(msg);
     }
   }
@@ -226,10 +210,10 @@ function latestUserText(ctx) {
  * @returns {PlainRecord | undefined}
  */
 function lastNonSystemMessage(ctx) {
-  const msgs = assertArray(ctx.messages, 'ctx.messages');
+  const msgs = assertArray(ctx['messages'], 'ctx.messages');
   for (let i = msgs.length - 1; i >= 0; i -= 1) {
     const msg = msgs[i];
-    if (isRecord(msg) && msg.role !== 'system') {
+    if (isRecord(msg) && msg['role'] !== 'system') {
       return msg;
     }
   }
@@ -265,8 +249,8 @@ function extractCheckFindings(parsed) {
   if (Array.isArray(parsed)) {
     return assertArray(parsed, 'plugin check findings');
   }
-  if (isRecord(parsed) && Array.isArray(parsed.findings)) {
-    return assertArray(parsed.findings, 'plugin check findings');
+  if (isRecord(parsed) && Array.isArray(parsed['findings'])) {
+    return assertArray(parsed['findings'], 'plugin check findings');
   }
   return;
 }
@@ -319,10 +303,10 @@ async function readToolResults(harness) {
 function emittedGr8rSections(ctx) {
   /** @type {string[]} */
   const deltas = [];
-  const msgs = Array.isArray(ctx.messages) ? ctx.messages : [];
+  const msgs = Array.isArray(ctx['messages']) ? ctx['messages'] : [];
   for (const msg of msgs) {
-    if (isRecord(msg) && msg.role === 'system' && isRecord(msg.sections) && typeof msg.sections.gr8r === 'string') {
-      deltas.push(msg.sections.gr8r);
+    if (isRecord(msg) && msg['role'] === 'system' && isRecord(msg['sections']) && typeof msg['sections']['gr8r'] === 'string') {
+      deltas.push(msg['sections']['gr8r']);
     }
   }
   return deltas;
@@ -339,7 +323,7 @@ function buildRoamResponder(host, taskTitle, postRestartTitle, onPromptObserved)
   return requestContext => {
     const ctx = assertRecord(requestContext, 'roam requestContext');
     const last = lastNonSystemMessage(ctx);
-    if (last?.role === 'toolResult') {
+    if (last?.['role'] === 'toolResult') {
       return makeText(host, `ROAM_TOOL_ACK:${messageText(last).slice(0, 60)}`);
     }
     const prompt = latestUserText(ctx);
@@ -391,20 +375,20 @@ async function verifyRoamHotReload(ctx) {
   await callAsyncMethod(harness, 'reload', host.backgroundContext);
   installResponder();
   const askSibling = assertRecord(await callAsyncMethod(harness, 'ask', 'ROAM_PING_SIBLING', host.backgroundContext), 'askSibling');
-  assert.strictEqual(askSibling.status, 'done', 'ROAM_PING_SIBLING must settle as done');
+  assert.strictEqual(askSibling['status'], 'done', 'ROAM_PING_SIBLING must settle as done');
 
   const askAfterReload = assertRecord(await callAsyncMethod(harness, 'ask', 'ROAM_STATUS_AFTER_RELOAD', host.backgroundContext), 'askAfterReload');
-  assert.strictEqual(askAfterReload.status, 'done', 'Post-reload ROAM_STATUS_AFTER_RELOAD must settle as done');
+  assert.strictEqual(askAfterReload['status'], 'done', 'Post-reload ROAM_STATUS_AFTER_RELOAD must settle as done');
 
   const postReloadSlice = (await readToolResults(harness)).slice(preReloadCount);
-  const sibRes = postReloadSlice.findLast(r => r.tool === 'compat_roam_ping');
+  const sibRes = postReloadSlice.findLast(r => r['tool'] === 'compat_roam_ping');
   assert.ok(
-    sibRes !== undefined && sibRes.isError === false && String(sibRes.text).includes('SIBLING_ROAM_PONG:coexist-ok'),
+    sibRes !== undefined && sibRes['isError'] === false && String(sibRes['text']).includes('SIBLING_ROAM_PONG:coexist-ok'),
     `Sibling plugin failed after reload: ${JSON.stringify(sibRes)}`,
   );
-  const postReloadGr8r = postReloadSlice.findLast(r => r.tool === 'gr8r');
+  const postReloadGr8r = postReloadSlice.findLast(r => r['tool'] === 'gr8r');
   assert.ok(
-    postReloadGr8r !== undefined && postReloadGr8r.isError === false && String(postReloadGr8r.text).includes(expectedStatusLine),
+    postReloadGr8r !== undefined && postReloadGr8r['isError'] === false && String(postReloadGr8r['text']).includes(expectedStatusLine),
     `Post-reload gr8r status missing "${expectedStatusLine}": ${JSON.stringify(postReloadGr8r)}`,
   );
 }
@@ -434,21 +418,21 @@ async function verifyRoamRestartAndReload(ctx) {
     await callAsyncMethod(harness, 'ask', 'ROAM_CREATE_POST_RESTART_TASK', host.backgroundContext),
     'askPostRestartCreate',
   );
-  assert.strictEqual(askPostRestartCreate.status, 'done', 'ROAM_CREATE_POST_RESTART_TASK must settle as done');
-  const postCreateRes = (await readToolResults(harness)).slice(preRestartCount).findLast(r => r.tool === 'gr8r');
-  assert.ok(postCreateRes !== undefined && postCreateRes.isError === false, `Post-restart create failed: ${JSON.stringify(postCreateRes)}`);
-  const postCreateKeyMatch = /\bAA-\d+\b/.exec(String(postCreateRes.text));
-  assert.ok(postCreateKeyMatch !== null, `Expected post-restart AA-<n> key, got: ${String(postCreateRes.text)}`);
+  assert.strictEqual(askPostRestartCreate['status'], 'done', 'ROAM_CREATE_POST_RESTART_TASK must settle as done');
+  const postCreateRes = (await readToolResults(harness)).slice(preRestartCount).findLast(r => r['tool'] === 'gr8r');
+  assert.ok(postCreateRes !== undefined && postCreateRes['isError'] === false, `Post-restart create failed: ${JSON.stringify(postCreateRes)}`);
+  const postCreateKeyMatch = /\bAA-\d+\b/.exec(String(postCreateRes['text']));
+  assert.ok(postCreateKeyMatch !== null, `Expected post-restart AA-<n> key, got: ${String(postCreateRes['text'])}`);
   const postRestartTaskKey = postCreateKeyMatch[0];
 
   const liveAfterRestart = await gr8rServer.api('GET', '/workspace');
-  const liveRev = liveAfterRestart.rev;
+  const liveRev = liveAfterRestart['rev'];
   assert.ok(typeof liveRev === 'number', 'Expected numeric workspace rev after restart');
-  const expectedPostRestartStatus = `connected, ${assertArray(liveAfterRestart.projects, 'projects').length} projects (rev ${liveRev}).`;
+  const expectedPostRestartStatus = `connected, ${assertArray(liveAfterRestart['projects'], 'projects').length} projects (rev ${liveRev}).`;
 
   const preStatusCount = (await readToolResults(harness)).length;
   const askPostRestart = assertRecord(await callAsyncMethod(harness, 'ask', 'ROAM_STATUS_POST_RESTART', host.backgroundContext), 'askPostRestart');
-  assert.strictEqual(askPostRestart.status, 'done', 'Post-restart ROAM_STATUS_POST_RESTART must settle as done');
+  assert.strictEqual(askPostRestart['status'], 'done', 'Post-restart ROAM_STATUS_POST_RESTART must settle as done');
 
   const { preRestartCount: preDeltaCount, postRestartDeltas } = readObservedDeltas();
   assert.ok(
@@ -463,9 +447,9 @@ async function verifyRoamRestartAndReload(ctx) {
       freshPostRestartSection.includes(postRestartTitle),
     `Fresh post-restart gr8r section must contain BOTH persisted pre-restart (${createdTaskKey}) and new (${postRestartTaskKey}) tasks; got: ${freshPostRestartSection}`,
   );
-  const postRestartGr8r = (await readToolResults(harness)).slice(preStatusCount).findLast(r => r.tool === 'gr8r');
+  const postRestartGr8r = (await readToolResults(harness)).slice(preStatusCount).findLast(r => r['tool'] === 'gr8r');
   assert.ok(
-    postRestartGr8r !== undefined && postRestartGr8r.isError === false && String(postRestartGr8r.text).includes(expectedPostRestartStatus),
+    postRestartGr8r !== undefined && postRestartGr8r['isError'] === false && String(postRestartGr8r['text']).includes(expectedPostRestartStatus),
     `Post-restart gr8r status missing "${expectedPostRestartStatus}": ${JSON.stringify(postRestartGr8r)}`,
   );
 
@@ -482,7 +466,7 @@ async function readDiscoveredWorkerPluginOrder(host, server) {
     await callAsyncMethod(getProp(server, 'host'), 'registry', host.serverRuntime, host.backgroundContext),
     'server ServerRuntime registry',
   );
-  const scripts = assertArray(await callAsyncMethod(runtimeEntry.value, 'workerScripts', host.backgroundContext), 'runtime.workerScripts()');
+  const scripts = assertArray(await callAsyncMethod(runtimeEntry['value'], 'workerScripts', host.backgroundContext), 'runtime.workerScripts()');
   return scripts.map((script, idx) => assertString(getProp(getProp(assertRecord(script, `script[${idx}]`), 'plugin'), 'name'), `script[${idx}].plugin.name`));
 }
 
@@ -558,35 +542,35 @@ async function runRoamOrderScenario(options) {
 
       // 1. Direct gr8r calls (status + task_create)
       const askStatus = assertRecord(await callAsyncMethod(harness, 'ask', 'ROAM_STATUS', host.backgroundContext), 'askStatus');
-      assert.strictEqual(askStatus.status, 'done', 'ROAM_STATUS must settle as done');
+      assert.strictEqual(askStatus['status'], 'done', 'ROAM_STATUS must settle as done');
       const statusResults = await readToolResults(harness);
       assert.ok(
-        statusResults.some(r => r.tool === 'gr8r' && r.isError === false),
+        statusResults.some(r => r['tool'] === 'gr8r' && r['isError'] === false),
         `Expected successful gr8r status result, got ${JSON.stringify(statusResults)}`,
       );
 
       const preCreateCount = statusResults.length;
       const askCreate = assertRecord(await callAsyncMethod(harness, 'ask', 'ROAM_CREATE_TASK', host.backgroundContext), 'askCreate');
-      assert.strictEqual(askCreate.status, 'done', 'ROAM_CREATE_TASK must settle as done');
+      assert.strictEqual(askCreate['status'], 'done', 'ROAM_CREATE_TASK must settle as done');
       const createResults = (await readToolResults(harness)).slice(preCreateCount);
-      const createRes = createResults.findLast(r => r.tool === 'gr8r');
-      assert.ok(createRes !== undefined && createRes.isError === false, `gr8r task_create failed: ${JSON.stringify(createRes)}`);
-      const createdKeyMatch = /\bAA-\d+\b/.exec(String(createRes.text));
-      assert.ok(createdKeyMatch !== null, `Expected created AA-<n> task key in createRes.text, got: ${String(createRes.text)}`);
+      const createRes = createResults.findLast(r => r['tool'] === 'gr8r');
+      assert.ok(createRes !== undefined && createRes['isError'] === false, `gr8r task_create failed: ${JSON.stringify(createRes)}`);
+      const createdKeyMatch = /\bAA-\d+\b/.exec(String(createRes['text']));
+      assert.ok(createdKeyMatch !== null, `Expected created AA-<n> task key in createRes.text, got: ${String(createRes['text'])}`);
       const createdTaskKey = createdKeyMatch[0];
 
       // 2. Codemode call + gr8r prompt section reflecting mutated task
       const liveWorkspace = await gr8rServer.api('GET', '/workspace');
-      const liveRev = liveWorkspace.rev;
+      const liveRev = liveWorkspace['rev'];
       assert.ok(typeof liveRev === 'number', 'Expected numeric workspace rev from ephemeral Gr8r server');
-      const liveProjectCount = assertArray(liveWorkspace.projects, 'workspace.projects').length;
+      const liveProjectCount = assertArray(liveWorkspace['projects'], 'workspace.projects').length;
 
       const askCodemode = assertRecord(await callAsyncMethod(harness, 'ask', 'ROAM_CODEMODE_STATUS', host.backgroundContext), 'askCodemode');
-      assert.strictEqual(askCodemode.status, 'done', 'ROAM_CODEMODE_STATUS must settle as done');
+      assert.strictEqual(askCodemode['status'], 'done', 'ROAM_CODEMODE_STATUS must settle as done');
       const cmResults = await readToolResults(harness);
-      const cmRes = cmResults.findLast(r => r.tool === 'codemode');
-      const cmText = cmRes !== undefined ? String(cmRes.text) : '';
-      assert.ok(cmRes !== undefined && cmRes.isError === false, `Roam codemode tools.gr8r failed: ${JSON.stringify(cmRes)}`);
+      const cmRes = cmResults.findLast(r => r['tool'] === 'codemode');
+      const cmText = cmRes !== undefined ? String(cmRes['text']) : '';
+      assert.ok(cmRes !== undefined && cmRes['isError'] === false, `Roam codemode tools.gr8r failed: ${JSON.stringify(cmRes)}`);
       const expectedStatusLine = `connected, ${liveProjectCount} projects (rev ${liveRev}).`;
       assert.ok(cmText.includes(expectedStatusLine), `Roam codemode output missing live ephemeral workspace status "${expectedStatusLine}"; got: ${cmText}`);
 
@@ -607,8 +591,8 @@ async function runRoamOrderScenario(options) {
       });
 
       // 5. Assert ZERO server.errors and ZERO harness.errors!
-      const serverErrors = assertArray(assertRecord(server, 'server').errors, 'server.errors');
-      const harnessErrors = assertArray(assertRecord(harness, 'harness').errors, 'harness.errors');
+      const serverErrors = assertArray(assertRecord(server, 'server')['errors'], 'server.errors');
+      const harnessErrors = assertArray(assertRecord(harness, 'harness')['errors'], 'harness.errors');
       assert.deepEqual(serverErrors, [], `Roam server errors (${orderLabel}): ${JSON.stringify(serverErrors)}`);
       assert.deepEqual(harnessErrors, [], `Roam harness errors (${orderLabel}): ${JSON.stringify(harnessErrors)}`);
       return `${orderLabel} (${siblingPluginName} idx=${siblingIdx}, fitchmultz.gr8r idx=${gr8rIdx}): direct + codemode + section + restart + reload + sibling ok, 0 errors`;
@@ -627,17 +611,17 @@ async function runRoamOrderScenario(options) {
 
 /** @returns {Promise<void>} */
 async function main() {
-  const cellNum = Number(process.env.COMPAT_CELL);
-  assert.ok(cellNum === 5 || cellNum === 6, `Expected COMPAT_CELL=5 or 6, got ${String(process.env.COMPAT_CELL)}`);
+  const cellNum = Number(process.env['COMPAT_CELL']);
+  assert.ok(cellNum === 5 || cellNum === 6, `Expected COMPAT_CELL=5 or 6, got ${String(process.env['COMPAT_CELL'])}`);
   /** @type {CellId} */
   const cell = cellNum;
   const label = cell === 5 ? 'Official Roam 1.12.0' : 'Fitch Roam 1.12.0';
-  const repoRoot = assertString(process.env.COMPAT_REPO_ROOT, 'COMPAT_REPO_ROOT');
-  const roamRoot = assertString(process.env.COMPAT_ROAM_ROOT, 'COMPAT_ROAM_ROOT');
-  const roamCli = assertString(process.env.COMPAT_ROAM_CLI, 'COMPAT_ROAM_CLI');
-  const expectedAncestor = assertString(process.env.COMPAT_EXPECTED_ANCESTOR, 'COMPAT_EXPECTED_ANCESTOR');
-  const reportFile = process.env.COMPAT_REPORT_FILE;
-  const keepTemp = process.env.COMPAT_KEEP_TEMP === '1';
+  const repoRoot = assertString(process.env['COMPAT_REPO_ROOT'], 'COMPAT_REPO_ROOT');
+  const roamRoot = assertString(process.env['COMPAT_ROAM_ROOT'], 'COMPAT_ROAM_ROOT');
+  const roamCli = assertString(process.env['COMPAT_ROAM_CLI'], 'COMPAT_ROAM_CLI');
+  const expectedAncestor = assertString(process.env['COMPAT_EXPECTED_ANCESTOR'], 'COMPAT_EXPECTED_ANCESTOR');
+  const reportFile = process.env['COMPAT_REPORT_FILE'];
+  const keepTemp = process.env['COMPAT_KEEP_TEMP'] === '1';
 
   const startedAt = Date.now();
   /** @type {CellCheckResult[]} */
@@ -658,53 +642,57 @@ async function main() {
     siblingBefore = stageMinimalSiblingPlugin('a.compat-sibling');
     siblingAfter = stageMinimalSiblingPlugin('z.compat-sibling');
     gr8rServer = await startEphemeralGr8rServer(repoRoot, { seedProject: { key: 'AA', name: 'Alpha' }, keepTemp });
-    process.env.GR8R_URL = gr8rServer.url;
-    process.env.GR8R_TOKEN = gr8rServer.token;
+    const activeServer = gr8rServer;
+    const activeStaged = staged;
+    const activeSiblingBefore = siblingBefore;
+    const activeSiblingAfter = siblingAfter;
 
-    /** @type {RoamHost | undefined} */
-    let loadedHost;
-    await runCheck(checks, `host provenance & package graph (${label})`, async () => {
-      const loaded = await loadRoamHost(cell, roamRoot, expectedAncestor, staged?.stagedRoot ?? repoRoot);
-      loadedHost = loaded.host;
-      graph = loaded.graph;
-      return `${Object.keys(graph).length} packages verified under ${expectedAncestor}`;
-    });
-    assert.ok(loadedHost !== undefined, 'Roam host failed to load');
+    await withEnv({ GR8R_URL: activeServer.url, GR8R_TOKEN: activeServer.token }, async () => {
+      /** @type {RoamHost | undefined} */
+      let loadedHost;
+      await runCheck(checks, `host provenance & package graph (${label})`, async () => {
+        const loaded = await loadRoamHost(cell, roamRoot, expectedAncestor, activeStaged.stagedRoot);
+        loadedHost = loaded.host;
+        graph = loaded.graph;
+        return `${Object.keys(graph).length} packages verified under ${expectedAncestor}`;
+      });
+      assert.ok(loadedHost !== undefined, 'Roam host failed to load');
 
-    /** @type {unknown} */
-    let firstError;
-    try {
-      await checkPluginCli(checks, roamCli, staged.stagedRoot);
-    } catch (error) {
-      firstError = error;
-    }
-    const orderBefore = await runRoamOrderScenario({
-      host: loadedHost,
-      gr8rServer,
-      stagedRoot: staged.stagedRoot,
-      siblingPluginName: 'a.compat-sibling',
-      siblingPluginDir: siblingBefore.pluginDir,
-      siblingBeforeGr8r: true,
-      orderLabel: 'sibling-before-gr8r',
-      checks,
+      /** @type {unknown} */
+      let firstError;
+      try {
+        await checkPluginCli(checks, roamCli, activeStaged.stagedRoot);
+      } catch (error) {
+        firstError = error;
+      }
+      const orderBefore = await runRoamOrderScenario({
+        host: loadedHost,
+        gr8rServer: activeServer,
+        stagedRoot: activeStaged.stagedRoot,
+        siblingPluginName: 'a.compat-sibling',
+        siblingPluginDir: activeSiblingBefore.pluginDir,
+        siblingBeforeGr8r: true,
+        orderLabel: 'sibling-before-gr8r',
+        checks,
+      });
+      const orderAfter = await runRoamOrderScenario({
+        host: loadedHost,
+        gr8rServer: activeServer,
+        stagedRoot: activeStaged.stagedRoot,
+        siblingPluginName: 'z.compat-sibling',
+        siblingPluginDir: activeSiblingAfter.pluginDir,
+        siblingBeforeGr8r: false,
+        orderLabel: 'gr8r-before-sibling',
+        checks,
+      });
+      await runCheck(checks, 'roam: verified distinct discovered plugin load orders', async () => {
+        assert.notDeepEqual(orderBefore, orderAfter, 'Discovered plugin order must differ between a.compat-sibling and z.compat-sibling scenarios');
+        return 'a.compat-sibling -> gr8r-studio/roam vs gr8r-studio/roam -> z.compat-sibling';
+      });
+      if (firstError !== undefined) {
+        throw firstError instanceof Error ? firstError : new Error(errorMessage(firstError));
+      }
     });
-    const orderAfter = await runRoamOrderScenario({
-      host: loadedHost,
-      gr8rServer,
-      stagedRoot: staged.stagedRoot,
-      siblingPluginName: 'z.compat-sibling',
-      siblingPluginDir: siblingAfter.pluginDir,
-      siblingBeforeGr8r: false,
-      orderLabel: 'gr8r-before-sibling',
-      checks,
-    });
-    await runCheck(checks, 'roam: verified distinct discovered plugin load orders', async () => {
-      assert.notDeepEqual(orderBefore, orderAfter, 'Discovered plugin order must differ between a.compat-sibling and z.compat-sibling scenarios');
-      return 'a.compat-sibling -> gr8r-studio/roam vs gr8r-studio/roam -> z.compat-sibling';
-    });
-    if (firstError !== undefined) {
-      throw firstError instanceof Error ? firstError : new Error(errorMessage(firstError));
-    }
 
     /** @type {CellReport} */
     const report = { cell, label, passed: true, durationMs: Date.now() - startedAt, graph, checks };

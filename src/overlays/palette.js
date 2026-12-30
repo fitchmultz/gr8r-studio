@@ -9,7 +9,7 @@ import { go, render } from '../shell/render.js';
 import { sortTasks } from '../shell/view-engine.js';
 import { searchAll } from '../pages/search.js';
 import { openModal } from './modals.js';
-import { A } from '../actions/actions.js';
+import { A } from '../actions/actions-dispatch.js';
 
 export function commands() {
   return [

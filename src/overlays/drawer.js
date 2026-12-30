@@ -4,7 +4,7 @@
 import { MOD, TODAY, ago, diffD, esc, parse, relDate } from '../core/utils.js';
 import { ic } from '../core/icons.js';
 import { specHtml, executionHtml } from '../components/spec-reader.js';
-import { markdownToHtml } from '../core/markdown.js';
+import { markdownToHtml } from '../core/markdown/to-html.js';
 import { needsPill, prLink, soloAssignee } from '../ui/execution.js';
 import { isClosedStatus } from '../core/constants.js';
 import { D, S, childrenOf, commentsOf, isOver, mem, pColor, proj, task } from '../core/store.js';

@@ -4,34 +4,53 @@ import fs from 'node:fs';
 import { text as readStreamText } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { Gr8rClient } from './client.js';
-import { dispatchTaskCommand } from './commands-tasks.js';
-import { dispatchWorkspaceCommand, handleConfig } from './commands-workspace.js';
-import { HELP, normalizeFlagAliases, parseCliArgs, resolveCommand, showCommandHelp, validateCommandFlags, validateOperands } from './help.js';
+import { handleConfig, handleStatus } from './commands-config.js';
+import { handleAttach, handleDoc, handleDocs, handleFile, handleFiles } from './commands-files-docs.js';
+import { handleActivity, handleInbox, handleSearch } from './commands-inbox-search.js';
+import { handlePrSync } from './commands-pr-sync.js';
+import { handleLabel, handleLabels, handleProject, handleProjects } from './commands-projects-labels.js';
+import { handleComment, handleSubtask } from './commands-subtasks-comments.js';
+import { handleTask, handleTasks } from './commands-task-items.js';
+import { CliUsageError, HELP, normalizeFlagAliases, parseCliArgs, resolveCommand, showCommandHelp, validateCommandFlags, validateOperands } from './help.js';
 import { errorCode, errorMessage, isOutcomeUnknown } from './json.js';
 
-export {
-  configFilePath,
-  Gr8rClient,
-  normalizeApiBase,
-  normalizeTaskStatus,
-  readUserConfig,
-  resolveEffectiveApiBase,
-  resolveSessionAgent,
-  resolveSessionAgentIdentity,
-  resolveSessionId,
-  resolveSessionNameFromFile,
-  taskReceiptOptions,
-  writeUserConfig,
-} from './client.js';
-export { formatTaskDetail, formatTaskStatus, projectArchiveNote, taskArchiveNote } from './format.js';
+const commands = new Map([
+  ['status', handleStatus],
+  ['projects', handleProjects],
+  ['project', handleProject],
+  ['labels', handleLabels],
+  ['label', handleLabel],
+  ['inbox', handleInbox],
+  ['attach', handleAttach],
+  ['files', handleFiles],
+  ['file', handleFile],
+  ['docs', handleDocs],
+  ['doc', handleDoc],
+  ['search', handleSearch],
+  ['activity', handleActivity],
+  ['tasks', handleTasks],
+  ['task', handleTask],
+  ['subtask', handleSubtask],
+  ['comment', handleComment],
+  ['pr-sync', handlePrSync],
+]);
 
 /**
  * @typedef {{
- *   stdout?: ((line: string) => void) | undefined;
+ *   stdout?: ((output: string | Buffer) => void) | undefined;
  *   stderr?: ((line: string) => void) | undefined;
  *   env?: import('./client.js').EnvMap | undefined;
  *   readStdin?: (() => Promise<string>) | undefined;
  * }} CliIo
+ * @typedef {{
+ *   pos: string[];
+ *   opts: import('./help.js').CliOpts;
+ *   stdout: (output: string | Buffer) => void;
+ *   outJson: (data: unknown) => number;
+ *   readStdin: (implicit?: boolean) => Promise<string>;
+ *   env: import('./client.js').EnvMap;
+ *   prUrls: string[];
+ * }} CliContext
  */
 
 /**
@@ -43,7 +62,7 @@ export async function runCli(argv, io = {}) {
   const stdout =
     io.stdout ??
     (s => {
-      process.stdout.write(`${s}\n`);
+      process.stdout.write(typeof s === 'string' ? `${s}\n` : s);
     });
   const stderr =
     io.stderr ??
@@ -99,24 +118,19 @@ export async function runCli(argv, io = {}) {
   validateCommandFlags(cmd, sub, opts);
   validateOperands(pos, opts);
 
-  /** @type {import('./commands-workspace.js').CliContext} */
-  const ctx = { pos, opts, stdout, stderr, outJson, readStdin, env, prUrls };
+  /** @type {CliContext} */
+  const ctx = { pos, opts, stdout, outJson, readStdin, env, prUrls };
   if (cmd === 'config') {
     return await handleConfig(ctx);
   }
 
+  const handle = commands.get(cmd);
+  if (!handle) {
+    stderr(`Unknown command: ${cmd}. Run "gr8r --help" for usage.`);
+    return 1;
+  }
   using client = new Gr8rClient({ url: opts.url, token: opts.token, proxy: opts.proxy, agent: opts.agent, env });
-  const workspaceExit = await dispatchWorkspaceCommand(cmd, client, ctx);
-  if (workspaceExit !== undefined) {
-    return workspaceExit;
-  }
-  const taskExit = await dispatchTaskCommand(cmd, client, ctx);
-  if (taskExit !== undefined) {
-    return taskExit;
-  }
-
-  stderr(`Unknown command: ${cmd}. Run "gr8r --help" for usage.`);
-  return 1;
+  return await handle(client, ctx);
 }
 
 /**
@@ -148,6 +162,6 @@ if (entryArg !== undefined && entryArg !== '' && safeRealpath(entryArg) === safe
     .catch((/** @type {unknown} */ err) => {
       const hint = isOutcomeUnknown(err) ? ' The write may have reached the server; verify before retrying.' : '';
       process.stderr.write(`gr8r: ${errorMessage(err)}${hint}\n`);
-      process.exitCode = 1;
+      process.exitCode = err instanceof CliUsageError ? 2 : 1;
     });
 }

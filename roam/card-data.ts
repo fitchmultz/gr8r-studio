@@ -112,7 +112,7 @@ function pagination(details: JsonRecord, action: Action): MessageData | undefine
 // Settled script calls retain only their error. Roam passes that as output to the step's failure badge.
 function uncertain(call: ToolCall | NestedCall, details: JsonRecord, output: string): boolean {
   return (
-    details.status === 'uncertain' ||
+    details['status'] === 'uncertain' ||
     bool(details, 'outcomeUnknown') ||
     (call.details === undefined && failed(call) && /\b(?:interrupted after dispatch|outcome is (?:uncertain|unknown)|unknown outcome)\b/iu.test(output))
   );

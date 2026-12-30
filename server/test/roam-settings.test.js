@@ -146,7 +146,7 @@ await test('Roam startup prunes superseded vault entries and keeps the selected 
       database.close();
     }
   }
-  const selected = vaultTokens()[0]?.token;
+  const selected = vaultTokens()[0]?.['token'];
   assert.ok(typeof selected === 'string');
   await server.host.root(async ctx => {
     const secrets = await ctx.get(Secrets, {});
@@ -164,7 +164,7 @@ await test('Roam startup prunes superseded vault entries and keeps the selected 
     assert.ok(usable);
   }, context);
   assert.deepEqual(
-    vaultTokens().map(row => row.token),
+    vaultTokens().map(row => row['token']),
     [selected],
   );
 });
@@ -212,7 +212,7 @@ await test('a worker uses its own auth after the server fallback origin changes,
   t.after(() => server.close(context));
   const configDir = join(server.home, '.config', 'gr8r');
   const configFile = join(configDir, 'config.json');
-  process.env.GR8R_CONFIG = configFile;
+  process.env['GR8R_CONFIG'] = configFile;
   const before = 'https://old-fallback.gr8r.test';
   const after = 'https://new-fallback.gr8r.test';
   await mkdir(configDir, { recursive: true });
@@ -282,6 +282,10 @@ await test('a worker uses its own auth after the server fallback origin changes,
         restore();
       }
       await until(edit.fallbackTokenOrigin, origin => origin === newOrigin, within('fallback origin refreshed after a refused commit', ctx));
+
+      await writeFile(configFile, '["not-an-object"]', { mode: 0o600 });
+      await assert.rejects(edit.setToken({ token: 'array-fallback-token', expectedOrigin: newOrigin }, ctx), /Could not read the Gr8r server URL/u);
+      await until(edit.fallbackTokenOrigin, origin => origin === null, within('non-object fallback no longer shown', ctx));
 
       await writeFile(configFile, '{', { mode: 0o600 });
       await assert.rejects(edit.setToken({ token: 'invalid-fallback-token', expectedOrigin: newOrigin }, ctx), /Could not read the Gr8r server URL/u);
@@ -539,6 +543,9 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
     if (url.pathname.endsWith('/echo')) {
       return Response.json({ error: `bad auth: ${authorization ?? ''}` }, { status: 403 });
     }
+    if (url.pathname.endsWith('/oversized')) {
+      return new Response('x', { status: 200, headers: { 'content-length': String(17 * 1024 * 1024), 'content-type': 'application/json' } });
+    }
     return Response.json({ rev: 1, projects: [], tasks: [], docs: [] });
   });
 
@@ -594,6 +601,10 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
       const config = await proxy.request({ apiBase, method: 'GET', path }, ctx);
       assert.deepEqual(JSON.parse(config.text), { idempotencyKeys: true, idempotencyReplayOnly: true });
     }
+    for (const badPath of ['/%2fconfig', '/tasks/a%2Fb', '/tasks/a%5Cb', '/tasks/a\\b', '/%2e%2e/secret']) {
+      await assert.rejects(proxy.request({ apiBase, method: 'GET', path: badPath }, ctx), /Invalid Gr8r API path/u);
+    }
+    await assert.rejects(proxy.request({ apiBase, method: 'GET', path: '/oversized' }, ctx), /exceeded the maximum allowed size/u);
     const unauthorized = await proxy.request({ apiBase, method: 'GET', path: '/echo' }, ctx);
     assert.equal(unauthorized.status, 403);
     assert.doesNotMatch(unauthorized.text, /roam-vault-test-credential/u);
@@ -666,9 +677,9 @@ await test('vaulted Gr8r settings enforce HTTPS, bind credentials to the origin,
   assert.equal(isOutcomeUnknown(refusal.error), false);
   assert.equal(calls.length, dispatched);
 
-  const previous = { GR8R_TOKEN: process.env.GR8R_TOKEN, GR8R_URL: process.env.GR8R_URL };
-  process.env.GR8R_TOKEN = 'worker-fallback-token';
-  process.env.GR8R_URL = 'http://third.gr8r.test';
+  const previous = { GR8R_TOKEN: process.env['GR8R_TOKEN'], GR8R_URL: process.env['GR8R_URL'] };
+  process.env['GR8R_TOKEN'] = 'worker-fallback-token';
+  process.env['GR8R_URL'] = 'http://third.gr8r.test';
   t.after(() => {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) {

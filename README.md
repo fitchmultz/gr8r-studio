@@ -6,7 +6,7 @@ This fork of [gr8rstudio/gr8r-studio](https://github.com/gr8rstudio/gr8r-studio)
 
 ## Choose where your work lives
 
-Use Node.js 26.15.1, which CI qualifies; the declared engine range is `>=24.5.0` (Node 24 is not CI-qualified). From the repository root, run `npm ci` once.
+Use Node.js 26.15.1, which CI qualifies; the declared engine range is `>=24.5.0` (Node 24 is not CI-qualified). From the repository root, run `npm ci --ignore-scripts` once.
 
 ### Just this browser
 
@@ -48,10 +48,10 @@ You can also ask Pi: “Use Gr8r to list tasks that are unblocked and unclaimed.
 ### Pi Durable and Pi Roam
 
 - **Pi Durable (`gr8r-studio/durable`):** Import `createGr8rDurableExtension` from `gr8r-studio/durable` and register it with your Durable registry. The server's SQLite `Idempotency-Key` support enables safe crash recovery on upgraded servers.
-- **Pi Roam (`roam/`):** Load this repository as a Chord plugin (`fitchmultz.gr8r`, declared in `package.json#chord.plugins`). Roam registers `gr8r` directly (plus `tools.gr8r()` in codemode, without `tool_search`) and adds a transcript tool card (`roam/web.tsx`).
+- **Pi Roam (`roam/`):** Load this repository as a Chord plugin (`fitchmultz.gr8r`, declared in `package.json#chord.plugins`). Roam registers `gr8r` directly via `roam/worker.ts` (plus `tools.gr8r()` in codemode, without `tool_search`), manages per-workspace connection settings and secrets via `roam/server.ts` and `roam/settings.ts`, and adds both the settings UI (`roam/settings-ui.tsx`) and transcript tool card (`roam/gr8r-card.tsx`) through `roam/web.tsx`.
 
 ## Working on Gr8r Studio
 
-See the [architecture guide](docs/architecture.md) for how the browser, server, and Pi runtimes share changes. AI agents exploring or editing the repo should start with [AGENTS.md](AGENTS.md). Run `npm run test:roam` for Roam card UI tests and `node scripts/verify-6cell-matrix.mjs` to verify across Official and Fitch Pi coding-agent, Durable, and Roam hosts.
+See the [architecture guide](docs/architecture.md) for how the browser, server, and Pi runtimes share changes. AI agents exploring or editing the repo should start with [AGENTS.md](AGENTS.md). Run `npm test` for Node unit/API/CLI/extension/Roam-settings tests (`server/test/*.test.js`, including `roam-settings.test.js` and `roam-ui.test.js`), `npm run test:roam` for Roam browser UI tests (`server/test/roam-card.test.tsx` and `server/test/roam-settings.test.tsx`), and `node scripts/verify-6cell-matrix.mjs` (when the 6 provisioned Pi 1.12.0 hosts are available locally) to verify across Official and Fitch Pi coding-agent, Durable, and Roam hosts.
 
 We test on macOS, Linux and Android (Termux). Windows support for the Pi extension and skill is best effort. Issues and pull requests for Windows bugs are welcome.

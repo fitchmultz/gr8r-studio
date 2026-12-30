@@ -1,6 +1,7 @@
 import { uid } from '../dates.js';
-import { htmlToMarkdown, markdownToHtml } from '../markdown.js';
-import { DomainError, UNSAFE_OBJECT_IDS, nonZero, hasText, nonEmpty, rowsOf } from './base.js';
+import { markdownToHtml } from '../markdown/to-html.js';
+import { htmlToMarkdown } from '../markdown/to-markdown.js';
+import { DomainError, UNSAFE_OBJECT_IDS, nonZero, hasText, nonEmpty, rowsOf, optionalString } from './base.js';
 import { findMember, findProject, findTask, visibleProjectsOf, resolveProject, requireProject, resolveTask, requireTask, resolveMember } from './lookups.js';
 import { normalizeAgentName } from './validation.js';
 import { logActivity, memberName } from './activity.js';
@@ -67,7 +68,7 @@ export function attachFileRecord(data, fields = {}, opts = {}) {
   const now = opts.now ?? Date.now();
   const by = opts.by !== undefined ? (nonEmpty(resolveMember(data, opts.by)) ?? data.me) : data.me;
   const agent = normalizeAgentName(opts.agent);
-  const name = (fields.name ?? '').trim().replace(/[/\\]/g, '_');
+  const name = (optionalString(fields.name, 'Attachment file name must be a string') ?? '').trim().replace(/[/\\]/g, '_');
   if (name === '') {
     throw new DomainError('Attachment file name is required');
   }
@@ -132,6 +133,9 @@ export function attachFileRecord(data, fields = {}, opts = {}) {
   function attachmentBlobId() {
     let nextBlobId = null;
     if (fields.blobId !== undefined && fields.blobId !== null && fields.blobId !== '') {
+      if (typeof fields.blobId !== 'string') {
+        throw new DomainError('Invalid blobId: expected 64-char sha256 hex');
+      }
       const bid = fields.blobId.trim().toLowerCase();
       if (!/^[0-9a-f]{64}$/.test(bid)) {
         throw new DomainError('Invalid blobId: expected 64-char sha256 hex');
@@ -291,13 +295,13 @@ export function docsOfProject(data, pid) {
 /** @param {DocInput} fields */
 function resolveDocBodyInput(fields) {
   if (fields.bodyMarkdown !== undefined) {
-    return fields.bodyMarkdown ?? '';
+    return optionalString(fields.bodyMarkdown, 'bodyMarkdown must be a string') ?? '';
   }
   if (fields.body !== undefined) {
-    return fields.body ?? '';
+    return optionalString(fields.body, 'body must be a string') ?? '';
   }
   if (fields.bodyHtml !== undefined) {
-    return htmlToMarkdown(fields.bodyHtml);
+    return htmlToMarkdown(optionalString(fields.bodyHtml, 'bodyHtml must be a string') ?? '');
   }
   return;
 }
@@ -314,6 +318,14 @@ function resolveDoc(data, ref, projectRef, { slugOnly = false } = {}) {
   if (typeof ref === 'object') {
     return scoped.find(d => d.id === ref.id) || null;
   }
+  if (typeof ref !== 'string') {
+    return null;
+  }
+  return resolveDocByText(scoped, ref, projFilter, slugOnly);
+}
+
+/** @param {WorkspaceDoc[]} scoped @param {string} ref @param {string|null} projFilter @param {boolean} slugOnly */
+function resolveDocByText(scoped, ref, projFilter, slugOnly) {
   const s = ref.trim();
   const byId = slugOnly ? undefined : scoped.find(d => d.id === s);
   if (byId) {
@@ -368,7 +380,7 @@ function insertDoc(data, fields, opts) {
   if (!p) {
     throw new DomainError('No project available for doc creation');
   }
-  const title = (fields.title ?? '').trim();
+  const title = (optionalString(fields.title, 'Doc title must be a string') ?? '').trim();
   if (title === '') {
     throw new DomainError('Doc title is required');
   }
@@ -410,6 +422,9 @@ function editDoc(data, doc, patch, opts) {
   const agent = normalizeAgentName(opts.agent);
   let changed = false;
   if (patch.title !== undefined) {
+    if (typeof patch.title !== 'string') {
+      throw new DomainError('Doc title must be a string');
+    }
     const title = patch.title.trim();
     if (title === '') {
       throw new DomainError('Doc title cannot be empty');
@@ -435,7 +450,7 @@ function editDoc(data, doc, patch, opts) {
         changed = true;
       }
     } else if (patch.appendBody !== undefined) {
-      const extra = (patch.appendBody ?? '').trim();
+      const extra = (optionalString(patch.appendBody, 'appendBody must be a string') ?? '').trim();
       if (extra !== '') {
         doc.body = hasText(doc.body) ? `${doc.body.replace(/\s+$/, '')}\n\n${extra}` : extra;
         changed = true;
@@ -475,7 +490,8 @@ export function upsertDoc(data, input, opts = {}) {
     return { created: false, doc: editDoc(data, existing, fields, opts) };
   }
   const hasProject = Boolean(fields.project);
-  if (typeof ref === 'object' || !hasProject || (fields.title ?? '').trim() === '') {
+  const title = (optionalString(fields.title, 'Doc title must be a string') ?? '').trim();
+  if (typeof ref === 'object' || !hasProject || title === '') {
     throw new DomainError(`Doc not found: ${typeof ref === 'object' ? ref.id : String(ref)}`, 404);
   }
   if (fields.slug === undefined && !missingDoc) {

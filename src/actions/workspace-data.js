@@ -1,11 +1,19 @@
 import { A, IN, confirmDlg } from './actions.js';
 import { D, S, getPendingSave, save } from '../core/store.js';
 import { workspaceApi as base, workspaceHeaders } from '../features/workspace-api.js';
-import { validateWorkspaceImport } from '../core/domain.js';
+import { validateWorkspaceImport } from '../core/domain/import.js';
 import { go } from '../shell/render.js';
 import { toast } from '../ui/toast.js';
 
 const IMPORT_NOTICE_KEY = 'gr8r.importNotice';
+
+/**
+ * @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function isRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 /** @param {unknown} value @returns {string[]} */
 function stringList(value) {
@@ -49,18 +57,20 @@ function rememberImportNotice(dropped) {
   }
 }
 
-const restoredNotice = takeImportNotice();
-if (restoredNotice.length > 0) {
-  setTimeout(() => {
-    toast(
-      `Workspace imported, but ${restoredNotice.length} attachment${restoredNotice.length === 1 ? '' : 's'} could not be restored: ${restoredNotice.join(', ')}. Re-attach them to restore access.`,
-      { kind: 'err', ms: 10000 },
-    );
-  }, 0);
+/** @returns {void} */
+export function flushImportNotice() {
+  const restoredNotice = takeImportNotice();
+  if (restoredNotice.length === 0) {
+    return;
+  }
+  toast(
+    `Workspace imported, but ${restoredNotice.length} attachment${restoredNotice.length === 1 ? '' : 's'} could not be restored: ${restoredNotice.join(', ')}. Re-attach them to restore access.`,
+    { kind: 'err', ms: 10000 },
+  );
 }
 
 /**
- * @typedef {{ rev: number; state: unknown; headers: { authorization: string } }} ServerSnapshot
+ * @typedef {{ rev: number; state: Record<string, unknown> | null; headers: { authorization: string } }} ServerSnapshot
  */
 
 /**
@@ -85,29 +95,57 @@ async function serverSnapshot() {
   }
   /** @type {unknown} */
   const body = await r.json();
-  if (typeof body !== 'object' || body === null || !('rev' in body) || typeof body.rev !== 'number') {
+  if (!isRecord(body)) {
     throw new Error('Invalid workspace snapshot response.');
   }
-  const state = 'state' in body && body.state !== undefined ? body.state : null;
-  return { rev: body.rev, state, headers };
+  const rev = body['rev'];
+  if (typeof rev !== 'number' || !Number.isInteger(rev) || rev < 0) {
+    throw new Error('Invalid workspace snapshot response.');
+  }
+  const rawState = body['state'];
+  if (rawState === null || rawState === undefined) {
+    if (rev > 0) {
+      throw new Error('Invalid workspace snapshot response.');
+    }
+    return { rev, state: null, headers };
+  }
+  if (!isRecord(rawState)) {
+    throw new Error('Invalid workspace snapshot response.');
+  }
+  return { rev, state: rawState, headers };
 }
 
-A.exportWorkspace = async () => {
+A['exportWorkspace'] = async () => {
   try {
-    const snapshot = base.length > 0 ? await serverSnapshot() : null;
-    const state = snapshot?.state ?? { data: D(), prefs: S.prefs, views: S.views, collapsed: S.ui.collapsed };
+    /** @type {unknown} */
+    let state;
+    if (base.length > 0) {
+      const snapshot = await serverSnapshot();
+      state = snapshot.state ?? { data: D(), prefs: S.prefs, views: S.views, collapsed: S.ui.collapsed };
+    } else {
+      state = { data: D(), prefs: S.prefs, views: S.views, collapsed: S.ui.collapsed };
+    }
     const url = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'gr8r-workspace.json';
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 0);
+    let clicked = false;
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'gr8r-workspace.json';
+      a.click();
+      clicked = true;
+    } finally {
+      if (clicked) {
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+      } else {
+        URL.revokeObjectURL(url);
+      }
+    }
   } catch (e) {
     toast(errorMessage(e), { kind: 'err' });
   }
 };
 
-IN.importWorkspace = async el => {
+IN['importWorkspace'] = async el => {
   if (!(el instanceof HTMLInputElement)) {
     return;
   }
@@ -142,8 +180,7 @@ IN.importWorkspace = async el => {
             }
             /** @type {unknown} */
             const result = await r.json().catch(() => null);
-            const resultRecord = typeof result === 'object' && result !== null ? result : null;
-            const dropped = resultRecord && 'droppedFiles' in resultRecord ? stringList(resultRecord.droppedFiles) : [];
+            const dropped = isRecord(result) ? stringList(result['droppedFiles']) : [];
             if (dropped.length > 0) {
               rememberImportNotice(dropped);
             }

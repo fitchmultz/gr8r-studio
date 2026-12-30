@@ -1,6 +1,6 @@
 import { LABELS, PCOLORS, TEAMS_SEED, isClosedStatus } from '../constants.js';
 import { diffD, parse, todayDate } from '../dates.js';
-import { DomainError, DEFAULT_CLAIM_TTL_MS, UNSAFE_OBJECT_IDS, isPlainObject, rowsOf, hasText, nonEmpty } from './base.js';
+import { DomainError, DEFAULT_CLAIM_TTL_MS, UNSAFE_OBJECT_IDS, isPlainObject, rowsOf, hasText, nonEmpty, optionalString } from './base.js';
 /** @import { WorkspaceLabel, WorkspaceMember, WorkspaceProject, Subtask, WorkspaceTask, WorkspaceData, WorkspaceState, TaskRef, ProjectRef } from '../../../types/fork-domain.js' */
 
 /** @param {WorkspaceData} data @param {string|null|undefined} id */
@@ -145,8 +145,8 @@ export function resolveLabel(data, ref) {
   if (ref === undefined || ref === null || ref === '') {
     return null;
   }
-  if (isPlainObject(ref) && typeof ref.id === 'string' && ref.id !== '') {
-    return ensureLabels(data).find(l => l.id === ref.id) || null;
+  if (isPlainObject(ref) && typeof ref['id'] === 'string' && ref['id'] !== '') {
+    return ensureLabels(data).find(l => l.id === ref['id']) || null;
   }
   const q = label.trim().toLowerCase();
   if (q === '') {
@@ -168,7 +168,7 @@ function requireLabel(data, ref) {
 /** @param {Partial<WorkspaceData>} data @param {Partial<WorkspaceLabel> & {color?:string}} fields */
 export function createLabel(data, fields = {}) {
   const list = mutableLabels(data);
-  const name = (fields.name ?? '').trim();
+  const name = (optionalString(fields.name, 'Label name must be a string') ?? '').trim();
   if (name === '') {
     throw new DomainError('Label name is required');
   }
@@ -194,6 +194,9 @@ export function updateLabel(data, ref, patch = {}) {
   const list = mutableLabels(data);
   const lbl = requireLabel(data, ref);
   if (patch.name !== undefined) {
+    if (typeof patch.name !== 'string') {
+      throw new DomainError('Label name must be a string');
+    }
     const name = patch.name.trim();
     if (name === '') {
       throw new DomainError('Label name cannot be empty');
@@ -217,10 +220,10 @@ function scrubFiltersInList(filters, field, validIds) {
   let changed = false;
   const out = [];
   for (const f of filters) {
-    if (isPlainObject(f) && f.f === field && Array.isArray(f.v) && f.v.length > 0) {
-      /** @type {unknown[]} */ const ids = f.v;
+    if (isPlainObject(f) && f['f'] === field && Array.isArray(f['v']) && f['v'].length > 0) {
+      /** @type {unknown[]} */ const ids = f['v'];
       const clean = ids.filter(id => typeof id === 'string' && validIds.has(id));
-      if (clean.length !== f.v.length) {
+      if (clean.length !== f['v'].length) {
         changed = true;
         if (clean.length === 0) {
           continue;
@@ -238,10 +241,10 @@ function scrubFiltersInList(filters, field, validIds) {
 export function scrubViewFilters(savedViews, views, field, validIds) {
   let changed = false;
   for (const v of [...rowsOf(savedViews), ...Object.values(views ?? {})]) {
-    if (isPlainObject(v) && Array.isArray(v.filters)) {
-      const res = scrubFiltersInList(v.filters, field, validIds);
+    if (isPlainObject(v) && Array.isArray(v['filters'])) {
+      const res = scrubFiltersInList(v['filters'], field, validIds);
       if (res.changed) {
-        v.filters = res.filters;
+        v['filters'] = res.filters;
         changed = true;
       }
     }
@@ -271,6 +274,9 @@ export function resolveProject(data, ref, { includeArchived = true } = {}) {
   if (typeof ref === 'object') {
     return typeof ref.id === 'string' && ref.id !== '' ? ref : null;
   }
+  if (typeof ref !== 'string') {
+    return null;
+  }
   const s = ref.trim();
   const upper = s.toUpperCase();
   const p = data.projects.find(x => x.id === s) || data.projects.find(x => typeof x.key === 'string' && x.key.toUpperCase() === upper) || null;
@@ -296,6 +302,9 @@ export function resolveTask(data, ref, { includeArchived = true } = {}) {
   }
   if (typeof ref === 'object') {
     return typeof ref.id === 'string' && ref.id !== '' ? ref : null;
+  }
+  if (typeof ref !== 'string') {
+    return null;
   }
   const s = ref.trim();
   const upper = s.toUpperCase();
@@ -350,7 +359,12 @@ export function validMemberId(data, id) {
 
 /** @param {WorkspaceData} data @param {string | WorkspaceMember|null|undefined} memberOrRef */
 export function removeMember(data, memberOrRef) {
-  const id = typeof memberOrRef === 'object' ? memberOrRef?.id : memberOrRef?.trim();
+  let id;
+  if (typeof memberOrRef === 'object') {
+    id = memberOrRef?.id;
+  } else if (typeof memberOrRef === 'string') {
+    id = memberOrRef.trim();
+  }
   const member = findMember(data, id);
   if (!member) {
     throw new DomainError(`Member not found: ${String(id)}`, 404);
@@ -414,6 +428,9 @@ export function resolveSubtask(task, ref) {
   }
   if (typeof ref === 'object') {
     return typeof ref.id === 'string' && ref.id !== '' ? ref : null;
+  }
+  if (typeof ref !== 'string') {
+    return null;
   }
   const s = ref.trim();
   return task.subtasks.find(x => x.id === s) || null;

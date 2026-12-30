@@ -1,8 +1,10 @@
 import { parseArgs } from 'node:util';
 import { isClosedStatus, PRIOS, PSTAT, STATUSES, VIEW_SORT_OPTIONS } from '../src/core/constants.js';
-import { normalizeTaskStatus } from './client.js';
+import { normalizeTaskStatus } from './client-helpers.js';
+import { errorCode, errorMessage } from './json.js';
 
 /**
+ * @typedef {import('./json.js').JsonRecord} JsonRecord
  * @typedef {{
  *   stdout: (line: string) => void;
  *   stderr: (line: string) => void;
@@ -15,6 +17,12 @@ Usage:
   gr8r [--url URL] [--token TOKEN] [--proxy URL] [--json] <command> ...
 
 Use --flag=-foo for values starting with a dash. Use - to read text from stdin.
+Use file download --output - to write raw bytes to stdout without --json.
+
+Exit codes:
+  0  Success
+  1  Runtime, API, or command failure
+  2  Usage or argument error
 
 Commands:
   status                                    Show workspace overview, projects, and vocabulary
@@ -424,16 +432,25 @@ export const PARSE_OPTIONS = /** @type {const} */ ({
  * @param {string[]} argv
  */
 export function parseCliArgs(argv) {
-  const { values, positionals, tokens } = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    allowNegative: true,
-    strict: true,
-    tokens: true,
-    options: PARSE_OPTIONS,
-  });
-  return { opts: values, positionals, tokens };
+  try {
+    const { values, positionals, tokens } = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      allowNegative: true,
+      strict: true,
+      tokens: true,
+      options: PARSE_OPTIONS,
+    });
+    return { opts: values, positionals, tokens };
+  } catch (err) {
+    if (errorCode(err)?.startsWith('ERR_PARSE_ARGS_') === true) {
+      throw new CliUsageError(errorMessage(err), { cause: err });
+    }
+    throw err;
+  }
 }
+
+export class CliUsageError extends Error {}
 
 /**
  * @param {string[]} pos
@@ -593,7 +610,7 @@ export function validateCommandFlags(cmd, sub, opts) {
     if (value === undefined || GLOBAL_FLAGS.has(flag) || allowed.has(flag)) {
       continue;
     }
-    throw new Error(`Flag --${flag} is not supported for "${cmdLabel}"`);
+    throw new CliUsageError(`Flag --${flag} is not supported for "${cmdLabel}"`);
   }
 }
 
@@ -604,7 +621,7 @@ export function validateCommandFlags(cmd, sub, opts) {
  * @returns {never}
  */
 export function unexpectedOperand(label, value, hint = `Run: gr8r ${label} --help`) {
-  throw new Error(`Unexpected argument ${JSON.stringify(value)} for "${label}". ${hint}`);
+  throw new CliUsageError(`Unexpected argument ${JSON.stringify(value)} for "${label}". ${hint}`);
 }
 
 /**
@@ -695,14 +712,14 @@ export function validateOperands(pos, opts) {
 function normalizeDescriptionAliases(cmd, sub, opts) {
   if (cmd === 'task' && (sub === 'create' || sub === 'update') && opts.body !== undefined) {
     if (opts.desc !== undefined || opts.description !== undefined) {
-      throw new Error('Pass only one of --desc, --description, or --body');
+      throw new CliUsageError('Pass only one of --desc, --description, or --body');
     }
     opts.desc = opts.body;
     delete opts.body;
   }
   if (opts.description !== undefined) {
     if (opts.desc !== undefined) {
-      throw new Error('Pass either --desc or --description, not both');
+      throw new CliUsageError('Pass either --desc or --description, not both');
     }
     opts.desc = opts.description;
     delete opts.description;
@@ -732,5 +749,41 @@ export function normalizeFlagAliases(cmd, sub, opts) {
     if (normalized !== undefined) {
       opts.status = normalized;
     }
+  }
+}
+
+/**
+ * @param {string} raw
+ * @returns {number}
+ */
+export function parseIfRev(raw) {
+  const rev = Number(raw);
+  if (!Number.isInteger(rev) || rev < 0) {
+    throw new CliUsageError(`Invalid --if-rev "${raw}": expected non-negative integer`);
+  }
+  return rev;
+}
+
+/**
+ * @param {URLSearchParams} params
+ * @param {string} key
+ * @param {string | undefined} value
+ * @returns {void}
+ */
+export function setNonEmptyParam(params, key, value) {
+  if (value !== undefined && value !== '') {
+    params.set(key, value);
+  }
+}
+
+/**
+ * @param {JsonRecord} body
+ * @param {string} key
+ * @param {string | undefined} value
+ * @returns {void}
+ */
+export function setNonEmptyField(body, key, value) {
+  if (value !== undefined && value !== '') {
+    body[key] = value;
   }
 }

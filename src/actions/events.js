@@ -118,7 +118,7 @@ document.addEventListener('mouseover', e => {
   $$('.pi.hl').forEach(x => x.classList.remove('hl'));
   el.classList.add('hl');
 });
-watchPopoverViewport(window, { place: placePop, close: closePop });
+export const stopPopoverViewport = watchPopoverViewport(window, { place: placePop, close: closePop });
 document.addEventListener(
   'scroll',
   () => {

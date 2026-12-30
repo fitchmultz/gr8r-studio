@@ -1,5 +1,7 @@
 import { PR, isClosedStatus } from '../core/constants.js';
-import { completedTime, isClaimActive, isTaskReady, projectLastAt, queryInbox, visibleProjectsOf } from '../core/domain.js';
+import { projectLastAt, queryInbox } from '../core/domain/activity.js';
+import { isClaimActive, isTaskReady, visibleProjectsOf } from '../core/domain/lookups.js';
+import { completedTime } from '../core/domain/query.js';
 
 /**
  * @typedef {import('../../types/fork-domain.js').WorkspaceData} WorkspaceData
@@ -12,13 +14,11 @@ import { completedTime, isClaimActive, isTaskReady, projectLastAt, queryInbox, v
  *   getRev: () => number;
  *   getRoute: () => string;
  *   isEnabled: () => boolean;
- *   fetchOlder: () => Promise<WorkspaceNotif[]>;
- *   patchRead: (id: string) => Promise<void>;
+ *   fetchOlder: (signal?: AbortSignal) => Promise<WorkspaceNotif[]>;
+ *   patchRead: (id: string, signal?: AbortSignal) => Promise<void>;
  *   onUpdate?: () => void | Promise<void>;
  * }} NeedsInboxControllerOptions
  */
-
-export { completedTime };
 
 /**
  * @param {WorkspaceProject} p
@@ -82,15 +82,7 @@ export function toggleHiddenMissionProject(projects, prefs, projectId) {
  */
 export function resolveActiveFilter(ui, key, validValues) {
   const raw = ui[key];
-  const cur = typeof raw === 'string' ? raw : '';
-  if (cur.length === 0) {
-    return '';
-  }
-  if (validValues.includes(cur)) {
-    return cur;
-  }
-  ui[key] = '';
-  return '';
+  return typeof raw === 'string' && validValues.includes(raw) ? raw : '';
 }
 
 /**
@@ -171,6 +163,7 @@ export function createNeedsInboxController({ getData, getRev, getRoute, isEnable
   /** @type {number | undefined} */
   let failedAtRev;
   let loading = false;
+  let generation = 0;
   /** @type {WorkspaceNotif[]} */
   let older = [];
   const partialInbox = () => isEnabled() && (getData().unreadInboxCount ?? 0) > getData().notifs.filter(n => n.read !== true).length;
@@ -195,36 +188,48 @@ export function createNeedsInboxController({ getData, getRev, getRoute, isEnable
       }
       return revision !== getRev() || loading ? 'Checking older inbox items…' : '';
     },
-    /** @returns {Promise<void>} */
-    async load() {
+    /** @param {AbortSignal} [signal] @returns {Promise<void>} */
+    async load(signal) {
+      /** @returns {boolean} */
+      const aborted = () => signal?.aborted === true;
       if (getRoute() !== 'home') {
         failedAtRev = undefined;
         return;
       }
       const targetRev = getRev();
-      if (!partialInbox() || loading || revision === targetRev || failedAtRev === targetRev) {
+      if (aborted() || !partialInbox() || loading || revision === targetRev || failedAtRev === targetRev) {
         return;
       }
+      const started = generation;
+      const isCurrent = () => !aborted() && started === generation && targetRev === getRev();
       loading = true;
       try {
-        older = await fetchOlder();
-        revision = targetRev;
-        failedAtRev = undefined;
+        const page = await fetchOlder(signal);
+        if (isCurrent()) {
+          older = page;
+          revision = targetRev;
+          failedAtRev = undefined;
+        }
       } catch {
-        failedAtRev = targetRev;
+        if (isCurrent()) {
+          failedAtRev = targetRev;
+        }
       } finally {
         loading = false;
-        if (getRoute() === 'home') {
+        if (!aborted() && getRoute() === 'home') {
           await onUpdate?.();
         }
       }
     },
     /**
      * @param {string} id
+     * @param {AbortSignal} [signal]
      * @returns {Promise<void>}
      */
-    async dismissOlder(id) {
-      await patchRead(id);
+    async dismissOlder(id, signal) {
+      await patchRead(id, signal);
+      signal?.throwIfAborted();
+      generation++;
       older = older.filter(n => n.id !== id);
       await onUpdate?.();
     },

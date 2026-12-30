@@ -3,7 +3,6 @@ import { DomainError, UNSAFE_OBJECT_IDS, isPlainObject, hasText, rowsOf } from '
 /** @import { WorkspaceTask, WorkspaceComment, WorkspaceActivity, WorkspaceData, WorkspaceState, FieldPatch, ListPatch, TaskPatch, WorkspacePatch } from '../../../types/fork-domain.js' */
 
 /* ---------- atomic field-level workspace diff & merge ---------- */
-export const UNSAFE_KEYS = UNSAFE_OBJECT_IDS;
 export const KEYED_DATA_LISTS = /** @type {const} */ (['teams', 'labels', 'workspaces', 'files', 'docs', 'notifs', 'events', 'savedViews']);
 export const KNOWN_DATA_KEYS = new Set([
   'ws',
@@ -72,14 +71,14 @@ export function applyObjectMap(targetObj, diff) {
   const out = targetObj;
   if (Array.isArray(diff.deleted)) {
     for (const k of diff.deleted) {
-      if (typeof k === 'string' && !UNSAFE_KEYS.has(k)) {
+      if (typeof k === 'string' && !UNSAFE_OBJECT_IDS.has(k)) {
         delete out[k];
       }
     }
   }
   if (isPlainObject(diff.set)) {
     for (const [k, v] of Object.entries(diff.set)) {
-      if (!UNSAFE_KEYS.has(k)) {
+      if (!UNSAFE_OBJECT_IDS.has(k)) {
         out[k] = structuredClone(v);
       }
     }
@@ -94,7 +93,7 @@ function diffPlainFields(baseItem, nextItem, skip = new Set(), skipId = true) {
   }
   /** @type {Record<string,unknown>} */
   const set = {};
-  const ignored = new Set([...UNSAFE_KEYS, ...skip]);
+  const ignored = new Set([...UNSAFE_OBJECT_IDS, ...skip]);
   if (skipId) {
     ignored.add('id');
   }
@@ -116,7 +115,7 @@ function deleteFields(target, fields) {
     return;
   }
   for (const key of fields.deleted) {
-    if (typeof key === 'string' && key !== 'id' && !UNSAFE_KEYS.has(key)) {
+    if (typeof key === 'string' && key !== 'id' && !UNSAFE_OBJECT_IDS.has(key)) {
       delete target[key];
     }
   }
@@ -137,7 +136,7 @@ export function applyPlainFields(targetItem, fieldDiff, { monotonicKeys = [] } =
   deleteFields(targetItem, fieldDiff);
   if (isPlainObject(fieldDiff.set)) {
     for (const [k, v] of Object.entries(fieldDiff.set)) {
-      if (k === 'id' || UNSAFE_KEYS.has(k)) {
+      if (k === 'id' || UNSAFE_OBJECT_IDS.has(k)) {
         continue;
       }
       if (monotonic.has(k) && typeof v === 'number' && typeof targetItem[k] === 'number') {
@@ -164,7 +163,7 @@ function diffKeyedList(baseArr, nextArr, diffItem) {
   /** @type {Record<string,Update>} */
   const updated = {};
   for (const item of nArr) {
-    if (UNSAFE_KEYS.has(item.id)) {
+    if (UNSAFE_OBJECT_IDS.has(item.id)) {
       continue;
     }
     const prev = baseById.get(item.id);
@@ -240,7 +239,7 @@ export function applyGenericKeyedList(targetArr, diff, { filterCreated, onAdjust
   if (isPlainObject(diff.updated)) {
     const byId = new Map(list.map(x => [x.id, x]));
     for (const [id, itemDiff] of Object.entries(diff.updated)) {
-      if (UNSAFE_KEYS.has(id)) {
+      if (UNSAFE_OBJECT_IDS.has(id)) {
         continue;
       }
       const cur = byId.get(id);
@@ -260,7 +259,7 @@ export function applyGenericKeyedList(targetArr, diff, { filterCreated, onAdjust
     if (Array.isArray(changes.created)) {
       const existing = new Set(list.map(x => x.id));
       for (const raw of changes.created) {
-        if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || existing.has(raw.id)) {
+        if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || UNSAFE_OBJECT_IDS.has(raw.id) || existing.has(raw.id)) {
           continue;
         }
         if (filterCreated && !filterCreated(raw)) {
@@ -293,10 +292,10 @@ function diffTaskItem(baseTask, nextTask) {
       patch.base[key] = [...rowsOf(baseTask[key])];
     }
   }
-  if (Array.isArray(fields?.set.attachments)) {
+  if (Array.isArray(fields?.set['attachments'])) {
     const before = rowsOf(baseTask.attachments);
     const after = nextTask.attachments;
-    if ([...before, ...after].every(a => hasText(a.id) && !UNSAFE_KEYS.has(a.id))) {
+    if ([...before, ...after].every(a => hasText(a.id) && !UNSAFE_OBJECT_IDS.has(a.id))) {
       const changes = diffKeyedList(before, after, diffPlainFields);
       if (changes) {
         patch.attachments = changes;
@@ -371,7 +370,7 @@ export function diffWorkspacePatch(baseState, nextState) {
     /** @type {Record<string,unknown>} */
     const extraData = {};
     for (const k of Object.keys(nd)) {
-      if (KNOWN_DATA_KEYS.has(k) || UNSAFE_KEYS.has(k)) {
+      if (KNOWN_DATA_KEYS.has(k) || UNSAFE_OBJECT_IDS.has(k)) {
         continue;
       }
       if (!deepEqual(bd[k], nd[k])) {

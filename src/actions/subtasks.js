@@ -3,7 +3,8 @@
    ===================================================================== */
 import { $ } from '../core/utils.js';
 import { D, S, save, task } from '../core/store.js';
-import { promoteSubtask as domainPromoteSubtask, resolveSubtask, updateSubtask as domainUpdateSubtask } from '../core/domain.js';
+import { promoteSubtask as domainPromoteSubtask, updateSubtask as domainUpdateSubtask } from '../core/domain/actions.js';
+import { resolveSubtask } from '../core/domain/lookups.js';
 import { mutate, toast } from '../ui/toast.js';
 import { fxSet, render } from '../shell/render.js';
 import { A, BLUR, IN } from './actions.js';

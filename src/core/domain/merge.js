@@ -1,5 +1,5 @@
 import { addD, iso, parse } from '../dates.js';
-import { DomainError, RECUR_DAYS, isPlainObject, rowsOf, hasText, nonEmpty, hasNumber, nonZero } from './base.js';
+import { DomainError, RECUR_DAYS, UNSAFE_OBJECT_IDS, isPlainObject, rowsOf, hasText, nonEmpty, hasNumber, nonZero } from './base.js';
 import { isArchived, findMember, findProject, mutableTeams, mutableLabels, scrubViewFilters, resolveTask, removeMember } from './lookups.js';
 import { activeProjectDeps, dropDependencyCycles, activeProjectParent, releasesClaim, clearClaim, taskDescription } from './validation.js';
 import { touchProject } from './activity.js';
@@ -8,7 +8,7 @@ import { slugifyDocSlug } from './files.js';
 import { attachMentionedPullRequests, mergeMentionStubs, reconcileTaskDescription } from './links.js';
 import { nextTaskKey, deleteTasks } from './tasks.js';
 import { indexById } from './query.js';
-import { UNSAFE_KEYS, KEYED_DATA_LISTS, KNOWN_DATA_KEYS, deepEqual, applyObjectMap, applyPlainFields, reorderByIds, applyGenericKeyedList } from './diff.js';
+import { KEYED_DATA_LISTS, KNOWN_DATA_KEYS, deepEqual, applyObjectMap, applyPlainFields, reorderByIds, applyGenericKeyedList } from './diff.js';
 /** @import { WorkspaceTask, WorkspaceDoc, WorkspaceState, FieldPatch, ListPatch, TaskPatch, WorkspacePatch } from '../../../types/fork-domain.js' */
 
 /** @param {unknown} a @param {unknown} b */
@@ -56,7 +56,7 @@ function matchesUntouchedSpawn(raw, src) {
 
 /** @param {Record<string, unknown>} obj @param {string} taskId */
 const refsTaskId = (obj, taskId) =>
-  obj.repeatOf === taskId || obj.parent === taskId || obj.discoveredFrom === taskId || (Array.isArray(obj.deps) && obj.deps.includes(taskId));
+  obj['repeatOf'] === taskId || obj['parent'] === taskId || obj['discoveredFrom'] === taskId || (Array.isArray(obj['deps']) && obj['deps'].includes(taskId));
 
 /** @param {WorkspacePatch} patch @param {string} taskId */
 function hasPatchTaskReferences(patch, taskId) {
@@ -176,7 +176,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
     }
     if (isPlainObject(patch.extraData)) {
       for (const [k, v] of Object.entries(patch.extraData ?? {})) {
-        if (!KNOWN_DATA_KEYS.has(k) && !UNSAFE_KEYS.has(k)) {
+        if (!KNOWN_DATA_KEYS.has(k) && !UNSAFE_OBJECT_IDS.has(k)) {
           d[k] = structuredClone(v);
         }
       }
@@ -211,7 +211,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       const merged = rowsOf(d.activity).filter(isPlainObject);
       const existing = new Set(merged.map(a => a.id).filter(Boolean));
       for (const raw of patch.activityAdded) {
-        if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || existing.has(raw.id)) {
+        if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || UNSAFE_OBJECT_IDS.has(raw.id) || existing.has(raw.id)) {
           continue;
         }
         merged.push(structuredClone(raw));
@@ -277,7 +277,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
         }
         const update = patch.docs?.updated?.[doc.id];
         if (update || createdDocIds.has(doc.id)) {
-          touchProject(d, projectId, update ? (update.set?.updated ?? now) : (doc.updated ?? doc.created ?? now));
+          touchProject(d, projectId, update ? (update.set?.['updated'] ?? now) : (doc.updated ?? doc.created ?? now));
         }
       }
       function uniqueSlugs() {
@@ -416,7 +416,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
         if (Array.isArray(commentsPatch.created)) {
           const existing = new Set(rowsOf(d.comments).map(c => c.id));
           for (const raw of commentsPatch.created) {
-            if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || existing.has(raw.id)) {
+            if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || UNSAFE_OBJECT_IDS.has(raw.id) || existing.has(raw.id)) {
               continue;
             }
             const task = tasks.get(raw.task);
@@ -438,7 +438,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
         if (isPlainObject(commentsPatch.updated)) {
           const byId = new Map(rowsOf(d.comments).map(c => [c.id, c]));
           for (const [cid, cDiff] of Object.entries(commentsPatch.updated ?? {})) {
-            if (UNSAFE_KEYS.has(cid) || !isPlainObject(cDiff)) {
+            if (UNSAFE_OBJECT_IDS.has(cid) || !isPlainObject(cDiff)) {
               continue;
             }
             const c = byId.get(cid);
@@ -451,7 +451,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
               const task = tasks.get(c.task);
               if (task) {
                 rekeyed = attachMentionedPullRequests(task, c.text) || rekeyed;
-                touchProject(d, task.project, cDiff.fields.set?.editedAt ?? now);
+                touchProject(d, task.project, cDiff.fields.set?.['editedAt'] ?? now);
               }
             }
             if (cDiff.re) {
@@ -543,7 +543,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
           /** @param {WorkspaceTask} task */
           function repairSource(task) {
             if (task.discoveredFrom !== null && task.discoveredFrom !== undefined) {
-              const ref = isPlainObject(task.discoveredFrom) && typeof task.discoveredFrom.id === 'string' ? task.discoveredFrom.id : task.discoveredFrom;
+              const ref = isPlainObject(task.discoveredFrom) && typeof task.discoveredFrom['id'] === 'string' ? task.discoveredFrom['id'] : task.discoveredFrom;
               const source = (tasks.get(ref) ?? resolveTask(d, ref))?.id ?? null;
               if (source !== task.discoveredFrom) {
                 rekeyed = true;
@@ -569,7 +569,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       function insertTasks() {
         if (Array.isArray(tasksPatch.created)) {
           for (const raw of tasksPatch.created) {
-            if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || tasks.has(raw.id)) {
+            if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || UNSAFE_OBJECT_IDS.has(raw.id) || tasks.has(raw.id)) {
               continue;
             }
             const p = projects.get(raw.project);
@@ -598,7 +598,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       function updateTasks() {
         if (isPlainObject(tasksPatch.updated)) {
           for (const [tid, tDiff] of Object.entries(tasksPatch.updated ?? {})) {
-            if (UNSAFE_KEYS.has(tid) || !isPlainObject(tDiff)) {
+            if (UNSAFE_OBJECT_IDS.has(tid) || !isPlainObject(tDiff)) {
               continue;
             }
             const t = tasks.get(tid);
@@ -619,7 +619,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
               });
             }
             if (tDiff.fields || tDiff.subtasks) {
-              touchProject(d, t.project, tDiff.fields?.set?.updated ?? now);
+              touchProject(d, t.project, tDiff.fields?.set?.['updated'] ?? now);
             }
           }
         }
@@ -642,7 +642,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
               rekeyed = true;
             },
           });
-        } else if (Array.isArray(patchItem.fields?.set?.attachments) && patch.files) {
+        } else if (Array.isArray(patchItem.fields?.set?.['attachments']) && patch.files) {
           keepConcurrentUploads(t, rowsOf(current.attachments), patch.files);
         }
       }
@@ -689,19 +689,19 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
         countKey(t.key, -1);
         const previousClaim = t.claimedBy;
         const previousPrs = t.prs;
-        const nextProjId = fields.set?.project;
+        const nextProjId = fields.set?.['project'];
         if (nextProjId !== undefined && (typeof nextProjId !== 'string' || !projects.has(nextProjId))) {
           rekeyed = true;
           const clonedFields = structuredClone(fields);
           if (isPlainObject(clonedFields.set)) {
-            delete clonedFields.set.project;
-            delete clonedFields.set.key;
+            delete clonedFields.set['project'];
+            delete clonedFields.set['key'];
           }
           applyPlainFields(t, clonedFields, { monotonicKeys: ['updated'] });
         } else {
           applyPlainFields(t, fields, { monotonicKeys: ['updated'] });
         }
-        if (fields.set?.prs !== undefined) {
+        if (fields.set?.['prs'] !== undefined) {
           const prs = mergeMentionStubs(previousPrs, t.prs);
           if (prs !== undefined && !deepEqual(prs, t.prs)) {
             t.prs = prs;
@@ -716,12 +716,12 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
 
       /** @param {WorkspaceTask} t @param {FieldPatch} fields @param {string|null|undefined} previousClaim */
       function reconcileClaim(t, fields, previousClaim) {
-        const patchedStatus = fields.set?.status;
+        const patchedStatus = fields.set?.['status'];
         if (releasesClaim(t.status) && patchedStatus !== undefined) {
           if (clearClaim(t, null, nonEmpty(previousClaim) ?? t.claimedBy)) {
             rekeyed = true;
           }
-        } else if ((patchedStatus === 'todo' || patchedStatus === 'backlog') && fields.set?.claimedBy === undefined && clearClaim(t)) {
+        } else if ((patchedStatus === 'todo' || patchedStatus === 'backlog') && fields.set?.['claimedBy'] === undefined && clearClaim(t)) {
           rekeyed = true;
         }
       }
@@ -729,9 +729,9 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       /** @param {WorkspaceTask} t @param {FieldPatch} fields */
       function reconcileDescription(t, fields) {
         const deletedFields = Array.isArray(fields.deleted) ? fields.deleted : [];
-        const descChanged = fields.set?.desc !== undefined || deletedFields.includes('desc');
-        const mdChanged = fields.set?.descMd !== undefined || deletedFields.includes('descMd');
-        if ((descChanged || mdChanged) && reconcileTaskDescription(t, descChanged && fields.set?.descMd === undefined)) {
+        const descChanged = fields.set?.['desc'] !== undefined || deletedFields.includes('desc');
+        const mdChanged = fields.set?.['descMd'] !== undefined || deletedFields.includes('descMd');
+        if ((descChanged || mdChanged) && reconcileTaskDescription(t, descChanged && fields.set?.['descMd'] === undefined)) {
           reconciled = true;
         }
       }
@@ -802,7 +802,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       function insertProjects() {
         if (Array.isArray(projectsPatch.created)) {
           for (const raw of projectsPatch.created) {
-            if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || findProject(d, raw.id)) {
+            if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || UNSAFE_OBJECT_IDS.has(raw.id) || findProject(d, raw.id)) {
               continue;
             }
             const p = structuredClone(raw);
@@ -821,7 +821,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       function updateProjects() {
         if (isPlainObject(projectsPatch.updated)) {
           for (const [pid, pDiff] of Object.entries(projectsPatch.updated ?? {})) {
-            if (UNSAFE_KEYS.has(pid)) {
+            if (UNSAFE_OBJECT_IDS.has(pid)) {
               continue;
             }
             const p = findProject(d, pid);
@@ -897,7 +897,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
             if (!isPlainObject(item)) {
               continue;
             }
-            const nextPid = upd[item.id]?.set?.project;
+            const nextPid = upd[item.id]?.set?.['project'];
             if (deletedProjIds.has(item.project ?? '') && willHaveProject(nextPid)) {
               item.project = nextPid;
             }
@@ -910,10 +910,10 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
         const updates = patch.tasks?.updated;
         if (updates && isPlainObject(updates)) {
           for (const [tid, tDiff] of Object.entries(updates)) {
-            if (UNSAFE_KEYS.has(tid) || deletedTaskIds.has(tid)) {
+            if (UNSAFE_OBJECT_IDS.has(tid) || deletedTaskIds.has(tid)) {
               continue;
             }
-            const nextPid = tDiff?.fields?.set?.project;
+            const nextPid = tDiff?.fields?.set?.['project'];
             const t = beforeTasks.get(tid);
             if (t && deletedProjIds.has(t.project) && willHaveProject(nextPid)) {
               t.project = nextPid;

@@ -5,7 +5,7 @@
 FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --ignore-scripts
 COPY index.html vite.config.js ./
 COPY public/ public/
 COPY src/ src/
@@ -18,7 +18,23 @@ ENV NODE_ENV=production PORT=4180 HOST=0.0.0.0
 COPY package.json ./
 COPY src/core/ src/core/
 COPY src/data/ src/data/
-COPY server/server.js server/api.js server/blobs.js server/store-sqlite.js server/atomic-file.js server/workspace-draft.js server/package.json server/
+COPY \
+  server/server.js \
+  server/sync-validation.js \
+  server/trust-auth.js \
+  server/http-io.js \
+  server/api.js \
+  server/api-input.js \
+  server/api-tasks.js \
+  server/api-resources.js \
+  server/store-sqlite.js \
+  server/sqlite-deltas.js \
+  server/sqlite-migrations.js \
+  server/blobs.js \
+  server/atomic-file.js \
+  server/workspace-draft.js \
+  server/package.json \
+  server/
 COPY --from=build /app/dist dist/
 RUN mkdir -p server/data && chown -R node:node /app
 USER node

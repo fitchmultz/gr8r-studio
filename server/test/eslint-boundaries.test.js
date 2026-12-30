@@ -11,38 +11,38 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 await test('eslint enforces SHARED_CORE browser-free boundary and nested server/cli zero-dep boundary', async () => {
   const cases = [
     {
-      filePath: 'src/core/domain.js',
-      code: "import { esc } from './dates.js';\nimport { seed } from '../data/seed.js';\nexport const ok = [esc, seed];\n",
+      filePath: 'src/core/domain/base.js',
+      code: "import { todayDate } from '../dates.js';\nimport { seed } from '../../data/seed.js';\nexport const ok = [todayDate, seed];\n",
       expectRestricted: false,
     },
     {
-      filePath: 'src/core/domain.js',
-      code: "import { esc } from './utils.js';\nexport const bad = esc;\n",
+      filePath: 'src/core/domain/base.js',
+      code: "import { esc } from '../utils.js';\nexport const bad = esc;\n",
       expectRestricted: true,
     },
     {
-      filePath: 'src/core/domain.js',
+      filePath: 'src/core/domain/base.js',
       code: "import fs from 'node:fs';\nexport const bad = fs;\n",
       expectRestricted: true,
     },
     {
-      filePath: 'src/core/domain.js',
+      filePath: 'src/core/domain/base.js',
       code: "import { createIcons } from 'lucide';\nexport const bad = createIcons;\n",
       expectRestricted: true,
     },
     {
-      filePath: 'src/core/domain.js',
-      code: 'export const load = () => import(`./utils.js`);\n',
+      filePath: 'src/core/domain/base.js',
+      code: 'export const load = () => import(`../utils.js`);\n',
       expectRestricted: true,
     },
     {
-      filePath: 'src/core/domain.js',
+      filePath: 'src/core/domain/base.js',
       code: "export const load = () => import('node:fs');\n",
       expectRestricted: true,
     },
     {
-      filePath: 'src/core/domain.js',
-      code: "export const load = () => import('./dates.js');\n",
+      filePath: 'src/core/domain/base.js',
+      code: "export const load = () => import('../dates.js');\n",
       expectRestricted: false,
     },
     {
@@ -88,7 +88,7 @@ await test('eslint enforces SHARED_CORE browser-free boundary and nested server/
     },
     {
       filePath: 'server/nested/helper.js',
-      code: "import fs from 'node:fs';\nimport { createDefaultState } from '../../src/core/domain.js';\nexport const ok = [fs, createDefaultState];\n",
+      code: "import fs from 'node:fs';\nimport { createDefaultState } from '../../src/core/domain/base.js';\nexport const ok = [fs, createDefaultState];\n",
       expectRestricted: false,
     },
     {

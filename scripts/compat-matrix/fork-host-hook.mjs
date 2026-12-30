@@ -26,8 +26,8 @@ function registerPackageManifest(manifestPath, cohort, cohortRoots, scope) {
   const realManifest = realpathSync(manifestPath);
   /** @type {unknown} */
   const parsed = JSON.parse(readFileSync(realManifest, 'utf8'));
-  if (isRecord(parsed) && typeof parsed.name === 'string' && parsed.name.startsWith(scope)) {
-    cohort.set(parsed.name, pathToFileURL(realManifest).href);
+  if (isRecord(parsed) && typeof parsed['name'] === 'string' && parsed['name'].startsWith(scope)) {
+    cohort.set(parsed['name'], pathToFileURL(realManifest).href);
     cohortRoots.add(dirname(realManifest));
   }
 }
@@ -77,7 +77,7 @@ function isParentInsideCohort(parentURL, roots) {
 }
 
 // PI_PACKAGE_DIR can change inside a child process. Keep the preloaded host cohort pinned.
-const rawHostDir = process.env.PI_FORK_DIR ?? process.env.COMPAT_HOST_ROOT;
+const rawHostDir = process.env['PI_FORK_DIR'] ?? process.env['COMPAT_HOST_ROOT'];
 assert.ok(rawHostDir !== undefined && rawHostDir !== '', 'PI_FORK_DIR or COMPAT_HOST_ROOT must select a built Pi package');
 const hostDir = realpathSync(rawHostDir);
 
