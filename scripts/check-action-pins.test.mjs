@@ -39,6 +39,14 @@ await describe('check-action-pins YAML AST validation', async () => {
     assert.equal(resolveYamlNode(parseDocument(''), head), scalar);
   });
 
+  await it('rejects a recursive container mapping at the image alias line', () => {
+    const workflow = 'jobs:\n  test:\n    container: &loop\n      image: *loop\n';
+    /** @type {string[]} */
+    const errors = [];
+    checkWorkflowContent(workflow, '.github/workflows/test.yml', LOCK, errors);
+    assert.deepEqual(errors, ['.github/workflows/test.yml:4: container image mapping must contain a pinned string "image".']);
+  });
+
   await it('accepts pinned step uses, job-level reusable workflow uses, container, and services digests', () => {
     const workflow = `
 name: CI

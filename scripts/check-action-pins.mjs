@@ -145,17 +145,27 @@ function validateImageDigest(imageSpec, location, kind, lock, errors) {
  * @returns {unknown}
  */
 export function resolveYamlNode(doc, node) {
-  /** @type {Set<import('yaml').Alias>} */
-  const visited = new Set();
-  let current = node;
-  while (isAlias(current)) {
-    if (visited.has(current)) {
+  if (!isAlias(node)) {
+    return node;
+  }
+
+  let alias = node;
+  /** @type {Set<import('yaml').Alias> | undefined} */
+  let visited;
+  for (;;) {
+    /** @type {unknown} */
+    const target = alias.resolve(doc);
+    if (!isAlias(target)) {
+      return target;
+    }
+
+    visited ??= new Set();
+    visited.add(alias);
+    if (visited.has(target)) {
       return;
     }
-    visited.add(current);
-    current = current.resolve(doc);
+    alias = target;
   }
-  return current;
 }
 
 /**
