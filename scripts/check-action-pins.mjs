@@ -144,12 +144,28 @@ function validateImageDigest(imageSpec, location, kind, lock, errors) {
  * @param {unknown} node
  * @returns {unknown}
  */
-function resolveYamlNode(doc, node) {
-  let current = node;
-  for (let depth = 0; depth < 16 && isAlias(current); depth += 1) {
-    current = current.resolve(doc);
+export function resolveYamlNode(doc, node) {
+  if (!isAlias(node)) {
+    return node;
   }
-  return current;
+
+  let alias = node;
+  /** @type {Set<import('yaml').Alias> | undefined} */
+  let visited;
+  for (;;) {
+    /** @type {unknown} */
+    const target = alias.resolve(doc);
+    if (!isAlias(target)) {
+      return target;
+    }
+
+    visited ??= new Set();
+    visited.add(alias);
+    if (visited.has(target)) {
+      return;
+    }
+    alias = target;
+  }
 }
 
 /**

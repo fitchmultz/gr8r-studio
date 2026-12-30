@@ -52,7 +52,7 @@
     "format": "prettier --ignore-path .prettierignore.fork --write . && oxfmt --write .",
     "format:check": "prettier --ignore-path .prettierignore.fork --check . && oxfmt --check .",
     "typecheck": "tsc -p tsconfig.fork-types.json --noEmit && tsc -p tsconfig.fork-node.json --noEmit && tsc -p tsconfig.fork-browser.json --noEmit && tsc -p tsconfig.fork-browser-tests.json --noEmit && tsc -p roam/tsconfig.json --noEmit",
-    "test": "node --test 'server/test/*.test.js'",
+    "test": "node --test 'server/test/*.test.js' 'scripts/*.test.mjs'",
     "test:roam": "node --import @earendil-works/pi-roam/v1/testing/register --test server/test/roam-*.test.tsx"
   },
   "engines": {

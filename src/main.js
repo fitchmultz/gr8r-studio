@@ -141,7 +141,7 @@ document.addEventListener('click', e => {
 });
 
 // Dev-only handle for debugging and screenshot tooling; stripped from production builds.
-if (import.meta.env?.DEV === true) {
+if (import.meta.env.DEV) {
   window.__gr8r = {
     S,
     D,
