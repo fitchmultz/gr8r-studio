@@ -319,32 +319,17 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
   if (response.body === null) {
     return '';
   }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
   let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      total += value.byteLength;
+  const limiter = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      total += chunk.byteLength;
       if (total > maxBytes) {
-        await reader.cancel();
         throw new ProxyResponseTooLargeError();
       }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(combined);
+      controller.enqueue(chunk);
+    },
+  });
+  return new Response(response.body.pipeThrough(limiter)).text();
 }
 
 export default defineFacet((host, facet) => {
