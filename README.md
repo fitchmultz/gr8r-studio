@@ -52,6 +52,6 @@ You can also ask Pi: “Use Gr8r to list tasks that are unblocked and unclaimed.
 
 ## Working on Gr8r Studio
 
-See the [architecture guide](docs/architecture.md) for how the browser, server, and Pi runtimes share changes. AI agents exploring or editing the repo should start with [AGENTS.md](AGENTS.md). Run `npm test` for Node unit/API/CLI/extension/Roam-settings tests (`server/test/*.test.js`, including `roam-settings.test.js` and `roam-ui.test.js`), `npm run test:roam` for Roam browser UI tests (`server/test/roam-card.test.tsx` and `server/test/roam-settings.test.tsx`), and `node scripts/verify-6cell-matrix.mjs` (when the 6 provisioned Pi 1.12.0 hosts are available locally) to verify across Official and Fitch Pi coding-agent, Durable, and Roam hosts.
+See the [architecture guide](docs/architecture.md) for how the browser, server, and Pi runtimes share changes. AI agents exploring or editing the repo should start with [AGENTS.md](AGENTS.md). Run `npm test` for Node unit/API/CLI/extension/Roam-settings tests (`server/test/*.test.js`) and tooling tests (`scripts/*.test.mjs`), `npm run test:roam` for Roam browser UI tests (`server/test/roam-card.test.tsx` and `server/test/roam-settings.test.tsx`), and `node scripts/verify-6cell-matrix.mjs` (when the 6 provisioned Pi 1.12.0 hosts are available locally) to verify across Official and Fitch Pi coding-agent, Durable, and Roam hosts.
 
 We test on macOS, Linux and Android (Termux). Windows support for the Pi extension and skill is best effort. Issues and pull requests for Windows bugs are welcome.

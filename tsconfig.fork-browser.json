@@ -7,7 +7,7 @@
     "target": "ESNext",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "types": [],
+    "types": ["vite/client"],
     "skipLibCheck": false,
     "lib": ["ES2025", "ESNext.Disposable", "DOM", "DOM.Iterable"]
   },
@@ -39,7 +39,7 @@
     "src/ui/execution.js",
     "src/ui/helpers.js",
     "src/views/docs.js",
-    "types/css-modules.d.ts"
+    "types/vite-env.d.ts"
   ],
   "exclude": ["dist", "node_modules"]
 }

@@ -144,9 +144,15 @@ function validateImageDigest(imageSpec, location, kind, lock, errors) {
  * @param {unknown} node
  * @returns {unknown}
  */
-function resolveYamlNode(doc, node) {
+export function resolveYamlNode(doc, node) {
+  /** @type {Set<import('yaml').Alias>} */
+  const visited = new Set();
   let current = node;
-  for (let depth = 0; depth < 16 && isAlias(current); depth += 1) {
+  while (isAlias(current)) {
+    if (visited.has(current)) {
+      return;
+    }
+    visited.add(current);
     current = current.resolve(doc);
   }
   return current;

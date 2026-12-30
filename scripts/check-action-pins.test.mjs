@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { checkDockerfileContent, checkWorkflowContent } from '../../scripts/check-action-pins.mjs';
+import { Alias, Scalar, parseDocument } from 'yaml';
+import { checkDockerfileContent, checkWorkflowContent, resolveYamlNode } from './check-action-pins.mjs';
 
 const CHECKOUT_SHA = '3d3c42e5aac5ba805825da76410c181273ba90b1';
 const REUSABLE_SHA = '0123456789abcdef0123456789abcdef01234567';
@@ -19,6 +20,25 @@ const LOCK = {
 };
 
 await describe('check-action-pins YAML AST validation', async () => {
+  // YAML syntax cannot anchor an alias, so exercise alias-to-alias edges directly.
+  await it('stops when an alias resolves back to itself', t => {
+    const alias = new Alias('cycle');
+    const resolve = t.mock.method(alias, 'resolve', () => alias);
+    assert.equal(resolveYamlNode(parseDocument(''), alias), undefined);
+    assert.equal(resolve.mock.callCount(), 1);
+  });
+
+  await it('resolves a 20-hop alias chain to the original node', () => {
+    const scalar = new Scalar(`actions/checkout@${CHECKOUT_SHA}`);
+    /** @type {Alias | Scalar<string>} */
+    let head = scalar;
+    for (let hop = 0; hop < 20; hop += 1) {
+      const target = head;
+      head = Object.assign(new Alias('link'), { resolve: () => target });
+    }
+    assert.equal(resolveYamlNode(parseDocument(''), head), scalar);
+  });
+
   await it('accepts pinned step uses, job-level reusable workflow uses, container, and services digests', () => {
     const workflow = `
 name: CI
@@ -104,9 +124,10 @@ jobs:
     /** @type {string[]} */
     const aliasErrors = [];
     checkWorkflowContent('jobs:\n  bad-job: *missing\n  bad-step:\n    steps:\n      - *missing\n', '.github/workflows/alias.yml', LOCK, aliasErrors);
-    assert.equal(aliasErrors.length, 2);
-    assert.match(aliasErrors[0] ?? '', /job entry must be a YAML mapping/u);
-    assert.match(aliasErrors[1] ?? '', /step entry must be a YAML mapping/u);
+    assert.deepEqual(aliasErrors, [
+      '.github/workflows/alias.yml:2: job entry must be a YAML mapping.',
+      '.github/workflows/alias.yml:5: step entry must be a YAML mapping.',
+    ]);
 
     /** @type {string[]} */
     const dockerErrors = [];

@@ -1,9 +1,7 @@
 import { isWireRecord, readJson } from './wire.js';
 
-/** @import { ViteImportMetaEnv } from '../../../types/vite-env.js' */
 export const TOKEN_KEY = 'gr8r.token';
-/** @type {ViteImportMetaEnv['VITE_SYNC_URL'] & string} */
-export const workspaceApi = import.meta.env?.VITE_SYNC_URL ?? '';
+export const workspaceApi = import.meta.env.VITE_SYNC_URL ?? '';
 
 /**
  * @typedef {(typeof import('../../overlays/modals.js'))['openModal']} OpenModal

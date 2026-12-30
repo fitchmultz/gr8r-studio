@@ -3,13 +3,14 @@
   "compilerOptions": {
     "module": "nodenext",
     "moduleResolution": "nodenext",
-    "types": ["node"]
+    "types": ["node", "vite/client"]
   },
   "include": [
     "server/test/inbox-pages.test.js",
     "server/test/server-sqlite-sync.test.js",
     "server/test/store-deltas.test.js",
     "server/test/sync.test.js",
-    "server/test/ui-mission-control.test.js"
+    "server/test/ui-mission-control.test.js",
+    "types/vite-env.d.ts"
   ]
 }
