@@ -94,12 +94,19 @@ jobs:
     assert.match(errors[2] ?? '', /service image "postgres:16" must be pinned/u);
   });
 
-  await it('fails closed on malformed YAML and validates Dockerfile FROM digests', () => {
+  await it('fails closed on malformed YAML, unresolved aliases, and validates Dockerfile FROM digests', () => {
     /** @type {string[]} */
     const yamlErrors = [];
     checkWorkflowContent('jobs:\n  test: [unclosed', '.github/workflows/bad.yml', LOCK, yamlErrors);
     assert.ok(yamlErrors.length > 0);
     assert.match(yamlErrors[0] ?? '', /YAML parse error/u);
+
+    /** @type {string[]} */
+    const aliasErrors = [];
+    checkWorkflowContent('jobs:\n  bad-job: *missing\n  bad-step:\n    steps:\n      - *missing\n', '.github/workflows/alias.yml', LOCK, aliasErrors);
+    assert.equal(aliasErrors.length, 2);
+    assert.match(aliasErrors[0] ?? '', /job entry must be a YAML mapping/u);
+    assert.match(aliasErrors[1] ?? '', /step entry must be a YAML mapping/u);
 
     /** @type {string[]} */
     const dockerErrors = [];

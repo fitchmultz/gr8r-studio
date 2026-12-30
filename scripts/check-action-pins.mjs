@@ -256,6 +256,7 @@ function checkJobSteps(doc, rawSteps, relPath, lineCounter, lock, errors) {
   for (const rawStep of steps.items) {
     const step = resolveYamlNode(doc, rawStep);
     if (!isMap(step)) {
+      errors.push(`${relPath}:${String(lineOfNode(lineCounter, rawStep))}: step entry must be a YAML mapping.`);
       continue;
     }
     const stepUses = step.get('uses', true);
@@ -330,9 +331,11 @@ export function checkWorkflowContent(content, relPath, lock, errors) {
 
   for (const jobPair of jobs.items) {
     const jobMap = resolveYamlNode(doc, jobPair.value);
-    if (isMap(jobMap)) {
-      checkJobMap(doc, jobMap, relPath, lineCounter, lock, errors);
+    if (!isMap(jobMap)) {
+      errors.push(`${relPath}:${String(lineOfNode(lineCounter, jobPair.value ?? jobPair.key))}: job entry must be a YAML mapping.`);
+      continue;
     }
+    checkJobMap(doc, jobMap, relPath, lineCounter, lock, errors);
   }
 }
 
@@ -444,6 +447,6 @@ function main() {
   return 0;
 }
 
-if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   process.exitCode = main();
 }
