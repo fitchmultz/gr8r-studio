@@ -1,4 +1,4 @@
-import { isWireRecord, readJson } from './wire.js';
+import { discardResponse, isWireRecord, readJson } from './wire.js';
 
 export const TOKEN_KEY = 'gr8r.token';
 export const workspaceApi = import.meta.env.VITE_SYNC_URL ?? '';
@@ -79,17 +79,16 @@ export function createSyncAuth(base) {
     if (candidate.length === 0) {
       return 'Enter your workspace access token.';
     }
-    if (binding.signal.aborted) {
-      return 'Sync is no longer running.';
-    }
-    state.lastAttempt = candidate;
     try {
+      binding.signal.throwIfAborted();
+      state.lastAttempt = candidate;
       const r = await fetch(`${base}/auth`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ token: candidate }),
         signal: binding.signal,
       });
+      await discardResponse(r);
       binding.signal.throwIfAborted();
       if (!r.ok) {
         return 'Access token rejected by server.';
@@ -104,7 +103,7 @@ export function createSyncAuth(base) {
       binding.onConnected();
       return true;
     } catch {
-      return 'Could not reach server to verify token.';
+      return binding.signal.aborted ? 'Sync is no longer running.' : 'Could not reach server to verify token.';
     }
   }
 
@@ -180,6 +179,8 @@ export function createSyncAuth(base) {
     const sent = state.token;
     const response = await fetch(`${base}/config`, { headers: sent.length > 0 ? { authorization: `Bearer ${sent}` } : {}, signal });
     if (!response.ok) {
+      await discardResponse(response);
+      signal.throwIfAborted();
       throw new Error('Cannot connect to the workspace.');
     }
     const body = await readJson(response, 'The workspace returned an invalid config response.');
@@ -280,22 +281,27 @@ export function createSyncAuth(base) {
     }
     signal?.throwIfAborted();
     const sent = state.token;
-    const response = await fetch(`${base}${path}`, authedOptions(options));
-    signal?.throwIfAborted();
-    if (response.status !== 401) {
-      return response;
-    }
-    state.verified = false;
-    const replacement = state.token !== sent ? state.token : await bootstrap(signal);
-    if (replacement.length > 0) {
+    const url = `${base}${path}`;
+    let response = await fetch(url, authedOptions(options));
+    try {
       signal?.throwIfAborted();
-      await response.body?.cancel();
-      return await fetch(`${base}${path}`, authedOptions(options));
+      if (response.status === 401) {
+        state.verified = false;
+        const replacement = state.token !== sent ? state.token : await bootstrap(signal);
+        if (replacement.length > 0) {
+          await discardResponse(response);
+          signal?.throwIfAborted();
+          response = await fetch(url, authedOptions(options));
+        } else if (state.awaitingToken) {
+          await requestToken(fromUserSave);
+        }
+        signal?.throwIfAborted();
+      }
+      return response;
+    } catch (error) {
+      await discardResponse(response);
+      throw error;
     }
-    if (state.awaitingToken) {
-      await requestToken(fromUserSave);
-    }
-    return response;
   }
 
   return {

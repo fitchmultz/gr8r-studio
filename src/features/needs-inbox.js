@@ -2,7 +2,7 @@ import { D, S, getRev, proj, task } from '../core/store.js';
 import { canSeeProject, visibleProjectsOf } from '../core/domain/lookups.js';
 import { readAllInboxPages } from '../core/inbox-pages.js';
 import { activeSyncSignal } from '../core/sync/engine.js';
-import { isCount, isFeedRow, isWireRecord, readJson } from '../core/sync/wire.js';
+import { discardResponse, isCount, isFeedRow, isWireRecord, readJson } from '../core/sync/wire.js';
 import { requestWorkspace, workspaceApi } from './workspace-api.js';
 import { createNeedsInboxController, resolveActiveFilter } from './mission-control.js';
 
@@ -14,10 +14,14 @@ import { createNeedsInboxController, resolveActiveFilter } from './mission-contr
 
 /**
  * @param {unknown} value
- * @returns {value is WorkspaceNotif}
+ * @returns {WorkspaceNotif}
  */
-function isNotif(value) {
-  return isFeedRow(value) && value.at !== null;
+function parseNotif(value) {
+  if (!isFeedRow(value)) {
+    throw new Error('Invalid inbox page response.');
+  }
+  const { at, ...row } = value;
+  return at === null || at === undefined ? row : { ...row, at };
 }
 
 /**
@@ -29,10 +33,10 @@ function parseInboxPage(value) {
     throw new Error('Invalid inbox page response.');
   }
   const { rev, total, notifications, inboxRev } = value;
-  if (!isCount(rev) || !isCount(total) || (inboxRev !== undefined && !isCount(inboxRev)) || !Array.isArray(notifications) || !notifications.every(isNotif)) {
+  if (!isCount(rev) || !isCount(total) || (inboxRev !== undefined && !isCount(inboxRev)) || !Array.isArray(notifications)) {
     throw new Error('Invalid inbox page response.');
   }
-  return { rev, total, notifications, ...(inboxRev === undefined ? {} : { inboxRev }) };
+  return { rev, total, notifications: notifications.map(parseNotif), ...(inboxRev === undefined ? {} : { inboxRev }) };
 }
 
 /** @type {(() => void) | null} */
@@ -52,6 +56,7 @@ const controller = createNeedsInboxController({
     const page = await readAllInboxPages(async offset => {
       const r = await requestWorkspace(`/inbox?type=blocker,mention&unread=true&offset=${offset}`, signal ? { signal } : {});
       if (!r.ok) {
+        await discardResponse(r);
         throw new Error('Cannot load older inbox items.');
       }
       const body = await readJson(r, 'Invalid inbox page response.');
@@ -67,6 +72,7 @@ const controller = createNeedsInboxController({
       body: JSON.stringify({ read: true }),
       ...(signal ? { signal } : {}),
     });
+    await discardResponse(r);
     if (!r.ok) {
       throw new Error('Could not dismiss this inbox item.');
     }

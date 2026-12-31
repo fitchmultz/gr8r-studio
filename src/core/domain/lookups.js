@@ -91,7 +91,7 @@ export function ensureLabels(data) {
   return Array.isArray(data.labels) ? data.labels : Array.from(LABELS, l => ({ ...l }));
 }
 
-/** @param {WorkspaceData} data */
+/** @param {Partial<WorkspaceData>} data */
 export function mutableTeams(data) {
   if (!Array.isArray(data.teams)) {
     data.teams = Array.from(TEAMS_SEED, t => ({ ...t }));
@@ -214,9 +214,6 @@ export function updateLabel(data, ref, patch = {}) {
 
 /** @template Filter @param {Filter[]} filters @param {string} field @param {Set<string>} validIds */
 function scrubFiltersInList(filters, field, validIds) {
-  if (!Array.isArray(filters)) {
-    return { filters, changed: false };
-  }
   let changed = false;
   const out = [];
   for (const f of filters) {
@@ -258,7 +255,7 @@ export function deleteLabel(data, ref, opts = {}) {
   data.labels = mutableLabels(data).filter(l => l.id !== lbl.id);
   const validIds = new Set(data.labels.map(l => l.id));
   for (const t of rowsOf(data.tasks)) {
-    if (Array.isArray(t.labels) && t.labels.includes(lbl.id)) {
+    if (rowsOf(t.labels).includes(lbl.id)) {
       t.labels = t.labels.filter(id => id !== lbl.id);
     }
   }
@@ -433,7 +430,7 @@ export function resolveSubtask(task, ref) {
     return null;
   }
   const s = ref.trim();
-  return task.subtasks.find(x => x.id === s) || null;
+  return rowsOf(task.subtasks).find(x => x.id === s) || null;
 }
 
 /** @param {WorkspaceTask} task @param {string | Subtask} ref */

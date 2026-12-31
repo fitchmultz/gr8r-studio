@@ -82,6 +82,7 @@ let stopSync = null;
     document.body.appendChild(l);
   }
   S.ui.loading = cold;
+  stopSync = initSync();
   const parsed = applyHashRoute({ initial: true });
   if (parsed.unresolved !== true) {
     syncHashToState(true);
@@ -91,8 +92,9 @@ let stopSync = null;
   });
   render();
   flushImportNotice();
-  stopSync = initSync();
 })().catch((/** @type {unknown} */ err) => {
+  stopSync?.();
+  stopSync = null;
   console.error('Failed to initialize Gr8r Studio:', err);
   S.ui.loading = false;
   S.ui.syncError = err instanceof Error ? err.message : String(err);

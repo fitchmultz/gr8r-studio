@@ -1,6 +1,6 @@
 import { PRIOS, PSTAT, STATUSES } from '../src/core/constants.js';
 import { deleteNotif, formatNotifForApi, markAllNotifsRead, pushNotif, queryInbox, setNotifRead } from '../src/core/domain/activity.js';
-import { DomainError, isPlainObject } from '../src/core/domain/base.js';
+import { rowsOf, DomainError, isPlainObject } from '../src/core/domain/base.js';
 import { isWorkspacePatchEmpty } from '../src/core/domain/diff.js';
 import {
   attachFileRecord,
@@ -44,10 +44,12 @@ import {
   parseNonNegRev,
   positiveInt,
   readTz,
+  requireAttachableBlob,
   resolveActor,
 } from './api-input.js';
-import { blobRefCounts, normalizeBlobRef, sanitizeStateBlobs } from './blobs.js';
+import { blobRefCounts, sanitizeStateBlobs } from './blobs.js';
 import { FEED_PAGE_SIZE, MAX_FEED_PAGE_SIZE, compareFeedRows, liteState } from './sqlite-deltas.js';
+import { isValidWorkspacePatch } from './sync-validation.js';
 import { editWorkspace } from './workspace-draft.js';
 
 /**
@@ -90,6 +92,9 @@ async function handleWorkspacePatch(ctx) {
     return;
   }
   const baseRev = body['baseRev'] !== undefined ? parseNonNegRev(body['baseRev'], 'baseRev') : cur.rev;
+  if (!isValidWorkspacePatch(patchObj)) {
+    throw new DomainError('invalid workspace patch', 400);
+  }
   if (isWorkspacePatchEmpty(patchObj)) {
     const merged = baseRev !== cur.rev;
     ctx.replyUnchanged(200, { rev: cur.rev, merged, ...(merged ? { state: cur.state } : {}) });
@@ -212,7 +217,7 @@ export function handleActivity(ctx) {
     const agent = ctx.url.searchParams.get('agent');
     const pid = projFilter !== null && projFilter !== '' ? requireProject(d, projFilter).id : null;
     const tid = taskFilter !== null && taskFilter !== '' ? requireTask(d, taskFilter).id : null;
-    const allMatched = [...(Array.isArray(d.activity) ? d.activity : [])]
+    const allMatched = [...rowsOf(d.activity)]
       .sort(compareFeedRows)
       .filter(a => (pid === null || a.project === pid) && (tid === null || a.task === tid) && (agent === null || agent === '' || a.agent === agent));
     return { rev, total: allMatched.length, activity: allMatched.slice(offset, offset + limit).map(a => enrichActivity(d, a)) };
@@ -343,16 +348,7 @@ export async function handleFiles(ctx, segments) {
   }
   if (segments.length === 1 && ctx.method === 'POST') {
     return ctx.replyMutate(201, (data, body) => {
-      const rawBlobId = body['blobId'];
-      if (rawBlobId !== undefined && rawBlobId !== null && rawBlobId !== '') {
-        const bid = normalizeBlobRef(rawBlobId);
-        if (bid === 'invalid') {
-          throw new DomainError('Invalid blobId: expected 64-char sha256 hex', 400);
-        }
-        if (bid !== null && ctx.hasAttachableBlob && !ctx.hasAttachableBlob(bid)) {
-          throw new DomainError('Blob not found on server; upload via POST /api/blobs first', 409);
-        }
-      }
+      requireAttachableBlob(body['blobId'], ctx.hasAttachableBlob);
       const rec = attachFileRecord(data, body, actorOpts(data, body, ctx.req));
       const t = typeof rec.task === 'string' && rec.task !== '' ? findTask(data, rec.task) : null;
       return { file: formatFileForApi(data, rec), task: t ? formatTaskForApi(data, t) : null };
@@ -404,7 +400,7 @@ export async function handleDocs(ctx, segments) {
     return ctx.replyGet(({ rev, state }) => {
       const d = state.data;
       const projParam = ctx.url.searchParams.get('project');
-      const docs = Array.isArray(d.docs) ? d.docs : [];
+      const docs = rowsOf(d.docs);
       const list =
         projParam !== null && projParam !== ''
           ? docsOfProject(d, requireProject(d, projParam).id)

@@ -1,4 +1,4 @@
-import { DomainError, MAX_SUMMARY_CHARS, UNSAFE_OBJECT_IDS, isPlainObject } from '../src/core/domain/base.js';
+import { rowsOf, DomainError, MAX_SUMMARY_CHARS, UNSAFE_OBJECT_IDS, isPlainObject } from '../src/core/domain/base.js';
 
 /**
  * @import { FeedDeltaPayload, WorkspaceDelta, WorkspaceNotif, WorkspaceState } from '../types/fork-domain.js';
@@ -203,8 +203,8 @@ export function liteState(state) {
   if (!state) {
     return null;
   }
-  const activity = Array.isArray(state.data.activity) ? state.data.activity : [];
-  const notifs = Array.isArray(state.data.notifs) ? state.data.notifs : [];
+  const activity = rowsOf(state.data.activity);
+  const notifs = rowsOf(state.data.notifs);
   return {
     ...state,
     data: {
@@ -373,8 +373,8 @@ export function withoutFeedCounters(state) {
 
 /** @param {WorkspaceState} state @param {WorkspaceState | null} previousState @returns {WorkspaceState} */
 export function clampNotifSnippets(state, previousState) {
-  const notifs = state.data.notifs;
-  if (!Array.isArray(notifs) || notifs === previousState?.data.notifs) {
+  const notifs = rowsOf(state.data.notifs);
+  if (notifs === previousState?.data.notifs) {
     return state;
   }
   /** @type {WorkspaceNotif[] | null} */

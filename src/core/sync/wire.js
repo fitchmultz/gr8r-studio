@@ -333,6 +333,12 @@ export async function readJson(response, message) {
   }
 }
 
+/** @param {Response | null | undefined} response @returns {Promise<void>} */
+export async function discardResponse(response) {
+  // An aborted or errored stream has already stopped; keep the original outcome.
+  await response?.body?.cancel().catch(() => undefined);
+}
+
 /** @param {Response} response @param {boolean} [isWrite] @returns {Promise<SyncResponse>} */
 export async function decodeSyncResponse(response, isWrite = false) {
   const { ok, status } = response;

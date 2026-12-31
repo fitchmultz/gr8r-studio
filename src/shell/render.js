@@ -120,7 +120,7 @@ export function syncHashToState(replace = false) {
 
 /** @returns {boolean} */
 export function dismissDrawerInHistory() {
-  return dismissDrawer(S.ui, D());
+  return dismissDrawer(S.ui, D(), defaultTab());
 }
 
 /** @returns {void} */
@@ -183,7 +183,7 @@ export function go(route, params = {}, opt = {}) {
     S.ui.history.push({ route: S.ui.route, params: S.ui.params });
   }
   const same = S.ui.route === route && JSON.stringify(S.ui.params) === JSON.stringify(nextParams);
-  navigatePageRoute(S.ui, D(), route, nextParams, { mobile: matchMedia('(max-width: 640px)').matches, changed: !same });
+  navigatePageRoute(S.ui, D(), route, nextParams, { mobile: matchMedia('(max-width: 640px)').matches, changed: !same, defaultTab: defaultTab() });
   S.ui['pendingHash'] = false;
   S.ui.mnav = false;
   S.ui.sel.clear();

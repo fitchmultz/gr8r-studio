@@ -8,13 +8,10 @@
     "target": "ESNext",
     "module": "nodenext",
     "moduleResolution": "nodenext",
-    "types": ["node"],
-    "skipLibCheck": true
+    "types": ["node"]
   },
   "include": [
     "cli/**/*.js",
-    "eslint.config.js",
-    "extensions/**/*.js",
     "scripts/**/*.mjs",
     "server/**/*.js",
     "src/core/dates.js",
@@ -26,7 +23,12 @@
   "exclude": [
     "dist",
     "node_modules",
+    "scripts/browser-lab.mjs",
+    "scripts/compat-matrix/**/*.mjs",
+    "server/test/durable-compat.test.js",
+    "server/test/extension-*.js",
     "server/test/inbox-pages.test.js",
+    "server/test/roam-*.js",
     "server/test/server-sqlite-sync.test.js",
     "server/test/store-deltas.test.js",
     "server/test/sync.test.js",

@@ -78,7 +78,7 @@ export function pushNotif(data, fields = {}, opts = {}) {
   const by = fields.by !== undefined ? validMemberId(data, fields.by) : null;
   const taskObj = resolveNotificationTask();
   const projId = resolveNotificationProject();
-  data.notifs = Array.isArray(data.notifs) ? data.notifs : [];
+  data.notifs = rowsOf(data.notifs);
   const n = buildNotification();
   function buildNotification() {
     return {
@@ -137,7 +137,7 @@ export function formatNotifForApi(data, n) {
 
 /** @param {WorkspaceData} data @param {QueryFilters} filters */
 export function queryInbox(data, filters = {}) {
-  let list = Array.isArray(data.notifs) ? data.notifs.slice() : [];
+  let list = rowsOf(data.notifs).slice();
   const hasProject = Boolean(filters.project);
   if (hasProject) {
     const p = requireProject(data, filters.project);
@@ -297,6 +297,7 @@ export function logActivity(data, verb, task = null, extra = '', opts = {}) {
     at: now,
     extra,
   };
+  data.activity = rowsOf(data.activity);
   data.activity.unshift(entry);
   if (task) {
     touchTask(data, task, now);

@@ -5,6 +5,9 @@
       "path": "./tsconfig.fork-node.json"
     },
     {
+      "path": "./tsconfig.fork-node-hosts.json"
+    },
+    {
       "path": "./tsconfig.fork-browser.json"
     },
     {

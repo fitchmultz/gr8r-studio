@@ -209,8 +209,9 @@ function buildProjectHash(params, data, docSel, defaultTab = 'board') {
   }
   const p = data ? resolveProject(data, paramId) : null;
   const projRef = p ? p.key.toLowerCase() : paramId;
+  const fallbackTab = defaultTab.length > 0 ? defaultTab : 'board';
   const rawTab = readNonEmptyString(params?.['tab']);
-  const tab = rawTab.length > 0 ? rawTab : 'board';
+  const tab = rawTab.length > 0 ? rawTab : fallbackTab;
   if (tab === 'docs') {
     return buildProjectDocsHash(projRef, p ? p.id : paramId, params, data, docSel);
   }
@@ -218,7 +219,7 @@ function buildProjectHash(params, data, docSel, defaultTab = 'board') {
   if (tab === 'files' && rawFile.length > 0) {
     return `#/project/${safeSeg(projRef)}/files/${safeSeg(rawFile)}`;
   }
-  return tab === defaultTab ? `#/project/${safeSeg(projRef)}` : `#/project/${safeSeg(projRef)}/${safeSeg(tab)}`;
+  return tab === fallbackTab ? `#/project/${safeSeg(projRef)}` : `#/project/${safeSeg(projRef)}/${safeSeg(tab)}`;
 }
 
 /**
@@ -388,15 +389,16 @@ function readHistoryMeta(state) {
  * @param {string} route
  * @param {Record<string, unknown>} params
  * @param {WorkspaceData} data
+ * @param {string} [defaultTab]
  * @returns {boolean}
  */
-function hasUnderlyingPageChanged(hist, route, params, data) {
+function hasUnderlyingPageChanged(hist, route, params, data, defaultTab = 'board') {
   const { underlyingRoute, underlyingParams } = readHistoryMeta(hist.state);
   // Compare explicit route params: the live document selection may already have changed.
   return (
     typeof underlyingRoute === 'string' &&
     isValidUnderlyingRoute(underlyingRoute, underlyingParams) &&
-    buildRouteHash(route, params, null, data) !== buildRouteHash(underlyingRoute, underlyingParams, null, data)
+    buildRouteHash(route, params, null, data, null, defaultTab) !== buildRouteHash(underlyingRoute, underlyingParams, null, data, null, defaultTab)
   );
 }
 
@@ -462,7 +464,7 @@ export function syncRouteHistory(ui, data, { replace = false, pageChanged = fals
   const hasDrawer = typeof drawer === 'string' && drawer.length > 0;
   const nextHash = buildRouteHash(route, params, hasDrawer ? drawer : null, data, docSel, defaultTab);
   let depth = hasDrawer && typeof ui.drawerHistoryDepth === 'number' ? ui.drawerHistoryDepth : 0;
-  const nextPageChanged = pageChanged || (depth > 0 && hasUnderlyingPageChanged(hist, route, params, data));
+  const nextPageChanged = pageChanged || (depth > 0 && hasUnderlyingPageChanged(hist, route, params, data, defaultTab));
   let nextReplace = replace;
 
   if (hasDrawer && maybeSeedPageEntry(hist, ui, data, nextPageChanged, depth, nextReplace, defaultTab)) {
@@ -485,23 +487,24 @@ export const shouldReplayShellTransition = fx => Boolean(fx['route']) || Boolean
  * @param {WorkspaceData} data
  * @param {string} route
  * @param {Record<string, unknown>} params
- * @param {{ mobile: boolean; changed: boolean }} options
+ * @param {{ mobile: boolean; changed: boolean; defaultTab?: string }} options
  */
-export function navigatePageRoute(ui, data, route, params, { mobile, changed }) {
+export function navigatePageRoute(ui, data, route, params, { mobile, changed, defaultTab = 'board' }) {
   ui.route = route;
   ui.params = params;
   if (typeof ui.drawer === 'string' && ui.drawer.length > 0 && (mobile || !findTask(data, ui.drawer))) {
     clearDrawer(ui);
   }
-  syncRouteHistory(ui, data, { pageChanged: changed });
+  syncRouteHistory(ui, data, { pageChanged: changed, defaultTab });
 }
 
 /**
  * @param {RouterUiState} ui
  * @param {WorkspaceData} data
+ * @param {string} [defaultTab]
  * @returns {boolean}
  */
-export function dismissDrawerInHistory(ui, data) {
+export function dismissDrawerInHistory(ui, data, defaultTab = 'board') {
   const depth = typeof ui.drawerHistoryDepth === 'number' ? ui.drawerHistoryDepth : 0;
   clearDrawer(ui);
   const hist = readHistoryFrom(globalThis);
@@ -509,7 +512,7 @@ export function dismissDrawerInHistory(ui, data) {
     hist.go(-depth);
     return true;
   }
-  syncRouteHistory(ui, data, { replace: true });
+  syncRouteHistory(ui, data, { replace: true, defaultTab });
   return false;
 }
 

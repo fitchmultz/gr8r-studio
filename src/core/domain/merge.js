@@ -58,9 +58,23 @@ function matchesUntouchedSpawn(raw, src) {
 const refsTaskId = (obj, taskId) =>
   obj['repeatOf'] === taskId || obj['parent'] === taskId || obj['discoveredFrom'] === taskId || (Array.isArray(obj['deps']) && obj['deps'].includes(taskId));
 
+/** @param {unknown} value */
+function hasSafeId(value) {
+  return isPlainObject(value) && typeof value['id'] === 'string' && value['id'] !== '' && !UNSAFE_OBJECT_IDS.has(value['id']);
+}
+
+/** @param {unknown} value */
+function validateTarget(value) {
+  if (!isPlainObject(value) || !isPlainObject(value['data'])) {
+    throw new DomainError('Invalid target workspace state', 500);
+  }
+}
+
 /** @param {WorkspacePatch} patch @param {string} taskId */
 function hasPatchTaskReferences(patch, taskId) {
-  const createdHit = rowsOf(patch.tasks?.created).some(raw => isPlainObject(raw) && raw.id !== taskId && refsTaskId(raw, taskId));
+  const createdHit = rowsOf(patch.tasks?.created)
+    .filter(isPlainObject)
+    .some(raw => raw.id !== taskId && refsTaskId(raw, taskId));
   if (createdHit) {
     return true;
   }
@@ -69,7 +83,7 @@ function hasPatchTaskReferences(patch, taskId) {
   if (updatedHit) {
     return true;
   }
-  return [...rowsOf(patch.comments?.created), ...rowsOf(patch.files?.created)].some(item => isPlainObject(item) && item.task === taskId);
+  return [...rowsOf(patch.comments?.created), ...rowsOf(patch.files?.created)].filter(isPlainObject).some(item => item.task === taskId);
 }
 
 /** @param {WorkspaceState} targetState @param {WorkspacePatch} patch */
@@ -77,17 +91,22 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   if (!isPlainObject(patch)) {
     throw new DomainError('patch must be an object', 400);
   }
-  if (!isPlainObject(targetState) || !isPlainObject(targetState.data)) {
-    throw new DomainError('Invalid target workspace state', 500);
-  }
+  validateTarget(targetState);
   const d = targetState.data;
+  // A synced snapshot can omit collections and preferences that a new workspace seeds.
+  /** @type {Partial<WorkspaceState['data']>} */
+  const stored = d;
   let rekeyed = false;
   let reconciled = false;
   /** @param {WorkspaceDoc|null|undefined} doc */
   function hasDocId(doc) {
     return doc !== null && doc !== undefined && typeof doc.id === 'string' && doc.id !== '';
   }
-  const prevDocLoc = new Map((Array.isArray(d.docs) ? d.docs : []).filter(hasDocId).map(doc => [doc.id, `${String(doc.project)}:${String(doc.slug)}`]));
+  const prevDocLoc = new Map(
+    rowsOf(d.docs)
+      .filter(hasDocId)
+      .map(doc => [doc.id, `${String(doc.project)}:${String(doc.slug)}`]),
+  );
 
   rescueBeforeCascades();
 
@@ -120,7 +139,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   repairFiles();
   repairDocs();
   repairNotifications();
-  if (Array.isArray(d.events)) {
+  if (Array.isArray(stored.events)) {
     const kept = d.events.filter(e => !hasText(e.project) || projects.has(e.project));
     if (kept.length !== d.events.length) {
       d.events = kept;
@@ -136,17 +155,18 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
 
   // 8. Maps & scalars
   mergeMetadata();
-  mergePreferences();
+  mergePreferences(targetState);
 
   return { state: targetState, rekeyed, reconciled };
-  function mergePreferences() {
+  /** @param {Partial<WorkspaceState>} previous */
+  function mergePreferences(previous) {
     if (patch.prefs) {
-      targetState.prefs = applyObjectMap(isPlainObject(targetState.prefs) ? targetState.prefs : {}, patch.prefs);
+      targetState.prefs = applyObjectMap(isPlainObject(previous.prefs) ? previous.prefs : {}, patch.prefs);
     }
     if (patch.views) {
-      targetState.views = applyObjectMap(isPlainObject(targetState.views) ? targetState.views : {}, patch.views);
+      targetState.views = applyObjectMap(isPlainObject(previous.views) ? previous.views : {}, patch.views);
     }
-    if (Array.isArray(d.labels) && scrubViewFilters(d.savedViews, targetState.views, 'labels', new Set(d.labels.map(l => l.id)))) {
+    if (Array.isArray(stored.labels) && scrubViewFilters(d.savedViews, targetState.views, 'labels', new Set(stored.labels.map(l => l.id)))) {
       rekeyed = true;
     }
     if (scrubViewFilters(d.savedViews, targetState.views, 'project', new Set(projects.keys()))) {
@@ -162,7 +182,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       d.ws = applyObjectMap(isPlainObject(d.ws) ? d.ws : { name: '', c: '' }, patch.ws);
     }
     if (patch.notifPrefs) {
-      d.notifPrefs = applyObjectMap(isPlainObject(d.notifPrefs) ? d.notifPrefs : {}, patch.notifPrefs);
+      d.notifPrefs = applyObjectMap(isPlainObject(stored.notifPrefs) ? stored.notifPrefs : {}, patch.notifPrefs);
     }
     if (patch.me !== undefined) {
       if (members.has(patch.me)) {
@@ -185,7 +205,8 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
 
   function mergeOrder() {
     if (Array.isArray(patch.projOrder)) {
-      const valid = new Set(d.projects.map(p => p.id));
+      const current = rowsOf(d.projects);
+      const valid = new Set(current.map(p => p.id));
       const seen = new Set();
       const ordered = [];
       for (const id of patch.projOrder) {
@@ -194,7 +215,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
           seen.add(id);
         }
       }
-      for (const p of d.projects) {
+      for (const p of current) {
         if (!seen.has(p.id)) {
           ordered.push(p.id);
         }
@@ -211,7 +232,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       const merged = rowsOf(d.activity).filter(isPlainObject);
       const existing = new Set(merged.map(a => a.id).filter(Boolean));
       for (const raw of patch.activityAdded) {
-        if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || UNSAFE_OBJECT_IDS.has(raw.id) || existing.has(raw.id)) {
+        if (!hasSafeId(raw) || existing.has(raw.id)) {
           continue;
         }
         merged.push(structuredClone(raw));
@@ -223,10 +244,10 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   }
 
   function repairNotifications() {
-    if (Array.isArray(d.notifs)) {
+    if (Array.isArray(stored.notifs)) {
       const kept = [];
-      for (const n of d.notifs) {
-        if (!isPlainObject(n) || (hasText(n.task) && !tasks.has(n.task)) || (hasText(n.project) && !projects.has(n.project))) {
+      for (const n of stored.notifs.filter(isPlainObject)) {
+        if ((hasText(n.task) && !tasks.has(n.task)) || (hasText(n.project) && !projects.has(n.project))) {
           rekeyed = true;
           continue;
         }
@@ -250,7 +271,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   }
 
   function repairDocs() {
-    if (Array.isArray(d.docs)) {
+    if (Array.isArray(stored.docs)) {
       /** @type {WorkspaceDoc[]} */
       const keptDocs = [];
       const createdDocIds = createdIds(patch.docs?.created);
@@ -318,10 +339,10 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
     return typeof url === 'string' && url.startsWith('blob:');
   }
   function repairFiles() {
-    if (Array.isArray(d.files)) {
+    if (Array.isArray(stored.files)) {
       const keptFiles = [];
-      for (const f of d.files) {
-        if (!isPlainObject(f) || (hasText(f.project) && !projects.has(f.project)) || (hasText(f.task) && !tasks.has(f.task))) {
+      for (const f of stored.files.filter(isPlainObject)) {
+        if ((hasText(f.project) && !projects.has(f.project)) || (hasText(f.task) && !tasks.has(f.task))) {
           rekeyed = true;
           continue;
         }
@@ -355,10 +376,10 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   }
 
   function repairLabels() {
-    if (Array.isArray(d.labels)) {
+    if (Array.isArray(stored.labels)) {
       const validLabelIds = new Set(d.labels.map(l => l.id));
       for (const t of d.tasks) {
-        if (Array.isArray(t.labels)) {
+        if (rowsOf(t.labels).length > 0) {
           const clean = t.labels.filter(id => validLabelIds.has(id));
           if (clean.length !== t.labels.length) {
             t.labels = clean;
@@ -416,7 +437,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
         if (Array.isArray(commentsPatch.created)) {
           const existing = new Set(rowsOf(d.comments).map(c => c.id));
           for (const raw of commentsPatch.created) {
-            if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || UNSAFE_OBJECT_IDS.has(raw.id) || existing.has(raw.id)) {
+            if (!hasSafeId(raw) || existing.has(raw.id)) {
               continue;
             }
             const task = tasks.get(raw.task);
@@ -428,6 +449,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
               rekeyed = true;
             }
             touchProject(d, task.project, raw.at ?? now);
+            d.comments = rowsOf(d.comments);
             d.comments.push(structuredClone(raw));
             existing.add(raw.id);
           }
@@ -464,7 +486,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
   }
 
   function repairMembership() {
-    for (const p of d.projects) {
+    for (const p of rowsOf(d.projects)) {
       if (Array.isArray(p.members)) {
         const cleanMembers = p.members.filter(id => members.has(id));
         if (cleanMembers.length !== p.members.length) {
@@ -525,12 +547,12 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       }
       function repairTaskLinks() {
         for (const t of d.tasks) {
-          const rawDeps = Array.isArray(t.deps) ? t.deps : [];
+          const rawDeps = rowsOf(t.deps);
           const nextDeps = activeProjectDeps(d, t.project, rawDeps, t.id, tasks);
           if (rawDeps.length !== nextDeps.length) {
             rekeyed = true;
           }
-          if (rawDeps.length !== nextDeps.length || !Array.isArray(t.deps)) {
+          if (rawDeps.length !== nextDeps.length || rawDeps !== t.deps) {
             t.deps = nextDeps;
           }
           const rawParent = nonEmpty(t.parent) ?? null;
@@ -569,7 +591,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       function insertTasks() {
         if (Array.isArray(tasksPatch.created)) {
           for (const raw of tasksPatch.created) {
-            if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || UNSAFE_OBJECT_IDS.has(raw.id) || tasks.has(raw.id)) {
+            if (!hasSafeId(raw) || tasks.has(raw.id)) {
               continue;
             }
             const p = projects.get(raw.project);
@@ -582,7 +604,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
               continue;
             }
             const t = structuredClone(raw);
-            t.subtasks = Array.isArray(t.subtasks) ? t.subtasks : [];
+            t.subtasks = rowsOf(t.subtasks);
             ensureTaskKey(t);
             if (reconcileTaskDescription(t)) {
               reconciled = true;
@@ -629,9 +651,10 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       function mergeTaskLists(t, patchItem, current) {
         for (const key of /** @type {const} */ (['labels', 'deps'])) {
           const base = patchItem.base?.[key];
-          if (Array.isArray(base) && Array.isArray(t[key]) && !deepEqual(base, current[key])) {
+          const values = rowsOf(t[key]);
+          if (Array.isArray(base) && values === t[key] && !deepEqual(base, current[key])) {
             const original = new Set(base);
-            const incoming = new Set(t[key]);
+            const incoming = new Set(values);
             const existing = new Set(current[key]);
             t[key] = [...existing.difference(original.difference(incoming)).union(incoming.difference(original))];
           }
@@ -802,11 +825,12 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       function insertProjects() {
         if (Array.isArray(projectsPatch.created)) {
           for (const raw of projectsPatch.created) {
-            if (!isPlainObject(raw) || typeof raw.id !== 'string' || raw.id === '' || UNSAFE_OBJECT_IDS.has(raw.id) || findProject(d, raw.id)) {
+            if (!hasSafeId(raw) || findProject(d, raw.id)) {
               continue;
             }
             const p = structuredClone(raw);
             const key = typeof p.key === 'string' ? p.key.toUpperCase() : '';
+            d.projects = rowsOf(d.projects);
             if (key === '' || d.projects.some(other => typeof other.key === 'string' && other.key.toUpperCase() === key)) {
               p.key = makeProjectKey(d, nonEmpty(p.name) ?? 'Project');
               p.seq = 200;
@@ -869,14 +893,11 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       rescueAttachments();
       function rescueAttachments() {
         // Also rescue files attached to a task that itself moved out of a deleted project.
-        for (const list of [d.files, d.notifs]) {
+        for (const list of [stored.files, stored.notifs]) {
           if (!Array.isArray(list)) {
             continue;
           }
-          for (const row of list) {
-            if (!isPlainObject(row)) {
-              continue;
-            }
+          for (const row of list.filter(isPlainObject)) {
             if (!hasText(row.task) || !deletedProjIds.has(row.project ?? '')) {
               continue;
             }
@@ -890,13 +911,10 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       function rescueProjectRecords() {
         for (const key of /** @type {const} */ (['files', 'savedViews', 'docs', 'events'])) {
           const upd = patch[key]?.updated;
-          if (!upd || !isPlainObject(upd) || !Array.isArray(d[key])) {
+          if (!isPlainObject(upd) || !Array.isArray(stored[key])) {
             continue;
           }
-          for (const item of d[key]) {
-            if (!isPlainObject(item)) {
-              continue;
-            }
+          for (const item of d[key].filter(isPlainObject)) {
             const nextPid = upd[item.id]?.set?.['project'];
             if (deletedProjIds.has(item.project ?? '') && willHaveProject(nextPid)) {
               item.project = nextPid;
@@ -908,7 +926,7 @@ export function applyWorkspacePatch(targetState, patch, { now = Date.now() } = {
       function rescueTasks() {
         /** @type {Record<string, TaskPatch | null | undefined> | undefined} */
         const updates = patch.tasks?.updated;
-        if (updates && isPlainObject(updates)) {
+        if (isPlainObject(updates)) {
           for (const [tid, tDiff] of Object.entries(updates)) {
             if (UNSAFE_OBJECT_IDS.has(tid) || deletedTaskIds.has(tid)) {
               continue;

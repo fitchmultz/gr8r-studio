@@ -46,5 +46,5 @@ export { createProject } from './actions-projects.js';
 export { clearSpecEdit, discardSpec, handleFiles, startSpecEdit } from './actions-spec-upload.js';
 export { ctxTo } from './actions-popovers.js';
 export { applyPatch, createTask, deleteTasks, updateTask } from './actions-tasks.js';
-export { confirmDlg, copy, curProjectId, loadingBtn, projectFromKey } from './actions-utils.js';
+export { confirmDlg, copy, curProjectId, projectFromKey } from './actions-utils.js';
 export { colTasks } from './actions-views.js';

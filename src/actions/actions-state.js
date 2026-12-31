@@ -2,7 +2,8 @@ import { isPlainObject } from '../core/domain/base.js';
 import { S } from '../core/store.js';
 import { viewOf } from '../shell/view-engine.js';
 
-/** @import { ActionModal, ViewFilter } from '../../types/fork-domain.js' */
+/** @import { ViewFilter } from '../../types/fork-domain.js' */
+/** @import { ActionModal } from '../../types/workspace-ui.js' */
 
 /** @typedef {DOMStringMap & Partial<Record<'aid' | 'assignee' | 'autosize' | 'cid' | 'ck' | 'ctx' | 'd' | 'demo' | 'due' | 'e' | 'f' | 'fid' | 'field' | 'gb' | 'gk' | 'group' | 'i' | 'id' | 'k' | 'key' | 'layout' | 'name' | 'parent' | 'pid' | 'pop' | 'project' | 'q' | 'r' | 'sec' | 'sid' | 'st' | 'tab' | 'task' | 'text' | 'tid' | 'v' | 'vid', string>>} ActionDataset */
 /** @typedef {{ dataset: ActionDataset; classList?: DOMTokenList }} ActionTarget */

@@ -1,6 +1,7 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "plugins": ["eslint", "typescript", "unicorn", "oxc", "import", "promise"],
+  "jsPlugins": ["./tools/compiler-comments.mjs"],
   "categories": {
     "correctness": "error",
     "suspicious": "error",
@@ -118,6 +119,7 @@
         "ts-nocheck": true
       }
     ],
+    "compiler-comments/ban-ts-comment": "error",
     "typescript/strict-boolean-expressions": [
       "error",
       {
@@ -414,6 +416,21 @@
             "prefer": "type-imports",
             "fixStyle": "inline-type-imports",
             "disallowTypeAnnotations": false
+          }
+        ]
+      }
+    },
+    {
+      "files": ["server/test/inbox-pages.test.js", "server/test/sync.test.js"],
+      "rules": {
+        "typescript/no-floating-promises": [
+          "error",
+          {
+            "checkThenables": true,
+            "ignoreIIFE": false,
+            "ignoreVoid": false,
+            "allowForKnownSafeCalls": [{ "from": "package", "package": "node:test", "name": ["nodeTest"] }],
+            "allowForKnownSafePromises": []
           }
         ]
       }

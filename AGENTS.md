@@ -40,6 +40,7 @@ npm run typecheck
 npm test
 npm run test:roam
 npm run build
+node scripts/browser-lab.mjs
 sh tools/check-size.sh
 node tools/check-waivers.mjs --probe
 node scripts/check-action-pins.mjs
@@ -48,4 +49,4 @@ node scripts/check-packed-consumer.mjs
 docker build .
 ```
 
-These match `.github/workflows/ci.yml` (which also runs `bash scripts/ci/install-lint-tools.sh` for checksum-verified `actionlint` and `shellcheck`, `npm audit`, and a live Docker container smoke test; `npm run typecheck` includes `roam/tsconfig.json`). Tests live in `server/test/`; run `node --test server/test/extension-view.test.js server/test/extension-actions.test.js server/test/extension-recovery.test.js server/test/cli.test.js server/test/cli-pr-sync.test.js server/test/durable-compat.test.js server/test/roam-ui.test.js server/test/roam-settings.test.js` for focused agent-interface checks. Run `npm run test:roam` locally when headless Chromium is available to verify `server/test/roam-card.test.tsx` and `server/test/roam-settings.test.tsx`, and run `node scripts/verify-6cell-matrix.mjs` locally when the 6 provisioned Pi 1.12.0 hosts are available.
+These match `.github/workflows/ci.yml` (which also runs `bash scripts/ci/install-lint-tools.sh` for checksum-verified `actionlint` and `shellcheck`, `npm audit`, and a live Docker container smoke test; `npm run typecheck` includes `roam/tsconfig.json`). Tests live in `server/test/`; run `node --test server/test/extension-view.test.js server/test/extension-actions.test.js server/test/extension-recovery.test.js server/test/cli.test.js server/test/cli-pr-sync.test.js server/test/durable-compat.test.js server/test/roam-ui.test.js server/test/roam-settings.test.js` for focused agent-interface checks. Run `npm run test:roam` locally when headless Chromium is available to verify `server/test/roam-card.test.tsx` and `server/test/roam-settings-ui.test.tsx`, and run `node scripts/verify-6cell-matrix.mjs` locally when the 6 provisioned Pi 1.12.0 hosts are available.

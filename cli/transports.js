@@ -23,6 +23,11 @@ import https from 'node:https';
  *   agent: http.Agent | https.Agent;
  *   tokens: Map<string, TransportAuthState>;
  * }} TransportRoute
+ * @typedef {{
+ *   proxy: string;
+ *   noProxy: string;
+ *   proxyEnv?: http.AgentOptions['proxyEnv'];
+ * }} ProxyRoute
  */
 
 export class Gr8rTransports {
@@ -31,11 +36,10 @@ export class Gr8rTransports {
 
   /**
    * @param {string} apiBase
-   * @param {string} proxy
-   * @param {string} noProxy
+   * @param {ProxyRoute} route
    * @returns {TransportRoute}
    */
-  get(apiBase, proxy, noProxy) {
+  get(apiBase, { proxy, noProxy, proxyEnv }) {
     const key = JSON.stringify([apiBase, proxy, noProxy]);
     let transport = this.#routes.get(key);
     if (!transport) {
@@ -45,7 +49,7 @@ export class Gr8rTransports {
         keepAlive: true,
         // http.Agent#keepSocketAlive needs a nonzero timeout to honor Keep-Alive: timeout=N (nodejs/node#66734); remove once nodejs/node#66779 ships.
         timeout: 15_000,
-        ...(proxy !== '' ? { proxyEnv: { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: noProxy } } : {}),
+        proxyEnv,
       });
       transport = { agent, tokens: new Map() };
       this.#routes.set(key, transport);

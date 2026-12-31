@@ -14,7 +14,7 @@ import {
   stampRev,
 } from '../store.js';
 import { syncAuth, TOKEN_KEY } from './auth.js';
-import { decodeBlobUploadResponse, decodeSyncResponse, isCount, isWireRecord } from './wire.js';
+import { decodeBlobUploadResponse, decodeSyncResponse, discardResponse, isCount, isWireRecord } from './wire.js';
 
 /** @import { WorkspaceState } from '../../../types/fork-domain.js' */
 /** @import { SyncResponse } from './wire.js' */
@@ -153,13 +153,19 @@ export function createSyncSession(auth = syncAuth) {
   async function request(path, options = {}) {
     const requestSignal = options.signal ? AbortSignal.any([signal, options.signal]) : signal;
     const response = await auth.request(path, { ...options, signal: requestSignal }, options.method !== undefined);
-    requestSignal.throwIfAborted();
-    if (response?.status === 401) {
-      await auth.warnAuth();
-    } else if (response?.ok === true) {
-      auth.clearWarning();
+    try {
+      requestSignal.throwIfAborted();
+      if (response?.status === 401) {
+        await auth.warnAuth();
+        requestSignal.throwIfAborted();
+      } else if (response?.ok === true) {
+        auth.clearWarning();
+      }
+      return response;
+    } catch (error) {
+      await discardResponse(response);
+      throw error;
     }
-    return response;
   }
 
   /** @param {string} path @param {FetchOptions} [options] @returns {Promise<SyncResponse>} */
@@ -503,7 +509,8 @@ export function createSyncSession(auth = syncAuth) {
     state.event = event;
     try {
       const response = await request('/events', { headers: { accept: 'text/event-stream' }, signal: event.signal });
-      if (response?.ok !== true || !response.body) {
+      if (event.signal.aborted || response?.ok !== true || !response.body) {
+        await discardResponse(response);
         return;
       }
       state.delay = 1000;
@@ -622,6 +629,7 @@ export function createSyncSession(auth = syncAuth) {
         }
       }
       const response = await request('/inbox/read-all', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      await discardResponse(response);
       if (response?.ok !== true) {
         return false;
       }
@@ -644,6 +652,7 @@ export function createSyncSession(auth = syncAuth) {
       ...(uploadSignal ? { signal: uploadSignal } : {}),
     });
     if (response?.status === 401 || (!response && auth.needsSignIn())) {
+      await discardResponse(response);
       throw new Error('Sign in to upload files.');
     }
     if (!response) {

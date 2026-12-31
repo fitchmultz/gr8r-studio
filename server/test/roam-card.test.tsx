@@ -50,7 +50,7 @@ for (const viewport of [PHONE, DESKTOP]) {
       assert.ok((await button('Show more Description')).offsetHeight >= target);
       for (const control of [fold, copy]) {
         const rect = control.getBoundingClientRect();
-        const x = control === copy ? rect.right - target + 1 : rect.left + 1;
+        const x: number = control === copy ? rect.right - target + 1 : rect.left + 1;
         const center = rect.top + rect.height / 2;
         for (const y of [center - target / 2 + 1, center + target / 2 - 1]) {
           assert.ok(control.contains(document.elementFromPoint(x, y)), `Missed ${control.outerHTML} at ${x}, ${y}`);

@@ -2,7 +2,7 @@ import { PR, ST, isClosedStatus } from '../constants.js';
 import { addD, formatDateWith, iso, parse, todayDate, uid } from '../dates.js';
 import { stripHtml } from '../markdown/plain-text.js';
 import { markdownToHtml } from '../markdown/to-html.js';
-import { DomainError, RECUR_DAYS, notificationPreferences, hasText, nonEmpty, rowsOf, nonZero, optionalString } from './base.js';
+import { requireArray, DomainError, RECUR_DAYS, notificationPreferences, hasText, nonEmpty, rowsOf, nonZero, optionalString } from './base.js';
 import { findMember, findProject, findTask, isArchived, requireProject, resolveTask, requireTask, resolveMember, validMemberId } from './lookups.js';
 import {
   validateStatus,
@@ -27,7 +27,7 @@ import {
 } from './validation.js';
 import { mentionsWorkspaceOwner, pushNotif, touchTask, logActivity } from './activity.js';
 import { normalizeTaskPrLinks, attachMentionedPullRequests } from './links.js';
-import { nextTaskKey, normalizeSubtaskInput, createTask } from './tasks.js';
+import { nextTaskKey, normalizeSubtasks, createTask } from './tasks.js';
 /** @import { WorkspaceTask, WorkspaceData, TaskRef, MutationOptions, TaskInput } from '../../../types/fork-domain.js' */
 
 /** @param {WorkspaceData} data @param {TaskRef} taskOrRef @param {TaskInput} rawPatch @param {MutationOptions} opts @returns {{task: WorkspaceTask,changed:boolean,completed:boolean,spawned:WorkspaceTask|null,messages:string[]}} */
@@ -153,7 +153,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
       clearClaim(t, agent);
       for (const other of data.tasks) {
         if (other.id !== t.id) {
-          if (Array.isArray(other.deps) && other.deps.includes(t.id)) {
+          if (rowsOf(other.deps).includes(t.id)) {
             other.deps = other.deps.filter(d => d !== t.id);
           }
           if (other.parent === t.id) {
@@ -188,7 +188,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
     }
     for (const other of data.tasks) {
       if (other.id !== t.id && other.project !== p.id) {
-        if (Array.isArray(other.deps) && other.deps.includes(t.id)) {
+        if (rowsOf(other.deps).includes(t.id)) {
           other.deps = other.deps.filter(d => d !== t.id);
         }
         if (other.parent === t.id) {
@@ -246,6 +246,10 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
         return;
       }
       const nd = iso(addD(parse(t.due) ?? 0, nonZero(RECUR_DAYS[t.recur]) ?? 7));
+      const subtasks = [];
+      for (const subtask of rowsOf(t.subtasks)) {
+        subtasks.push({ ...subtask, id: uid('s'), done: false, assignee: validMemberId(data, subtask.assignee) });
+      }
       spawned = createTask(
         data,
         {
@@ -262,12 +266,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
           start: nd,
           deps: activeProjectDeps(data, t.project, t.deps, t.id),
           parent: activeProjectParent(data, t.project, t.parent, null),
-          subtasks: t.subtasks.map(s => ({
-            ...s,
-            id: uid('s'),
-            done: false,
-            assignee: validMemberId(data, s.assignee),
-          })),
+          subtasks,
           completedAt: null,
           canceledAt: null,
           claimedBy: null,
@@ -398,16 +397,10 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
 
   function prepareLists() {
     if (rawPatch.subtasks !== undefined) {
-      if (!Array.isArray(rawPatch.subtasks)) {
-        throw new DomainError('subtasks must be an array');
-      }
-      patch.subtasks = rawPatch.subtasks.map(s => normalizeSubtaskInput(data, s));
+      patch.subtasks = normalizeSubtasks(data, requireArray(rawPatch.subtasks, 'subtasks'));
     }
     if (rawPatch.prs !== undefined) {
-      if (!Array.isArray(rawPatch.prs)) {
-        throw new DomainError('prs must be an array');
-      }
-      patch.prs = normalizeTaskPrLinks(rawPatch.prs);
+      patch.prs = normalizeTaskPrLinks(requireArray(rawPatch.prs, 'prs'));
     }
   }
 
@@ -422,7 +415,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
       patch.fav = rawPatch.fav;
     }
     if (rawPatch.order !== undefined) {
-      if (typeof rawPatch.order !== 'number' || Number.isNaN(rawPatch.order)) {
+      if (typeof rawPatch.order !== 'number' || !Number.isFinite(rawPatch.order)) {
         throw new DomainError('order must be a number');
       }
       patch.order = rawPatch.order;
@@ -440,11 +433,8 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
         }
       }
       if (rawPatch.removeDeps !== undefined) {
-        if (!Array.isArray(rawPatch.removeDeps)) {
-          throw new DomainError('removeDeps must be an array');
-        }
         const rm = new Set(
-          rawPatch.removeDeps.map(r => {
+          requireArray(rawPatch.removeDeps, 'removeDeps').map(r => {
             const resolved = resolveTask(data, r);
             if (resolved) {
               return resolved.id;
@@ -472,7 +462,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
 
   function prepareLabels() {
     if (rawPatch.labels !== undefined || rawPatch.addLabels !== undefined || rawPatch.removeLabels !== undefined) {
-      let next = rawPatch.labels !== undefined ? validateLabels(data, rawPatch.labels) : [...t.labels];
+      let next = rawPatch.labels !== undefined ? validateLabels(data, rawPatch.labels) : [...rowsOf(t.labels)];
       if (rawPatch.addLabels !== undefined) {
         for (const l of validateLabels(data, rawPatch.addLabels)) {
           if (!next.includes(l)) {

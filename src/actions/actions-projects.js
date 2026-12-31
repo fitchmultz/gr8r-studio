@@ -18,7 +18,7 @@ import { TEMPLATES, openModal } from '../overlays/modals.js';
 import { acceptModal, confirmDlg, defaultProjectTab, input, isId, isKey, renderUndo } from './actions-utils.js';
 import { deleteTasks } from './actions-tasks.js';
 /** @import { ActionTarget } from './actions-state.js' */
-/** @import { ActionModal, ProjectForm } from '../../types/fork-domain.js' */
+/** @import { ActionModal, ProjectForm } from '../../types/workspace-ui.js' */
 /** @import { ProjectInput } from '../../types/fork-domain.js' */
 
 /** @param {string | undefined} id */

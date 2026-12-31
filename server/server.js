@@ -178,7 +178,7 @@ export function startServer(serverOptions) {
   /** @type {Map<string, number>} */
   const deliveries = new Map();
   /** @type {Set<Promise<void>>} */
-  const pendingBackupCleanups = new Set();
+  const pendingApiRequests = new Set();
   /** @type {Promise<void> | undefined} */
   let closing;
   /** @type {ActiveBackup | undefined} */
@@ -465,20 +465,6 @@ export function startServer(serverOptions) {
     res.once('error', cleanup);
   }
 
-  /** @param {string} dir @returns {Promise<void>} */
-  function removeBackupDir(dir) {
-    const cleanupPromise = fs.promises
-      .rm(dir, { recursive: true, force: true })
-      .catch((/** @type {unknown} */ err) => {
-        console.error(err);
-      })
-      .finally(() => {
-        pendingBackupCleanups.delete(cleanupPromise);
-      });
-    pendingBackupCleanups.add(cleanupPromise);
-    return cleanupPromise;
-  }
-
   /** @param {ServerResponse} res @returns {Promise<void>} */
   async function handleBackup(res) {
     if (activeBackup?.rev !== store.rev) {
@@ -505,7 +491,9 @@ export function startServer(serverOptions) {
         if (activeBackup === snapshot) {
           activeBackup = undefined;
         }
-        await removeBackupDir(snapshot.dir);
+        await fs.promises.rm(snapshot.dir, { recursive: true, force: true }).catch((/** @type {unknown} */ err) => {
+          console.error(err);
+        });
       }
     }
   }
@@ -654,6 +642,10 @@ export function startServer(serverOptions) {
     const body = readRawBody(req, target ? MAX_BODY : MAX_REPLAY_BODY);
     const ready = Promise.allSettled([inflightIdempotency.get(key), body]);
     const execute = async () => {
+      // A complete upload can still be queued when shutdown destroys its socket.
+      if (closing !== undefined && req.socket.destroyed) {
+        return;
+      }
       const raw = await body;
       const request = target ? { ...target, raw } : parseReplayRequest(raw);
       if (!request || !eligibleForIdempotency(request.method, request.path)) {
@@ -734,22 +726,27 @@ export function startServer(serverOptions) {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (url.pathname.startsWith('/api/')) {
-        api(req, res, url, send).catch((/** @type {unknown} */ err) => {
-          if (err instanceof StaleRevisionError) {
-            send(res, 409, { error: err.message });
-            return;
-          }
-          if (err instanceof PayloadTooLargeError && !res.headersSent && !res.destroyed) {
-            sendPayloadTooLarge(req, res, err.message, send);
-            return;
-          }
-          console.error(err);
-          if (!res.headersSent && !res.destroyed) {
-            send(res, 500, { error: 'internal' });
-          } else if (!res.destroyed) {
-            res.destroy(err instanceof Error ? err : undefined);
-          }
-        });
+        const pending = api(req, res, url, send)
+          .catch((/** @type {unknown} */ err) => {
+            if (err instanceof StaleRevisionError) {
+              send(res, 409, { error: err.message });
+              return;
+            }
+            if (err instanceof PayloadTooLargeError && !res.headersSent && !res.destroyed) {
+              sendPayloadTooLarge(req, res, err.message, send);
+              return;
+            }
+            console.error(err);
+            if (!res.headersSent && !res.destroyed) {
+              send(res, 500, { error: 'internal' });
+            } else if (!res.destroyed) {
+              res.destroy(err instanceof Error ? err : undefined);
+            }
+          })
+          .finally(() => {
+            pendingApiRequests.delete(pending);
+          });
+        pendingApiRequests.add(pending);
         return;
       }
       if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -771,13 +768,8 @@ export function startServer(serverOptions) {
 
   /** @returns {Promise<void>} */
   async function drainAndDispose() {
-    const leftover = activeBackup;
-    if (leftover !== undefined) {
-      activeBackup = undefined;
-      await leftover.headers.catch(() => undefined);
-      await removeBackupDir(leftover.dir);
-    }
-    await Promise.allSettled(pendingBackupCleanups);
+    // HTTP close joins sockets, not the handlers still unwinding after disconnect.
+    await Promise.allSettled(pendingApiRequests);
     dispose();
   }
 

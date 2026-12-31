@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import test, { after } from 'node:test';
+import { after, test as nodeTest } from 'node:test';
 import { todayDate } from '../../src/core/dates.js';
 import { createDefaultState } from '../../src/core/domain/base.js';
 import { diffWorkspacePatch } from '../../src/core/domain/diff.js';
@@ -98,6 +98,11 @@ const fakeDocument = {
 };
 const globalKeys = ['document', 'location', 'localStorage'];
 const originalGlobals = globalKeys.map(key => Object.getOwnPropertyDescriptor(globalThis, key));
+after(() => {
+  for (const [index, key] of globalKeys.entries()) {
+    restoreProp(globalThis, key, originalGlobals[index]);
+  }
+});
 setProp(globalThis, 'document', fakeDocument);
 setProp(globalThis, 'location', { hash: '' });
 /** @type {Storage} */
@@ -133,7 +138,7 @@ const { A, IN } = await import('../../src/actions/actions.js');
 const workspaceDataUrl = new URL('../../src/actions/workspace-data.js', import.meta.url).href;
 await import(workspaceDataUrl);
 const { renderShell } = await import('../../src/shell/layout.js');
-const { initSync, markAllInboxReadRemote, registerSyncUi, uploadBlobToServer } = await import('../../src/core/sync/engine.js');
+const { createSyncSession, initSync, markAllInboxReadRemote, registerSyncUi, uploadBlobToServer } = await import('../../src/core/sync/engine.js');
 const { loadMoreFeed } = await import('../../src/core/sync/feed.js');
 const { createSyncAuth } = await import('../../src/core/sync/auth.js');
 const { workspaceHeaders } = await import('../../src/features/workspace-api.js');
@@ -141,7 +146,7 @@ const { hasActiveFeedFilter } = await import('../../src/features/needs-inbox.js'
 const { groupTasks } = await import('../../src/shell/view-engine.js');
 const { closeCache, readCache, writeCache } = await import('../../src/core/idb.js');
 const { mutate, toast } = await import('../../src/ui/toast.js');
-const { openModal } = await import('../../src/overlays/modals.js');
+const { closeModal, openModal } = await import('../../src/overlays/modals.js');
 const { applyHashRoute, renderSync, syncHashToState } = await import('../../src/shell/render.js');
 registerSyncUi({ openModal, render: renderSync, applyHashRoute, syncHashToState, toast });
 hooks.deregister();
@@ -149,7 +154,7 @@ hooks.deregister();
 const exportWorkspace = A.exportWorkspace;
 assert.ok(exportWorkspace);
 
-await test('sync retry preserves rejected edits, reports push and pull failures, and only confirms a completed round trip', async t => {
+nodeTest('sync retry preserves rejected edits, reports push and pull failures, and only confirms a completed round trip', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   adoptSyncedState(1, createDefaultState());
   const task0 = S.data.tasks[0];
@@ -205,7 +210,7 @@ await test('sync retry preserves rejected edits, reports push and pull failures,
   assert.match(lastMessage(), /synced/i);
 });
 
-await test('sync retry shares a pending initial upload and keeps its snapshot after a network failure', async t => {
+nodeTest('sync retry shares a pending initial upload and keeps its snapshot after a network failure', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   adoptSyncedState(0, null);
   save();
@@ -293,7 +298,7 @@ function startOverlappingSync(t, syncError = '') {
   return { requests, stale, upload, state };
 }
 
-await test('successful background upload refreshes after an older pull finishes and clears the sync error', async t => {
+nodeTest('successful background upload refreshes after an older pull finishes and clears the sync error', async t => {
   const { requests, stale, upload, state } = startOverlappingSync(t, 'Upload failed');
   upload.resolve(Response.json({ rev: 9 }));
   await flushImmediate();
@@ -307,7 +312,7 @@ await test('successful background upload refreshes after an older pull finishes 
   assert.equal(S.data.tasks[0]?.title, 'Edited during pull');
 });
 
-await test('healthy background save does not trigger an extra pull request', async t => {
+nodeTest('healthy background save does not trigger an extra pull request', async t => {
   setupSyncTest(t);
   const state = createDefaultState();
   adoptSyncedState(8, state);
@@ -348,7 +353,7 @@ await test('healthy background save does not trigger an extra pull request', asy
   assert.equal(S.ui.syncError, '');
 });
 
-await test('successful background save after a sync error triggers a follow-up pull and clears the error', async t => {
+nodeTest('successful background save after a sync error triggers a follow-up pull and clears the error', async t => {
   setupSyncTest(t);
   const state = createDefaultState();
   adoptSyncedState(8, state);
@@ -392,7 +397,7 @@ await test('successful background save after a sync error triggers a follow-up p
   assert.equal(getRev(), 9);
 });
 
-await test('sync retry waits for a stale background pull and active upload before checking the new revision', async t => {
+nodeTest('sync retry waits for a stale background pull and active upload before checking the new revision', async t => {
   const { requests, stale, upload, state } = startOverlappingSync(t);
   const before = messages.length;
   const attempt = A.retryOnline();
@@ -408,7 +413,7 @@ await test('sync retry waits for a stale background pull and active upload befor
   assert.match(lastMessage(), /Workspace synced/);
 });
 
-await test('new task guards an empty project choice and preserves an explicit completed parent project', t => {
+nodeTest('new task guards an empty project choice and preserves an explicit completed parent project', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const state = createDefaultState();
   const project0 = state.data.projects[0];
@@ -435,7 +440,7 @@ await test('new task guards an empty project choice and preserves an explicit co
   assert.equal(S.ui.modals.length, 0);
 });
 
-await test('initSync returns an idempotent teardown clearing intervals, listeners, retry timers, and SSE abort', async t => {
+nodeTest('initSync returns an idempotent teardown clearing intervals, listeners, retry timers, and SSE abort', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const winTarget = new EventTarget();
   const docTarget = new EventTarget();
@@ -526,7 +531,7 @@ await test('initSync returns an idempotent teardown clearing intervals, listener
   assert.equal(fetches, beforeAbort);
 });
 
-await test('workspaceHeaders tolerates throwing localStorage and falls back to /config', async t => {
+nodeTest('workspaceHeaders tolerates throwing localStorage and falls back to /config', async t => {
   const prevStorage = globalThis.localStorage;
   /** @type {Storage} */
   const throwingStorage = {
@@ -547,7 +552,7 @@ await test('workspaceHeaders tolerates throwing localStorage and falls back to /
   assert.deepEqual(await workspaceHeaders(), { authorization: 'Bearer bootstrapped-token' });
 });
 
-await test('idb retries after transient open failure or block and closes abandoned late connections', async t => {
+nodeTest('idb retries after transient open failure or block and closes abandoned late connections', async t => {
   const prevIdbDesc = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
   t.after(() => {
     closeCache();
@@ -658,7 +663,7 @@ await test('idb retries after transient open failure or block and closes abandon
   lastDb?.onversionchange?.();
 });
 
-await test('initSync teardown aborts in-flight pulls and ignores late-resolving responses', async t => {
+nodeTest('initSync teardown aborts in-flight pulls and ignores late-resolving responses', async t => {
   const baseline = createDefaultState();
   adoptSyncedState(1, baseline);
   S.ui.syncError = '';
@@ -724,7 +729,7 @@ await test('initSync teardown aborts in-flight pulls and ignores late-resolving 
   assert.equal(S.ui.syncError, '');
 });
 
-await test('exportWorkspace and importWorkspace allow legacy server snapshots without teams', async t => {
+nodeTest('exportWorkspace and importWorkspace allow legacy server snapshots without teams', async t => {
   const legacyState = createDefaultState();
   assert.ok(Reflect.deleteProperty(legacyState.data, 'teams'));
   const validImport = createDefaultState();
@@ -822,7 +827,7 @@ function installStorage(initial = {}) {
   };
 }
 
-await test('appearance preferences stay on device while shared preferences sync', async t => {
+nodeTest('appearance preferences stay on device while shared preferences sync', async t => {
   const storage = installStorage();
   t.after(() => {
     storage.restore();
@@ -862,7 +867,7 @@ await test('appearance preferences stay on device while shared preferences sync'
   assert.equal(S.prefs.name, 'Server Name');
 });
 
-await test('unreadable IndexedDB cache is surfaced and never overwritten', async t => {
+nodeTest('unreadable IndexedDB cache is surfaced and never overwritten', async t => {
   const prevIdbDesc = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
   /** @type {{ onversionchange?: (() => void) | null; objectStoreNames: { contains: () => boolean }; close: () => void; transaction: () => unknown } | undefined} */
   let openedDb;
@@ -947,7 +952,7 @@ await test('unreadable IndexedDB cache is surfaced and never overwritten', async
   assert.equal(S.data.tasks[0]?.title, 'Saved cache task');
 });
 
-await test('local view filters drop deleted ids and survive cold and synced hydration', t => {
+nodeTest('local view filters drop deleted ids and survive cold and synced hydration', t => {
   const storage = installStorage();
   t.after(() => storage.restore());
   const server = createDefaultState();
@@ -995,7 +1000,7 @@ await test('local view filters drop deleted ids and survive cold and synced hydr
   assert.deepEqual(S.views['tasks']['filters'], [{ f: 'project', op: 'is', v: ['future-project'] }]);
 });
 
-await test('undoing task removal restores discoveredFrom links', t => {
+nodeTest('undoing task removal restores discoveredFrom links', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const state = createDefaultState();
   const source = state.data.tasks[0];
@@ -1010,7 +1015,7 @@ await test('undoing task removal restores discoveredFrom links', t => {
   assert.equal(S.data.tasks.find(row => row.id === discovered.id)?.discoveredFrom, source.id);
 });
 
-await test('rebasing onto a lite state keeps pending edits to loaded older notifications', t => {
+nodeTest('rebasing onto a lite state keeps pending edits to loaded older notifications', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const state = createDefaultState();
   state.data.notifs = [{ id: 'recent', at: 100, read: false, type: 'mention', text: 'recent', snippet: '' }];
@@ -1053,7 +1058,7 @@ await test('rebasing onto a lite state keeps pending edits to loaded older notif
   assert.equal(patch.notifs.deleted, undefined);
 });
 
-await test('workspaceHeaders clears a saved token when config requires sign-in', async t => {
+nodeTest('workspaceHeaders clears a saved token when config requires sign-in', async t => {
   const storage = installStorage({ 'gr8r.token': 'stale-token' });
   t.after(() => storage.restore());
   t.mock.method(globalThis, 'fetch', async () => Response.json({ authRequired: true, token: null }));
@@ -1061,7 +1066,7 @@ await test('workspaceHeaders clears a saved token when config requires sign-in',
   assert.equal(storage.data.has('gr8r.token'), false);
 });
 
-await test('blob uploads refresh a rejected token before failing', async t => {
+nodeTest('blob uploads refresh a rejected token before failing', async t => {
   /** @type {Array<[string, unknown]>} */
   const calls = [];
   t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path, /** @type {RequestInit | undefined} */ opts) => {
@@ -1089,7 +1094,7 @@ await test('blob uploads refresh a rejected token before failing', async t => {
   assert.equal(calls[2]?.[1], 'Bearer refreshed-token');
 });
 
-await test('markAllInboxReadRemote confirms on server 2xx and retries refresh separately', async t => {
+nodeTest('markAllInboxReadRemote confirms on server 2xx and retries refresh separately', async t => {
   t.after(() => {
     S.ui.syncError = '';
   });
@@ -1097,10 +1102,14 @@ await test('markAllInboxReadRemote confirms on server 2xx and retries refresh se
   adoptSyncedState(4, state);
   let accepted = false;
   let refreshFails = false;
+  /** @type {Response[]} */
+  const responses = [];
   t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path) => {
     const url = requestUrl(path);
     if (url === '/api/inbox/read-all') {
-      return accepted ? Response.json({ marked: 1, unreadCount: 0 }) : new Response(JSON.stringify({ error: 'nope' }), { status: 503 });
+      const response = accepted ? Response.json({ marked: 1, unreadCount: 0 }) : Response.json({ error: 'nope' }, { status: 503 });
+      responses.push(response);
+      return response;
     }
     if (url.startsWith('/api/state') || url.startsWith('/api/changes')) {
       if (refreshFails) {
@@ -1111,14 +1120,32 @@ await test('markAllInboxReadRemote confirms on server 2xx and retries refresh se
     return Response.json({ rev: 4, noop: true });
   });
   assert.equal(await markAllInboxReadRemote(), false);
+  assert.equal(responses[0]?.bodyUsed, true);
   accepted = true;
   assert.equal(await markAllInboxReadRemote(), true);
+  assert.equal(responses[1]?.bodyUsed, true);
   refreshFails = true;
   assert.equal(await markAllInboxReadRemote(), true);
   assert.match(S.ui.syncError, /503/);
 });
 
-await test('online and visibility changes replace a half-open event stream', async t => {
+nodeTest('event connection discards rejected response bodies', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  /** @type {PromiseWithResolvers<void>} */
+  const cancelled = Promise.withResolvers();
+  const response = new Response(new ReadableStream({ cancel: () => cancelled.resolve() }), { status: 503 });
+  t.mock.method(globalThis, 'fetch', (/** @type {string | URL | Request} */ path) =>
+    Promise.resolve(requestUrl(path) === '/api/events' ? response : Response.json({ rev: 1, state: createDefaultState() })),
+  );
+  const session = createSyncSession();
+  t.after(session.stop);
+  session.start();
+  await flushImmediate();
+  assert.equal(response.bodyUsed, true);
+  await cancelled.promise;
+});
+
+nodeTest('online and visibility changes replace a half-open event stream', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const winTarget = new EventTarget();
   const docTarget = new EventTarget();
@@ -1191,7 +1218,7 @@ await test('online and visibility changes replace a half-open event stream', asy
   assert.equal(signals[2]?.aborted, true);
 });
 
-await test('acknowledged PATCH is not re-uploaded when fallback state refresh fails', async t => {
+nodeTest('acknowledged PATCH is not re-uploaded when fallback state refresh fails', async t => {
   const state = createDefaultState();
   adoptSyncedState(1, state);
   S.ui.syncError = '';
@@ -1237,7 +1264,7 @@ await test('acknowledged PATCH is not re-uploaded when fallback state refresh fa
   assert.equal(S.data.tasks[0]?.title, 'Server refreshed');
 });
 
-await test('loadMoreFeed keeps the global cursor and reports filtered or failed pages', async t => {
+nodeTest('loadMoreFeed keeps the global cursor and reports filtered or failed pages', async t => {
   const state = createDefaultState();
   state.data.notifs = [
     { id: 'n1', at: 30, read: false, type: 'mention', text: 'one', snippet: '' },
@@ -1251,6 +1278,7 @@ await test('loadMoreFeed keeps the global cursor and reports filtered or failed 
   S.ui.inboxUnread = true;
   /** @type {string[]} */
   const urls = [];
+  const unavailable = Response.json({ error: 'unavailable' }, { status: 503 });
   t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path) => {
     const url = requestUrl(path);
     urls.push(url);
@@ -1265,7 +1293,7 @@ await test('loadMoreFeed keeps the global cursor and reports filtered or failed 
         ],
       });
     }
-    return new Response(null, { status: 503 });
+    return unavailable;
   });
   const before = messages.length;
   assert.equal(await loadMoreFeed('notifs'), true);
@@ -1276,11 +1304,48 @@ await test('loadMoreFeed keeps the global cursor and reports filtered or failed 
   S.ui.route = 'activity';
   const beforeErr = messages.length;
   assert.equal(await loadMoreFeed('activity'), false);
+  assert.equal(unavailable.bodyUsed, true);
   assert.match(messages.slice(beforeErr).join(''), /Could not load older items/);
   S.ui.route = 'home';
 });
 
-await test('exportWorkspace falls back to client state when a fresh server has no state', async t => {
+nodeTest('loadMoreFeed retries when a deletion shifts the server page offset during the request', async t => {
+  const state = createDefaultState();
+  state.data.notifs = [
+    { id: 'newer', at: 30 },
+    { id: 'recent', at: 20 },
+  ];
+  state.data.notifTotal = 4;
+  adoptSyncedState(5, state);
+  const older = [
+    { id: 'older', at: 10 },
+    { id: 'oldest', at: 5 },
+  ];
+  /** @type {number[]} */
+  const offsets = [];
+  t.mock.method(globalThis, 'fetch', (/** @type {string | URL | Request} */ input) => {
+    const url = new URL(requestUrl(input), 'http://localhost');
+    assert.equal(url.pathname, '/api/inbox');
+    const offset = Number(url.searchParams.get('offset'));
+    offsets.push(offset);
+    if (offsets.length === 1) {
+      const updated = structuredClone(state);
+      updated.data.notifs = updated.data.notifs.slice(1);
+      updated.data.notifTotal = 3;
+      adoptSyncedState(6, updated);
+    }
+    const notifications = [{ id: 'recent', at: 20 }, ...older].slice(offset);
+    return Promise.resolve(Response.json({ rev: 6, total: 3, unreadCount: 3, notifications }));
+  });
+  assert.equal(await loadMoreFeed('notifs'), true);
+  assert.deepEqual(offsets, [2, 1]);
+  assert.deepEqual(
+    S.data.notifs.map(row => row.id),
+    ['recent', 'older', 'oldest'],
+  );
+});
+
+nodeTest('exportWorkspace falls back to client state when a fresh server has no state', async t => {
   const origCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
   const origRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
   const origCreateEl = fakeDocument.createElement;
@@ -1327,7 +1392,7 @@ await test('exportWorkspace falls back to client state when a fresh server has n
   );
 });
 
-await test('synced import explains replacement and stores droppedFiles notice for post-reload toast', async t => {
+nodeTest('synced import explains replacement and stores droppedFiles notice for post-reload toast', async t => {
   const storage = installStorage({ 'gr8r.token': 'test-token' });
   const prevLocationDesc = Object.getOwnPropertyDescriptor(globalThis, 'location');
   const prevSessionDesc = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
@@ -1402,7 +1467,7 @@ await test('synced import explains replacement and stores droppedFiles notice fo
   assert.deepEqual(JSON.parse(noticeRaw), ['spec.pdf', 'logo.png']);
 });
 
-await test('refreshToday keeps the shared Date reference and updates it in the configured zone', t => {
+nodeTest('refreshToday keeps the shared Date reference and updates it in the configured zone', t => {
   const today = TODAY;
   const original = today.getTime();
   const prefs = S.prefs;
@@ -1419,7 +1484,7 @@ await test('refreshToday keeps the shared Date reference and updates it in the c
   assert.notEqual(TODAY.getTime(), todayDate(now, 'UTC').getTime());
 });
 
-await test('workspace wire decoders reject malformed collections, keys, positions, and revisions', async () => {
+nodeTest('workspace wire decoders reject malformed collections, keys, positions, and revisions', async () => {
   const state = createDefaultState();
   assert.equal(isWorkspaceState(state), true);
   assert.equal(isWorkspaceState({ ...state, data: { ...state.data, tasks: undefined } }), false);
@@ -1444,7 +1509,7 @@ await test('workspace wire decoders reject malformed collections, keys, position
   await assert.rejects(decodeSyncResponse(new Response('<html>')), error => error instanceof Error && error.cause instanceof SyntaxError);
 });
 
-await test('sync teardown aborts pending uploads and feed loads, and cancels and unlocks the event stream', async t => {
+nodeTest('sync teardown aborts pending uploads and feed loads, and cancels and unlocks the event stream', async t => {
   setupSyncTest(t);
   adoptSyncedState(4, createDefaultState());
   const task = S.data.tasks[0];
@@ -1503,7 +1568,7 @@ await test('sync teardown aborts pending uploads and feed loads, and cancels and
   );
 });
 
-await test('auth consumers share config bootstrap without cancelling each other', async t => {
+nodeTest('auth consumers share config bootstrap without cancelling each other', async t => {
   const storage = installStorage({});
   t.after(() => storage.restore());
   const auth = createSyncAuth('/api');
@@ -1529,7 +1594,39 @@ await test('auth consumers share config bootstrap without cancelling each other'
   assert.equal(calls.mock.callCount(), 2);
 });
 
-await test('groupTasks by due keeps closed tasks in Completed and hasActiveFeedFilter ignores stale activity filters', () => {
+nodeTest('aborted token verification reports stopped sync and releases a late response', async t => {
+  const auth = createSyncAuth('/api');
+  const lifetime = new AbortController();
+  const unbind = auth.bindUi({
+    signal: lifetime.signal,
+    ui: () => Promise.resolve({ openModal, toast }),
+    modalOpen: () => false,
+    modalIdle: () => true,
+    onConnected: () => assert.fail('Cancelled verification connected sync'),
+  });
+  t.after(() => {
+    lifetime.abort();
+    unbind();
+    closeModal();
+  });
+  /** @type {PromiseWithResolvers<Response>} */
+  const request = Promise.withResolvers();
+  const verify = t.mock.method(globalThis, 'fetch', () => request.promise);
+  await auth.openTokenModal();
+  const modal = S.ui.modals.at(-1);
+  assert.equal(modal?.id, 'sync-auth');
+  assert.ok(modal.run);
+  const submitting = modal.run('token');
+  assert.ok(submitting instanceof Promise);
+  assert.equal(verify.mock.callCount(), 1);
+  lifetime.abort();
+  const response = Response.json({ ok: true });
+  request.resolve(response);
+  assert.equal(await submitting, 'Sync is no longer running.');
+  assert.equal(response.bodyUsed, true);
+});
+
+nodeTest('groupTasks by due keeps closed tasks in Completed and hasActiveFeedFilter ignores stale activity filters', () => {
   const state = createDefaultState();
   const project = createProject(state.data, { name: 'Alpha', key: 'AL' });
   const doneTask = createTask(state.data, { project: project.id, title: 'Finished', status: 'done', due: '2020-01-01' });
@@ -1576,11 +1673,5 @@ await test('groupTasks by due keeps closed tasks in Completed and hasActiveFeedF
     } else {
       S.ui['actProject'] = prevProject;
     }
-  }
-});
-
-after(() => {
-  for (const [index, key] of globalKeys.entries()) {
-    restoreProp(globalThis, key, originalGlobals[index]);
   }
 });

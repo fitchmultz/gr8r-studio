@@ -13,7 +13,7 @@ import {
   updateSubtask,
 } from '../src/core/domain/actions.js';
 import { mentionsWorkspaceOwner } from '../src/core/domain/activity.js';
-import { DomainError, createDefaultState, isPlainObject } from '../src/core/domain/base.js';
+import { rowsOf, DomainError, createDefaultState, isPlainObject } from '../src/core/domain/base.js';
 import { applyTaskPatch } from '../src/core/domain/edit-task.js';
 import { childrenOfTask, commentsOfTask, openDepsOfTask, requireProject, requireTask, resolveMember, resolveTask } from '../src/core/domain/lookups.js';
 import { formatTaskForApi, indexById, queryTasks, taskFormatter } from '../src/core/domain/query.js';
@@ -31,8 +31,10 @@ import {
   positiveInt,
   readNotifPrefs,
   readTz,
+  requireAttachableBlob,
 } from './api-input.js';
 import { IdempotencyConflictError, StaleRevisionError } from './sqlite-deltas.js';
+import { isValidAttachment, isValidTaskKey } from './sync-validation.js';
 import { editWorkspace } from './workspace-draft.js';
 
 /**
@@ -119,7 +121,7 @@ const resolveEffectiveAssignee = (data, patchBody, targetBefore, hasComment) =>
 /** @param {WorkspaceData} data @param {Body} body @param {WorkspaceTask} target @param {string} rawComment @param {{ by: string; agent: string | null; notifsBefore: number; trimmed: string }} info */
 function addPatchComment(data, body, target, rawComment, { by, agent, notifsBefore, trimmed }) {
   const normalizedSnippet = trimmed.replace(/\s+/g, ' ').trim();
-  const notifs = Array.isArray(data.notifs) ? data.notifs : [];
+  const notifs = rowsOf(data.notifs);
   const addedNotifs = notifs.slice(0, notifs.length - notifsBefore);
   const statusFolded = addedNotifs.some(n => n.task === target.id && n.type === 'update' && n.snippet === normalizedSnippet);
   const needsOwner = bool(body['needsOwner'], 'needsOwner');
@@ -164,7 +166,7 @@ function patchTask(req, { data, prefs }, targetBefore, body) {
     throw new DomainError('Comment text cannot be empty', 400);
   }
   const { by, agent } = actorOpts(data, body, req);
-  const notifsBefore = Array.isArray(data.notifs) ? data.notifs.length : 0;
+  const notifsBefore = rowsOf(data.notifs).length;
   const trimmed = typeof rawComment === 'string' ? rawComment.trim() : '';
   const closing = isClosedStatus(patchBody['status']) && !isClosedStatus(targetBefore.status);
   const tasks = closing ? indexById(data.tasks) : null;
@@ -238,6 +240,34 @@ function handleTasksGet(ctx) {
   ctx.send(200, { rev, tasks });
 }
 
+/** @param {Body} body @param {ApiCtx['hasAttachableBlob']} hasAttachableBlob @returns {Body} */
+function taskCreateInput(body, hasAttachableBlob) {
+  const order = body['order'];
+  const key = body['key'];
+  if (order !== undefined && order !== null && (typeof order !== 'number' || !Number.isFinite(order))) {
+    throw new DomainError('order must be a number');
+  }
+  if (key !== undefined && key !== null && key !== '' && !isValidTaskKey(key)) {
+    throw new DomainError('Invalid task key');
+  }
+  const input = mapApiTaskInput(body, { mode: 'create' });
+  const attachments = input['attachments'];
+  if (!Array.isArray(attachments)) {
+    return input;
+  }
+  /** @type {readonly unknown[]} */
+  const items = attachments;
+  const normalized = [];
+  for (const item of items) {
+    if (!isValidAttachment(item)) {
+      throw new DomainError('Invalid task attachment');
+    }
+    const id = requireAttachableBlob(item['blobId'], hasAttachableBlob);
+    normalized.push(id !== null && id !== item['blobId'] ? { ...item, blobId: id } : item);
+  }
+  return { ...input, attachments: normalized };
+}
+
 /** @param {ApiCtx} ctx @returns {Promise<void>} */
 async function handleTasksPost(ctx) {
   await ctx.replyMutate(201, (data, body) => {
@@ -255,7 +285,7 @@ async function handleTasksPost(ctx) {
         }
         const merged = { ...(body['project'] !== undefined && body['project'] !== '' ? { project: body['project'] } : {}), ...item };
         const needsOwnerRaw = item['needsOwner'] !== undefined ? item['needsOwner'] : body['needsOwner'];
-        return createTask(data, mapApiTaskInput(merged, { mode: 'create' }), {
+        return createTask(data, taskCreateInput(merged, ctx.hasAttachableBlob), {
           ...actor,
           needsOwner: bool(needsOwnerRaw, 'needsOwner'),
           sessionId: nullStr(item['sessionId'] ?? body['sessionId']),
@@ -266,7 +296,7 @@ async function handleTasksPost(ctx) {
     return {
       task: formatTaskForApi(
         data,
-        createTask(data, mapApiTaskInput(body, { mode: 'create' }), {
+        createTask(data, taskCreateInput(body, ctx.hasAttachableBlob), {
           ...actor,
           needsOwner: bool(body['needsOwner'], 'needsOwner'),
           sessionId: nullStr(body['sessionId']),
@@ -412,7 +442,7 @@ async function handleTaskItem(ctx, ref) {
       const t = requireTask(d, ref);
       const children = childrenOfTask(d, t.id);
       const format = children.length > 0 ? taskFormatter(d) : (/** @type {WorkspaceTask} */ task) => formatTaskForApi(d, task);
-      const activity = Array.isArray(d.activity) ? d.activity : [];
+      const activity = rowsOf(d.activity);
       return {
         rev,
         task: format(t),

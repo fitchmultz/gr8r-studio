@@ -13,6 +13,7 @@
   "sortPackageJson": false,
   "sortTailwindcss": false,
   "jsdoc": false,
+  "overrides": [{ "files": ["roam/plugin.ts"], "options": { "singleQuote": false } }],
   "ignorePatterns": [
     "dist/**",
     "node_modules/**",

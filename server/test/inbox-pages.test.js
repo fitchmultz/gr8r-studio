@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import test, { after } from 'node:test';
+import { after, test as nodeTest } from 'node:test';
 import { createDefaultState } from '../../src/core/domain/base.js';
 import { adoptSyncedState } from '../../src/core/store.js';
 import { createNeedsInboxController } from '../../src/features/mission-control.js';
@@ -75,12 +75,17 @@ const hooks = registerHooks({
 const { inboxCoverage, loadNeedsInbox, needsInboxData } = await import('../../src/features/needs-inbox.js');
 hooks.deregister();
 
-await test('Mission Control pages through older unread blockers', async t => {
+nodeTest('Mission Control pages through older unread blockers', async t => {
   const state = createDefaultState();
   state.data.notifs = [];
   state.data.unreadInboxCount = 201;
   adoptSyncedState(5, state);
-  const notifications = Array.from({ length: 201 }, (_, i) => ({ id: `n${i}`, type: 'blocker', read: false }));
+  const notifications = Array.from({ length: 201 }, (_, i) => ({
+    id: `n${i}`,
+    type: 'blocker',
+    read: false,
+    ...(i === 200 ? { at: null } : { at: 1000 - i }),
+  }));
   /** @type {number[]} */
   const offsets = [];
   t.mock.method(globalThis, 'fetch', async (/** @type {string | URL | Request} */ path) => {
@@ -113,9 +118,10 @@ await test('Mission Control pages through older unread blockers', async t => {
     ids,
     notifications.map(n => n.id),
   );
+  assert.equal(needsInboxData().notifs.at(-1)?.at, undefined);
 });
 
-await test('dismissing an older inbox item invalidates a page already loading', async () => {
+nodeTest('dismissing an older inbox item invalidates a page already loading', async () => {
   const { data } = createDefaultState();
   data.notifs = [];
   data.unreadInboxCount = 2;
@@ -142,7 +148,8 @@ await test('dismissing an older inbox item invalidates a page already loading', 
   );
 });
 
-await test('Mission Control rejects invalid inbox revision and total before adopting rows', async t => {
+nodeTest('Mission Control rejects invalid inbox revision and total before adopting rows', async t => {
+  assert.equal(globalThis.localStorage, fakeStorage);
   const state = createDefaultState();
   state.data.notifs = [];
   state.data.unreadInboxCount = 1;

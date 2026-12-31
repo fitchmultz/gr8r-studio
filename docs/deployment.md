@@ -23,7 +23,7 @@ such as default nginx that omits `X-Forwarded-*` headers and rewrites `Host` to
 `GR8R_TOKEN`.
 
 ```bash
-npm ci
+npm ci --ignore-scripts
 # Set GR8R_TOKEN in the server environment first.
 npm run build:server    # equivalent to: VITE_SYNC_URL=/api npm run build
 npm --prefix server start    # app + sync API on 127.0.0.1:4180
@@ -95,6 +95,7 @@ ssh m1-mbp '
   set -eu
   cd ~/Projects/gr8r-studio
   git pull --ff-only origin main
+  npm ci --ignore-scripts
   npm run build:server
   grep -q "/api/config" dist/assets/*.js
 '

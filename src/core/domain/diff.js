@@ -196,7 +196,7 @@ function diffKeyedList(baseArr, nextArr, diffItem) {
   return Object.keys(changes).length === 0 ? null : changes;
 }
 
-/** @template {{id?:string}} Row @param {Row[]} list @param {string[]} orderIds @returns {Row[]} */
+/** @template {{id?:string}} Row @param {Row[]} list @param {string[] | undefined} orderIds @returns {Row[]} */
 export function reorderByIds(list, orderIds) {
   if (!Array.isArray(orderIds) || orderIds.length === 0) {
     return list;
@@ -224,7 +224,7 @@ export function reorderByIds(list, orderIds) {
 
 /** @template {{id?:string}} Row @param {Row[]} targetArr @param {ListPatch<Row>|null} diff @param {{filterCreated?:(row:Row)=>boolean,onAdjust?:()=>void}} options @returns {Row[]} */
 export function applyGenericKeyedList(targetArr, diff, { filterCreated, onAdjust } = {}) {
-  let list = Array.isArray(targetArr) ? targetArr : [];
+  let list = rowsOf(targetArr);
   if (!diff) {
     return list;
   }

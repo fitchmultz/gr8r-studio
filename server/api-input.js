@@ -1,6 +1,7 @@
-import { DomainError, isPlainObject } from '../src/core/domain/base.js';
+import { rowsOf, DomainError, isPlainObject, optionalBoolean } from '../src/core/domain/base.js';
 import { findMember, findProject, findTask, resolveMember } from '../src/core/domain/lookups.js';
 import { normalizeAgentName } from '../src/core/domain/validation.js';
+import { normalizeBlobRef } from './blobs.js';
 import { hasUnsafeOwnKeys } from './sqlite-deltas.js';
 
 /**
@@ -44,13 +45,19 @@ export const nullStr = v => (typeof v === 'string' ? v : null);
 
 /** @param {unknown} v @param {string} [name] @returns {boolean} */
 export function bool(v, name = 'field') {
-  if (v === undefined) {
-    return false;
+  return optionalBoolean(v, name) ?? false;
+}
+
+/** @param {unknown} raw @param {ApiCtx['hasAttachableBlob']} hasAttachableBlob @returns {string | null} */
+export function requireAttachableBlob(raw, hasAttachableBlob) {
+  const id = normalizeBlobRef(raw);
+  if (id === 'invalid') {
+    throw new DomainError('Invalid blobId: expected 64-char sha256 hex', 400);
   }
-  if (typeof v !== 'boolean') {
-    throw new DomainError(`${name} must be a boolean`, 400);
+  if (id !== null && hasAttachableBlob && !hasAttachableBlob(id)) {
+    throw new DomainError('Blob not found on server; upload via POST /api/blobs first', 409);
   }
-  return v;
+  return id;
 }
 
 /** @param {unknown} v @returns {number | null | undefined} */
@@ -113,10 +120,10 @@ export function parseNonNegRev(v, name) {
 }
 
 /** @param {WorkspaceData} d @returns {number} */
-export const countUnread = d => (Array.isArray(d.notifs) ? d.notifs.filter(n => n.read !== true).length : 0);
+export const countUnread = d => rowsOf(d.notifs).filter(n => n.read !== true).length;
 /** @param {WorkspaceState['prefs'] | null | undefined} prefs @returns {string | undefined} */
 export const readTz = prefs => (prefs ? prefs.tz : undefined);
-/** @param {WorkspaceData} data @returns {WorkspaceData['notifPrefs'] | undefined} */
+/** @param {Partial<WorkspaceData>} data @returns {WorkspaceData['notifPrefs'] | undefined} */
 export const readNotifPrefs = data => (isPlainObject(data.notifPrefs) ? data.notifPrefs : undefined);
 
 /** @param {WorkspaceData} data @param {unknown} rawBy @returns {string} */
@@ -197,8 +204,8 @@ export function parseJsonBody(raw) {
 
 /** @param {WorkspaceData} d @returns {WorkspaceProject[]} */
 export function orderedProjects(d) {
-  const projOrder = Array.isArray(d.projOrder) ? d.projOrder : [];
-  const projects = Array.isArray(d.projects) ? d.projects : [];
+  const projOrder = rowsOf(d.projOrder);
+  const projects = rowsOf(d.projects);
   const orderedIds = new Set(projOrder);
   const ordered = projOrder.map(id => findProject(d, id)).filter(p => p !== null);
   return [...ordered, ...projects.filter(p => !orderedIds.has(p.id))];
