@@ -633,6 +633,9 @@ export default function gr8rExtension(pi) {
   /** @type {Set<string>} */
   const tempDirs = new Set();
   const transports = new Gr8rTransports();
+  discovery(pi);
+  // Pi awaits shutdown handlers in registration order. Drain recovery before releasing its transports.
+  registerRecovery(pi, transports);
   if (typeof pi.on === 'function') {
     pi.on('session_shutdown', async () => {
       /** @type {PromiseSettledResult<void>[]} */
@@ -649,8 +652,6 @@ export default function gr8rExtension(pi) {
       }
     });
   }
-  discovery(pi);
-  registerRecovery(pi, transports);
   if (typeof pi.registerCommand === 'function') {
     pi.registerCommand('gr8r', {
       description: 'View claimed or in-progress tasks by project or open a task by key',

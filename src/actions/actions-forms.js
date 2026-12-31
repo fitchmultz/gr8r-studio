@@ -12,7 +12,7 @@ import { createTask, applyPatch, openTask } from './actions-tasks.js';
 import { newProject } from './actions-projects.js';
 import { handleFiles } from './actions-spec-upload.js';
 /** @import { ActionTarget } from './actions-state.js' */
-/** @import { ActionModal, TaskForm } from '../../types/fork-domain.js' */
+/** @import { ActionModal, TaskForm } from '../../types/workspace-ui.js' */
 /** @import { TaskInput, WorkspaceTask } from '../../types/fork-domain.js' */
 
 /** @param {ActionTarget} el */

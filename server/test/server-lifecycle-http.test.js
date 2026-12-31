@@ -15,7 +15,7 @@ import { startServer } from '../server.js';
 import { WORKSPACE_TABLES } from '../sqlite-deltas.js';
 import { bareHost, isTrustedPrivateRequest } from '../trust-auth.js';
 import { parse, required, rows, string } from './json-helpers.js';
-import { auth, boundPort, jsonBody, markedState, rawGet, sqliteDir, startStandaloneServer, withServer, workspaceData } from './server-harness.js';
+import { auth, boundPort, jsonBody, keyedWrite, markedState, rawGet, sqliteDir, startStandaloneServer, withServer, workspaceData } from './server-harness.js';
 
 await test('rejects requests without a valid token', async t => {
   const { base } = await withServer(t);
@@ -176,25 +176,63 @@ await test('concurrent and repeated close calls share a single SQLite shutdown',
   assert.ok(!fs.existsSync(`${srv.dataFile}-wal`));
 });
 
-await test('embedded server shutdown bounds the drain of an unfinished POST', { timeout: 8000 }, async t => {
-  const srv = await startServer({ token: 'secret', dataFile: path.join(sqliteDir(t), 'state.sqlite') });
-  t.after(() => srv.close());
-  const req = http.request(`http://127.0.0.1:${String(srv.port)}/api/sync`, {
+await test('embedded shutdown cancels a stalled keyed POST and its queued duplicate without committing either', { timeout: 8000 }, async t => {
+  const srv = await withServer(t);
+  assert.equal((await keyedWrite(srv.base, 'projects', { name: 'Shutdown test', key: 'STOP' }, 'project')).status, 201);
+  const logged = t.mock.method(console, 'error', () => {});
+  const task = { project: 'STOP', title: 'Retry after shutdown' };
+  const body = JSON.stringify(task);
+  const key = 'shutdown';
+  const url = `${srv.base}/api/tasks`;
+  /** @type {http.RequestOptions} */
+  const options = {
     method: 'POST',
-    headers: { ...auth, Expect: '100-continue', 'Content-Length': 2 },
-  });
+    agent: false,
+    headers: { ...auth, 'Idempotency-Key': key, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+  };
+  const stalled = http.request(url, options);
   t.after(() => {
-    req.destroy();
+    stalled.destroy();
   });
-  const disconnected = once(req, 'error');
-  req.write('{');
-  await once(req, 'continue');
+  const stalledReset = once(stalled, 'error');
+  const accepted = once(srv.server, 'request');
+  stalled.write(body.slice(0, 1));
+  await accepted;
+  const duplicate = http.request(url, options);
+  const duplicateReset = once(duplicate, 'error');
+  t.after(() => {
+    duplicate.destroy();
+  });
+  /** @type {PromiseWithResolvers<void>} */
+  const drained = Promise.withResolvers();
+  srv.server.once('request', incoming => incoming.once('end', drained.resolve));
+  duplicate.end(body);
+  await drained.promise;
   await srv.close();
-  /** @type {unknown} */
-  const err = (await disconnected)[0];
-  assert.ok(err instanceof Error && 'code' in err);
-  assert.equal(err.code, 'ECONNRESET');
+  for (const reset of [stalledReset, duplicateReset]) {
+    /** @type {unknown} */
+    const err = (await reset)[0];
+    assert.ok(err instanceof Error && 'code' in err);
+    assert.equal(err.code, 'ECONNRESET');
+  }
   assert.ok(!fs.existsSync(`${srv.dataFile}-wal`));
+
+  const reopened = await startServer({ token: 'secret', dataFile: srv.dataFile, distDir: srv.tmp });
+  try {
+    const base = `http://127.0.0.1:${String(reopened.port)}`;
+    assert.equal((await jsonBody(await fetch(base + '/api/status', { headers: auth })))['rev'], 1);
+    const retry = await keyedWrite(base, 'tasks', task, key);
+    assert.equal(retry.status, 201);
+    assert.equal(retry.replay, null);
+    assert.deepEqual(await keyedWrite(base, 'tasks', task, key), { ...retry, replay: 'true' });
+    assert.equal((await jsonBody(await fetch(base + '/api/status', { headers: auth })))['rev'], 2);
+    assert.deepEqual(
+      logged.mock.calls.map(call => call.arguments),
+      [],
+    );
+  } finally {
+    await reopened.close();
+  }
 });
 
 await test('standalone server startup rejects when the requested port is occupied', { timeout: 5000 }, async t => {

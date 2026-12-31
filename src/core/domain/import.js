@@ -1,5 +1,5 @@
 import { PCOLORS, PR, PSTAT, ST, VIEW_FILTER_FIELD_KEYS, VIEW_GROUP_LABELS, VIEW_MODES, VIEW_SORT_LABELS } from '../constants.js';
-import { DomainError, DEFAULT_PREFS, createDefaultState, UNSAFE_OBJECT_IDS, isPlainObject } from './base.js';
+import { rowsOf, DomainError, DEFAULT_PREFS, createDefaultState, UNSAFE_OBJECT_IDS, isPlainObject } from './base.js';
 import { validateOptionalDate, validateRecur } from './validation.js';
 import { normalizeTaskPrLinks } from './links.js';
 /** @import { ViewFilter, WorkspaceData, WorkspaceState } from '../../../types/fork-domain.js' */
@@ -259,10 +259,10 @@ export function validateWorkspaceImport(raw) {
     for (const t of normalized.data.tasks) {
       t.priority = t.priority ?? 'none';
       t.recur = validateRecur(t.recur);
-      t.subtasks = Array.isArray(t.subtasks) ? t.subtasks : [];
-      t.labels = Array.isArray(t.labels) ? t.labels : [];
-      t.deps = Array.isArray(t.deps) ? t.deps : [];
-      t.attachments = Array.isArray(t.attachments) ? t.attachments : [];
+      t.subtasks = rowsOf(t.subtasks);
+      t.labels = rowsOf(t.labels);
+      t.deps = rowsOf(t.deps);
+      t.attachments = rowsOf(t.attachments);
       t.prs = normalizeTaskPrLinks(t.prs);
     }
   }
@@ -301,7 +301,7 @@ export function validateWorkspaceImport(raw) {
         throw new DomainError('Invalid workspace export: task has an invalid priority.', 400);
       }
       validateRecur(t.recur);
-      if ('subtasks' in t && (!Array.isArray(t.subtasks) || t.subtasks.some(s => !isPlainObject(s) || !isSafeRecordId(s.id)))) {
+      if ('subtasks' in t && !validSubtasks(t.subtasks)) {
         throw new DomainError('Invalid workspace export: malformed task subtasks.', 400);
       }
     }
@@ -325,6 +325,11 @@ export function validateWorkspaceImport(raw) {
     }
   }
 }
+/** @param {unknown} value */
+function validSubtasks(value) {
+  return Array.isArray(value) && value.every((/** @type {unknown} */ item) => isPlainObject(item) && isSafeRecordId(item['id']));
+}
+
 /** @param {Record<string,unknown>} data @returns {asserts data is WorkspaceData} */
 function assertCollections(data) {
   const template = createDefaultState().data;

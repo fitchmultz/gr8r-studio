@@ -92,13 +92,35 @@ export function optionalString(value, message) {
   return value;
 }
 
-/** @param {unknown} value @param {string} message @returns {unknown[]} */
-export function optionalArray(value, message) {
-  if (value === undefined || value === null) {
-    return [];
+/** @param {unknown} value @param {string} name @returns {boolean | undefined} */
+export function optionalBoolean(value, name) {
+  if (value === undefined) {
+    return;
   }
+  if (typeof value !== 'boolean') {
+    throw new DomainError(`${name} must be a boolean`);
+  }
+  return value;
+}
+
+/** @param {string | undefined} id @param {{id: string}[]} rows @param {string} kind @returns {string | undefined} */
+export function validateNewRecordId(id, rows, kind) {
+  if (id === undefined) {
+    return;
+  }
+  if (id.trim() === '' || UNSAFE_OBJECT_IDS.has(id)) {
+    throw new DomainError(`Invalid ${kind} id "${id}"`);
+  }
+  if (rowsOf(rows).some(row => row.id === id)) {
+    throw new DomainError(`${kind} id "${id}" already exists`, 409);
+  }
+  return id;
+}
+
+/** @template Row @param {Row[] | undefined | null} value @param {string} name @returns {Row[]} */
+export function requireArray(value, name) {
   if (!Array.isArray(value)) {
-    throw new DomainError(message);
+    throw new DomainError(name + ' must be an array');
   }
   return value;
 }

@@ -1,6 +1,17 @@
 import { isClosedStatus } from '../constants.js';
 import { formatDateWith, todayDate, uid } from '../dates.js';
-import { DomainError, DEFAULT_CLAIM_TTL_MS, UNSAFE_OBJECT_IDS, notificationPreferences, hasText, hasNumber, nonEmpty, optionalString } from './base.js';
+import {
+  DomainError,
+  DEFAULT_CLAIM_TTL_MS,
+  UNSAFE_OBJECT_IDS,
+  notificationPreferences,
+  hasText,
+  hasNumber,
+  nonEmpty,
+  optionalString,
+  optionalBoolean,
+  rowsOf,
+} from './base.js';
 import { findMember, findProject, openDepsOfTask, isClaimActive, requireTask, resolveMember, validMemberId, requireSubtask } from './lookups.js';
 import { validateStatus, validateOptionalDate, normalizeAgentName, releasesClaim, assertClaimNotArchived, clearClaim, setClaim } from './validation.js';
 import { mentionsWorkspaceOwner, pushNotif, touchTask, logActivity } from './activity.js';
@@ -129,6 +140,7 @@ export function addSubtask(data, taskOrRef, fields, opts = {}) {
   const agent = normalizeAgentName(opts.agent);
   const t = requireTask(data, taskOrRef);
   const sub = normalizeSubtaskInput(data, typeof fields === 'string' ? { title: fields } : fields);
+  t.subtasks = rowsOf(t.subtasks);
   t.subtasks.push(sub);
   logActivity(data, 'added subtask to', t, `“${sub.title}”`, { by, agent, now });
   return sub;
@@ -176,9 +188,10 @@ export function updateSubtask(data, taskOrRef, subRef, patch = {}, opts = {}) {
         touchTask(data, t, now);
       }
     }
-    if (patch.done !== undefined && patch.done !== s.done) {
-      s.done = patch.done;
-      logActivity(data, s.done ? 'completed subtask on' : 'reopened subtask on', t, `“${s.title}”`, { by, agent, now });
+    const done = optionalBoolean(patch.done, 'done');
+    if (done !== undefined && done !== s.done) {
+      s.done = done;
+      logActivity(data, done ? 'completed subtask on' : 'reopened subtask on', t, `“${s.title}”`, { by, agent, now });
     }
   }
 }
@@ -248,9 +261,7 @@ export function addComment(data, taskOrRef, text, opts = {}) {
     text: txt,
     re: {},
   };
-  if (!Array.isArray(data.comments)) {
-    data.comments = [];
-  }
+  data.comments = rowsOf(data.comments);
   data.comments.push(c);
   attachMentionedPullRequests(t, txt);
   logActivity(data, 'commented on', t, '', { by, agent, now });

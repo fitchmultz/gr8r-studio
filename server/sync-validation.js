@@ -21,6 +21,8 @@ const isStrictObj = value =>
   isPlainObject(value) && Object.getPrototypeOf(value) === Object.prototype && !Object.keys(value).some(k => UNSAFE_OBJECT_IDS.has(k));
 /** @param {unknown} value @returns {value is string} */
 const isSafeStr = value => typeof value === 'string' && value.trim() !== '' && !UNSAFE_OBJECT_IDS.has(value);
+/** @param {unknown} value @returns {value is string} */
+export const isValidTaskKey = value => typeof value === 'string' && SAFE_KEY_RE.test(value);
 /** @param {unknown} value @returns {boolean} */
 const isStrArr = value => Array.isArray(value) && value.every(item => typeof item === 'string');
 /** @param {unknown} value @param {Record<string, unknown>} table @returns {boolean} */
@@ -39,12 +41,14 @@ function matchesSchema(row, spec) {
   return okS && okNS && okB && okN && okNN && okSA;
 }
 
-/** @param {unknown} sub @returns {boolean} */
-const isValidSubtask = sub => isStrictObj(sub) && isSafeStr(sub['id']) && matchesSchema(sub, { s: ['title', 'note'], ns: ['assignee', 'due'], b: ['done'] });
+/** @param {PlainRecord} sub @returns {boolean} */
+const isValidSubtaskFields = sub => matchesSchema(sub, { s: ['title', 'note'], ns: ['assignee', 'due'], b: ['done'] });
 /** @param {unknown} ms @returns {boolean} */
 const isValidMilestone = ms => isStrictObj(ms) && matchesSchema(ms, { s: ['name', 'date'] });
-/** @param {unknown} att @returns {boolean} */
-const isValidAttachment = att => isStrictObj(att) && matchesSchema(att, { s: ['id', 'name', 'blobId', 'url', 'mime', 'dataUrl'], n: ['sizeBytes'] });
+/** @param {PlainRecord} att @returns {boolean} */
+const isValidAttachmentFields = att => matchesSchema(att, { s: ['id', 'name', 'blobId', 'url', 'mime', 'dataUrl'], n: ['sizeBytes'] });
+/** @param {unknown} att @returns {att is PlainRecord} */
+export const isValidAttachment = att => isStrictObj(att) && isValidAttachmentFields(att);
 /** @param {unknown} v @returns {boolean} */
 const isOptNullPrTime = v => v === undefined || v === null || typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v));
 /** @param {unknown} pr @returns {boolean} */
@@ -70,7 +74,7 @@ const isValidFilter = f =>
 
 /** @param {PlainRecord} row @returns {boolean} */
 const isValidTaskLists = row =>
-  (row['subtasks'] === undefined || (Array.isArray(row['subtasks']) && row['subtasks'].every(isValidSubtask))) &&
+  (row['subtasks'] === undefined || isValidKeyedRows(row['subtasks'], isValidSubtaskFields)) &&
   (row['attachments'] === undefined || (Array.isArray(row['attachments']) && row['attachments'].every(isValidAttachment))) &&
   (row['prs'] === undefined || (Array.isArray(row['prs']) && row['prs'].every(isValidPr))) &&
   (row['receipt'] === undefined || row['receipt'] === null || isStrictObj(row['receipt'])) &&
@@ -82,8 +86,8 @@ const isValidTaskLists = row =>
   });
 
 /** @param {PlainRecord} row @returns {boolean} */
-function isValidTaskRow(row) {
-  if (typeof row['title'] !== 'string' || (row['key'] !== undefined && (typeof row['key'] !== 'string' || !SAFE_KEY_RE.test(row['key'])))) {
+function isValidTaskFields(row) {
+  if (row['key'] !== undefined && !isValidTaskKey(row['key'])) {
     return false;
   }
   if (row['project'] !== undefined && !isSafeStr(row['project'])) {
@@ -93,13 +97,16 @@ function isValidTaskRow(row) {
     isOptEnum(row['status'], ST) &&
     (row['priority'] === null || isOptEnum(row['priority'], PR)) &&
     matchesSchema(row, {
-      s: ['desc', 'descMd', 'prevStatus', 'lastAgent'],
+      s: ['title', 'desc', 'descMd', 'prevStatus', 'lastAgent'],
       n: ['created', 'updated', 'order'],
       nn: ['completedAt', 'canceledAt', 'archivedAt', 'claimedAt', 'claimExpiresAt'],
     }) &&
     isValidTaskLists(row)
   );
 }
+
+/** @param {PlainRecord} row @returns {boolean} */
+const isValidTaskRow = row => typeof row['title'] === 'string' && isValidTaskFields(row);
 
 /** @param {unknown} sort @returns {boolean} */
 const isValidSort = sort =>
@@ -168,21 +175,74 @@ const PREFS_SCHEMA = {
 };
 const WS_SCHEMA = { s: ['id', 'name', 'url', 'c', 'plan'], b: ['brand'] };
 
-/** @param {string} table @param {unknown} rows @returns {boolean} */
-function isValidSyncCollection(table, rows) {
+/** @param {unknown} rows @param {(row: PlainRecord) => boolean} validate @returns {boolean} */
+function isValidKeyedRows(rows, validate) {
   if (!Array.isArray(rows)) {
     return false;
   }
-  const validate = Object.hasOwn(ROW_VALIDATORS, table) ? ROW_VALIDATORS[table] : undefined;
   /** @type {Set<string>} */
   const seen = new Set();
   for (const row of rows) {
-    if (!isStrictObj(row) || !isSafeStr(row['id']) || seen.has(row['id']) || (validate && !validate(row))) {
+    if (!isStrictObj(row) || !isSafeStr(row['id']) || seen.has(row['id']) || !validate(row)) {
       return false;
     }
     seen.add(row['id']);
   }
   return true;
+}
+
+/** @param {unknown} patch @param {(set: PlainRecord) => boolean} validate @returns {boolean} */
+function isValidFieldPatch(patch, validate) {
+  return (
+    patch === undefined ||
+    (isStrictObj(patch) &&
+      (patch['set'] === undefined || (isStrictObj(patch['set']) && validate(patch['set']))) &&
+      (patch['deleted'] === undefined || isStrArr(patch['deleted'])))
+  );
+}
+
+/** @param {unknown} patch @param {(row: PlainRecord) => boolean} validate @param {(update: unknown) => boolean} [updated] @returns {boolean} */
+function isValidListPatch(patch, validate, updated = item => isValidFieldPatch(item, validate)) {
+  return (
+    patch === undefined ||
+    (isStrictObj(patch) &&
+      (patch['created'] === undefined || isValidKeyedRows(patch['created'], validate)) &&
+      (patch['order'] === undefined || isStrArr(patch['order'])) &&
+      (patch['deleted'] === undefined || isStrArr(patch['deleted'])) &&
+      isOptMap(patch['updated'], updated))
+  );
+}
+
+/** @param {unknown} update @returns {boolean} */
+function isValidTaskUpdate(update) {
+  return (
+    isStrictObj(update) &&
+    isValidFieldPatch(update['fields'], isValidTaskFields) &&
+    isValidListPatch(update['subtasks'], isValidSubtaskFields) &&
+    isValidListPatch(update['attachments'], isValidAttachmentFields) &&
+    (update['base'] === undefined || (isStrictObj(update['base']) && matchesSchema(update['base'], { sa: ['labels', 'deps'] })))
+  );
+}
+
+/** @param {unknown} update @param {(set: PlainRecord) => boolean} validate @returns {boolean} */
+function isValidCommentUpdate(update, validate) {
+  return isStrictObj(update) && isValidFieldPatch(update['fields'], validate) && isValidFieldPatch(update['re'], set => Object.values(set).every(isStrArr));
+}
+
+/** @param {PlainRecord} patch @returns {boolean} */
+export function isValidWorkspacePatch(patch) {
+  return Object.entries(ROW_VALIDATORS).every(([table, validate]) => {
+    if (table === 'activity') {
+      return patch['activityAdded'] === undefined || isValidKeyedRows(patch['activityAdded'], validate);
+    }
+    if (table === 'tasks') {
+      return isValidListPatch(patch[table], validate, isValidTaskUpdate);
+    }
+    if (table === 'comments') {
+      return isValidListPatch(patch[table], validate, update => isValidCommentUpdate(update, validate));
+    }
+    return isValidListPatch(patch[table], validate);
+  });
 }
 
 /** @param {unknown} prefs @returns {boolean} */
@@ -230,7 +290,8 @@ export function isValidSyncState(state) {
   }
   for (const table of SYNC_ROW_COLLECTIONS) {
     const rows = state['data'][table];
-    if (rows !== undefined && !isValidSyncCollection(table, rows)) {
+    const validate = ROW_VALIDATORS[table];
+    if (rows !== undefined && (validate === undefined || !isValidKeyedRows(rows, validate))) {
       return false;
     }
   }

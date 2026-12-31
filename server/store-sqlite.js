@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
-import { isPlainObject } from '../src/core/domain/base.js';
+import { rowsOf, isPlainObject } from '../src/core/domain/base.js';
 import {
   FEEDS,
   FEED_SET,
@@ -172,8 +172,8 @@ export class SqliteWorkspaceStore {
   /** @param {CommitDelta} delta @param {WorkspaceState} previous @param {WorkspaceState} next @returns {void} */
   #feedDelta(delta, previous, next) {
     const counts = {
-      activityTotal: Array.isArray(next.data.activity) ? next.data.activity.length : 0,
-      notifTotal: Array.isArray(next.data.notifs) ? next.data.notifs.length : 0,
+      activityTotal: rowsOf(next.data.activity).length,
+      notifTotal: rowsOf(next.data.notifs).length,
       unreadInboxCount: 0,
     };
     /** @type {FeedDeltaPayload} */
@@ -185,17 +185,17 @@ export class SqliteWorkspaceStore {
       const before = readTableRows(previous, table);
       const after = readTableRows(next, table);
       const limit = table === 'activity' ? LITE_ACTIVITY_LIMIT : LITE_NOTIFS_LIMIT;
-      const old = this.#pagesCache.get(Array.isArray(previous.data[table]) ? previous.data[table] : before) ?? feedPage(before, limit);
+      const old = this.#pagesCache.get(rowsOf(previous.data[table])) ?? feedPage(before, limit);
       // A stable sort keeps new events ahead of existing ties. No older
       // row outside the previous prefix can enter it on a pure prepend.
       const added = after.length - before.length;
       const prepend = added > 0 && before.every((row, i) => row === after[i + added]);
       const page = feedPage(prepend ? after.slice(0, added).concat(old) : after, limit);
       addRows(liteFeeds, table, diffRows(old, page));
-      const nextKey = Array.isArray(next.data[table]) ? next.data[table] : after;
+      const nextKey = rowsOf(next.data[table]);
       this.#pagesCache.set(nextKey, page);
     }
-    const notifsKey = Array.isArray(next.data.notifs) ? next.data.notifs : [];
+    const notifsKey = rowsOf(next.data.notifs);
     counts.unreadInboxCount = this.#unreadCache.get(notifsKey) ?? unreadCount(notifsKey);
     this.#unreadCache.set(notifsKey, counts.unreadInboxCount);
     delta.liteFeeds = liteFeeds;

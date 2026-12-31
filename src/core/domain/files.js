@@ -1,7 +1,7 @@
 import { uid } from '../dates.js';
 import { markdownToHtml } from '../markdown/to-html.js';
 import { htmlToMarkdown } from '../markdown/to-markdown.js';
-import { DomainError, UNSAFE_OBJECT_IDS, nonZero, hasText, nonEmpty, rowsOf, optionalString } from './base.js';
+import { DomainError, UNSAFE_OBJECT_IDS, nonZero, hasText, nonEmpty, rowsOf, optionalString, optionalBoolean, validateNewRecordId } from './base.js';
 import { findMember, findProject, findTask, visibleProjectsOf, resolveProject, requireProject, resolveTask, requireTask, resolveMember } from './lookups.js';
 import { normalizeAgentName } from './validation.js';
 import { logActivity, memberName } from './activity.js';
@@ -90,11 +90,11 @@ export function attachFileRecord(data, fields = {}, opts = {}) {
   const blobId = attachmentBlobId();
   const { sizeBytes, size, mime, url } = attachmentMetadata();
   const base = attachmentRecord();
-  data.files = Array.isArray(data.files) ? data.files : [];
+  data.files = rowsOf(data.files);
   const fileRec = { ...base, project: projObj.id, task: nonEmpty(taskObj?.id) ?? null };
   data.files.unshift(fileRec);
   if (taskObj) {
-    taskObj.attachments = Array.isArray(taskObj.attachments) ? taskObj.attachments : [];
+    taskObj.attachments = rowsOf(taskObj.attachments);
     taskObj.attachments.push({ ...base });
     logActivity(data, 'added a file to', taskObj, `“${name}”`, { by, agent, now });
   } else {
@@ -197,7 +197,7 @@ export function formatFileForApi(data, f) {
 
 /** @param {WorkspaceData} data @param {QueryFilters} filters */
 export function queryFiles(data, filters = {}) {
-  let list = Array.isArray(data.files) ? data.files.slice() : [];
+  let list = rowsOf(data.files).slice();
   const hasProject = Boolean(filters.project);
   if (hasProject) {
     const p = requireProject(data, filters.project);
@@ -260,6 +260,7 @@ export function slugifyDocSlug(raw) {
 
 /** @param {DocInput} input */
 function normalizeDocFields(input) {
+  optionalBoolean(input.pinned, 'pinned');
   const fields = typeof input.doc === 'string' && input.doc.trim() === '' ? { ...input, doc: null } : input;
   if (fields.slug === undefined) {
     return fields;
@@ -376,7 +377,7 @@ function insertDoc(data, fields, opts) {
   const by = opts.by !== undefined ? (nonEmpty(resolveMember(data, opts.by)) ?? data.me) : data.me;
   const agent = normalizeAgentName(opts.agent);
   const hasProject = Boolean(fields.project);
-  const p = hasProject ? requireProject(data, fields.project) : visibleProjectsOf(data, by)[0] || data.projects[0];
+  const p = hasProject ? requireProject(data, fields.project) : visibleProjectsOf(data, by)[0] || rowsOf(data.projects)[0];
   if (!p) {
     throw new DomainError('No project available for doc creation');
   }
@@ -384,15 +385,12 @@ function insertDoc(data, fields, opts) {
   if (title === '') {
     throw new DomainError('Doc title is required');
   }
-  data.docs = Array.isArray(data.docs) ? data.docs : [];
-  const rawId = hasText(fields.id) ? fields.id.trim() : uid('doc');
-  if (UNSAFE_OBJECT_IDS.has(rawId)) {
-    throw new DomainError(`Invalid doc id "${rawId}"`);
-  }
+  data.docs = rowsOf(data.docs);
+  const id = validateNewRecordId(nonEmpty(fields.id)?.trim(), data.docs, 'doc') ?? uid('doc');
   const slug = uniqueDocSlug(data, p.id, fields.slug ?? slugifyDocSlug(title));
   const body = resolveDocBodyInput(fields) ?? '';
   const doc = {
-    id: rawId,
+    id,
     project: p.id,
     slug,
     title,

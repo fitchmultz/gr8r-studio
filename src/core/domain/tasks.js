@@ -2,8 +2,8 @@ import { isClosedStatus } from '../constants.js';
 import { uid } from '../dates.js';
 import { stripHtml } from '../markdown/plain-text.js';
 import { markdownToHtml } from '../markdown/to-html.js';
-import { DomainError, isPlainObject, notificationPreferences, nonZero, nonEmpty, hasText, rowsOf } from './base.js';
-import { findTask, visibleProjectsOf, requireProject, resolveTask, requireTask, resolveMember, validMemberId } from './lookups.js';
+import { DomainError, isPlainObject, notificationPreferences, nonZero, nonEmpty, hasText, rowsOf, optionalBoolean, validateNewRecordId } from './base.js';
+import { visibleProjectsOf, requireProject, resolveTask, requireTask, resolveMember, validMemberId } from './lookups.js';
 import {
   validateStatus,
   validatePriority,
@@ -64,7 +64,7 @@ export function normalizeSubtaskInput(data, raw) {
     throw new DomainError('Subtask title cannot be empty');
   }
   /** @type {Subtask} */
-  const out = { id: nonEmpty(raw.id) ?? uid('s'), title, done: Boolean(raw.done) };
+  const out = { id: nonEmpty(raw.id) ?? uid('s'), title, done: optionalBoolean(raw.done, 'done') ?? false };
   if (raw.assignee !== undefined) {
     out.assignee = resolveMember(data, raw.assignee);
   }
@@ -83,7 +83,7 @@ export function createTask(data, fields = {}, opts = {}) {
   const by = opts.by ?? data.me;
   const agent = normalizeAgentName(opts.agent);
   const hasProject = Boolean(fields.project);
-  const project = hasProject ? requireProject(data, fields.project) : visibleProjectsOf(data, by)[0] || data.projects[0];
+  const project = hasProject ? requireProject(data, fields.project) : visibleProjectsOf(data, by)[0] || rowsOf(data.projects)[0];
   if (!project) {
     throw new DomainError('No project available for new task');
   }
@@ -181,8 +181,8 @@ export function createTask(data, fields = {}, opts = {}) {
   }
 
   function taskLinks() {
-    const nextId = nonEmpty(fields.id) ?? uid('t');
-    const candidate = { id: nextId, key: fields.key ?? findTask(data, nextId)?.key ?? nextId, project: p.id };
+    const nextId = validateNewRecordId(nonEmpty(fields.id), data.tasks, 'Task') ?? uid('t');
+    const candidate = { id: nextId, key: fields.key ?? nextId, project: p.id };
     const nextDeps = fields.deps !== undefined ? resolveDepIds(data, p.id, fields.deps, candidate) : [];
     if (nextDeps.length > 0) {
       assertAcyclicDeps(data, { ...candidate, deps: nextDeps });
@@ -234,7 +234,7 @@ export function duplicateTask(data, taskOrRef, opts = {}) {
     }
     return targetProject.id === src.project ? activeProjectParent(data, targetProject.id, src.parent, null) : null;
   }
-  const sourceAttachments = Array.isArray(src.attachments) ? src.attachments : [];
+  const sourceAttachments = rowsOf(src.attachments);
   const sourceFiles = new Map(rowsOf(data.files).map(f => [f.id, f]));
   const clonedAttachments = Array.from(sourceAttachments, a => ({
     ...structuredClone(a),
@@ -289,7 +289,7 @@ export function duplicateTask(data, taskOrRef, opts = {}) {
     delete copy.claimedBy;
     delete copy.claimedAt;
     if (clonedAttachments.length > 0) {
-      data.files = Array.isArray(data.files) ? data.files : [];
+      data.files = rowsOf(data.files);
       for (let i = clonedAttachments.length - 1; i >= 0; i -= 1) {
         const cloned = clonedAttachments[i];
         const sourceId = sourceAttachments[i]?.id;
@@ -316,8 +316,9 @@ export function deleteTasks(data, idsOrRefs) {
   const removed = data.tasks.filter(t => set.has(t.id));
   data.tasks = data.tasks.filter(t => !set.has(t.id));
   data.tasks.forEach(t => {
-    if (!Array.isArray(t.deps) || t.deps.some(id => set.has(id))) {
-      t.deps = rowsOf(t.deps).filter(d => !set.has(d));
+    const deps = rowsOf(t.deps);
+    if (t.deps !== deps || deps.some(id => set.has(id))) {
+      t.deps = deps.filter(d => !set.has(d));
     }
     if (hasText(t.parent) && set.has(t.parent)) {
       t.parent = null;
@@ -327,11 +328,11 @@ export function deleteTasks(data, idsOrRefs) {
     }
   });
   data.comments = rowsOf(data.comments).filter(c => !set.has(c.task));
-  if (Array.isArray(data.files)) {
-    data.files = data.files.filter(f => isPlainObject(f) && (!hasText(f.task) || !set.has(f.task)));
+  if (rowsOf(data.files).length > 0) {
+    data.files = data.files.filter(isPlainObject).filter(f => !hasText(f.task) || !set.has(f.task));
   }
-  if (Array.isArray(data.notifs)) {
-    data.notifs = data.notifs.filter(n => isPlainObject(n) && (!hasText(n.task) || !set.has(n.task)));
+  if (rowsOf(data.notifs).length > 0) {
+    data.notifs = data.notifs.filter(isPlainObject).filter(n => !hasText(n.task) || !set.has(n.task));
   }
   return removed;
 }

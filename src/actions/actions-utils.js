@@ -4,7 +4,7 @@ import { D, S } from '../core/store.js';
 import { toast } from '../ui/toast.js';
 import { render } from '../shell/render.js';
 import { closeModal, openModal } from '../overlays/modals.js';
-/** @import { ActionModal } from '../../types/fork-domain.js' */
+/** @import { ActionModal } from '../../types/workspace-ui.js' */
 
 /** @param {{ title: string; body: string; ok: string; run: () => unknown; typeName?: string; icon?: string; danger?: boolean }} o */
 export function confirmDlg(o) {
@@ -40,15 +40,6 @@ export async function copy(text, msg = 'Link copied') {
   } catch {
     toast("Copy isn't available here — " + text, { kind: 'info', ms: 6000 });
   }
-}
-/** @param {string} id @param {number} ms @param {() => void} fn */
-export function loadingBtn(id, ms, fn) {
-  const b = document.getElementById(id);
-  if (b) {
-    b.classList.add('is-loading');
-    b.setAttribute('aria-busy', 'true');
-  }
-  setTimeout(fn, ms);
 }
 export function curProjectId() {
   if (ui.route === 'project') {

@@ -14,7 +14,7 @@ for (const viewport of [DESKTOP, PHONE]) {
   await it(`edits native Gr8r settings and never renders a saved token at ${viewport.width}px`, async () => {
     const page = await componentPage({ as: 'owner', viewport, facets: [{ name: 'fitchmultz.gr8r', facet: gr8rWeb }] });
     const thing = (await page.things.placesIn(page.pi)).map(place => idOf(Gr8rSettingsKind, place)).find(id => id !== undefined);
-    assert.ok(thing, 'settings are seeded at Pi');
+    assert.ok(thing !== undefined && thing.length > 0, 'settings are seeded at Pi');
     page.render(<ThingPart part="Settings" readOnly={false} thing={thing} workspace={page.pi} />);
     const { screen, user } = page;
     const toggle = await screen.findByRole('switch', { name: 'Enable gr8r tool' });
@@ -87,7 +87,7 @@ for (const viewport of [DESKTOP, PHONE]) {
 await it('clears the draft and lets an admin remove an inactive token after the fallback server changes', async () => {
   const page = await componentPage({ as: 'owner', facets: [{ name: 'fitchmultz.gr8r', facet: gr8rWeb }] });
   const thing = (await page.things.placesIn(page.pi)).map(place => idOf(Gr8rSettingsKind, place)).find(id => id !== undefined);
-  assert.ok(thing);
+  assert.ok(thing !== undefined && thing.length > 0);
   const previous = 'https://old-fallback.gr8r.example';
   const updated = 'https://new-fallback.gr8r.example';
   await setGr8rFallbackUrl(previous);

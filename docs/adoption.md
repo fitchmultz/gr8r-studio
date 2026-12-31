@@ -1,40 +1,24 @@
-# Standards Adoption and Fork Ownership Boundaries
+# Standards adoption and fork ownership
 
-- **Authoritative pinned record:** [.fitchhub/standards-record.json](../.fitchhub/standards-record.json) is the sole machine-verified record of pinned FitchHub standards, standing waivers, and per-file size overrides. Agent instructions link the canonical latest documents ([agent baseline](https://fitchhub.com/standards/agent-baseline.md) and [Strict Oxlint and Oxfmt standard](https://fitchhub.com/standards/oxlint-oxfmt.md)).
-- **Authoritative versions and receipts:** `package.json`, `package-lock.json`, `actions.lock.json`, `.nvmrc`, and live `.github/workflows/ci.yml` run logs own exact dependency/tool versions, container and GitHub Actions digests, and verification outputs. Do not duplicate point-in-time version tables, file counts, or test receipts in prose.
-- **Repository type:** Upstream fork of `gr8rstudio/gr8r-studio` (pinned untouched upstream baseline commit `b432d9e660c9e2431d7189985fc0c64df5616ea1`).
+[The standards record](../.fitchhub/standards-record.json) pins the [agent baseline](https://fitchhub.com/standards/agent-baseline.md), [Oxlint and Oxfmt](https://fitchhub.com/standards/oxlint-oxfmt.md), the waiver schema, and any standing waivers or size overrides. CI executes `tools/check-waivers.mjs --probe` and the shared size gate, extended to classify Dockerfiles with the shell limits. Dependency versions, action commits, and image digests live in the manifests and locks. This private npm package is installed from Git, with no release workflow.
 
-## Three-tier ownership split
+## Ownership
 
-### Tier 1 — Untouched upstream files (16)
+- **Tier 1:** [The upstream check](../scripts/check-tier1-upstream.sh) owns the pinned `gr8rstudio/gr8r-studio` revision and exact pristine paths. It checks that each path exists as an upstream blob and a tracked file here, then compares the two revisions. Leave these files out of the fork's Ox profiles.
+- **Tier 2:** Standalone fork modules (2a), additions inside the browser package (2b), and graduated files use the full fork checks. The root package itself is fork-maintained. ESLint also enforces the shared domain's import boundary and keeps external runtime dependencies out of the CLI and server. `src/main.js` loads styles, event listeners, and action registrations in order; its side-effect imports are intentional.
+- **Tier 3:** Mixed upstream modules and styles keep upstream ESLint and Prettier settings. The Ox configs and `.prettierignore.fork` partition formatter ownership. Reassess edited files against the pinned revision on change or sync. Graduate a file when surviving fork additions and replacements exceed half its current lines, excluding mechanical moves, or when sync ends. Keep the baseline's correctness and ownership guarantees on every changed seam.
 
-Guarded byte-for-byte against upstream commit `b432d9e660c9e2431d7189985fc0c64df5616ea1` by `scripts/check-tier1-upstream.sh`. Upstream `.prettierrc.json`, `.prettierignore`, and `.editorconfig` remain pristine, and Tier 1 files stay excluded from `.oxlintrc.json` and `.oxfmtrc.json`:
+## Compiler and host boundaries
 
-- `.editorconfig`
-- `.gitattributes`
-- `.prettierignore`
-- `.prettierrc.json`
-- `docs/preview.png`
-- `index.html`
-- `public/favicon.svg`
-- `src/features/archive.js`
-- `src/features/subtasks.js`
-- `src/pages/errors.js`
-- `src/pages/favorites.js`
-- `src/shell/skeletons.js`
-- `src/styles/states.css`
-- `src/styles/views/table.css`
-- `vercel.json`
-- `vite.config.js`
+`npm run typecheck` builds the project graph from `tsconfig.json`. Every project checks maintained sources with exact optional properties. The Node project has no DOM globals. Browser code and browser tests use their own projects, including the Chrome lab. `tsconfig.fork-types.json` strictly checks all maintained declarations, including the upstream browser seams. Browser-only state lives in `types/workspace-ui.d.ts`, outside the domain types shipped to Node.
 
-### Tier 2 — Fork-owned files
+Only these host programs use the declaration accommodation in §4.2. On SDK changes, run `node_modules/.bin/tsc -p <config> --noEmit --skipLibCheck false` for each, and remove the setting when clean:
 
-Includes all fork-added files (server, CLI, Pi coding-agent/Durable/Roam integrations, policy/CI tooling, tests, docs, and seam `.d.ts` declarations), decomposed `src/actions/` modules, and heavily modified (>50%) upstream units graduated into fork ownership. Enforced by:
+- `roam/tsconfig.json`: Roam's plugin and its JS, TS, and browser fixtures. Chord `dist/contracts/evolve.d.ts` (member shapes) and Roam `dist/src/app.d.ts` and `dist/src/things/jobs.d.ts` (principal and job JSON fields) fail TS2344. Pi Env `dist/remote-env.d.ts` imports the removed `node:path` type `PlatformPath` (TS2305).
+- `tsconfig.fork-node-hosts.json`: the Pi and Durable extensions, their host tests and compatibility scripts, and ESLint's config. Chord has the same TS2344 conflict. Pi coding-agent `dist/core/tools/find.d.ts` references `path.PlatformPath` (TS2694). Google GenAI `dist/node/node.d.ts` expects `RequestInfo` and `HeadersInit` in the DOM-free Node host (TS2552 and TS2304). `eslint-plugin-import-x/lib/` and `eslint-import-context/lib/types.d.ts` reference optional TypeScript ESLint peers (TS2307) whose compiler peer range excludes this TypeScript release.
 
-- **Lint and format:** `oxlint --type-aware --deny-warnings .` (`.oxlintrc.json`) and `oxfmt --check .` (`.oxfmtrc.json`).
-- **Type checking:** All five projects inherit `tsconfig.base.json` and are referenced from the root `tsconfig.json`. `tsconfig.fork-browser-tests.json` provides Node and DOM types to the five tests that import browser modules, so the Node project stays DOM-free. Compiler flag waivers are recorded and probed in `.fitchhub/standards-record.json`.
-- **Policy and supply-chain gates:** `sh tools/check-size.sh`, `node tools/check-waivers.mjs --probe`, `node scripts/check-action-pins.mjs`, `bash scripts/check-tier1-upstream.sh`, `bash scripts/ci/install-lint-tools.sh`, `node scripts/check-packed-consumer.mjs`, and `npm audit`.
+These hosts do not replace strict declaration checks. `scripts/check-packed-consumer.mjs` installs the tarball and real host peers outside the checkout, exercises both JavaScript exports and the CLI, and compiles the installed declaration inventory with strict Node resolution. The application and host tests exercise the runtime contracts.
 
-### Tier 3 — Remaining mixed-ownership upstream files (<50% fork delta)
+## Browser verification
 
-Remaining modified upstream browser modules, styles, and root upstream config files (excluded from `.oxlintrc.json` and `.oxfmtrc.json`) remain checked by ESLint (`eslint .`) and Prettier (`prettier --ignore-path .prettierignore.fork --check .`) to minimize upstream merge friction. Fork-authored hunks and seams in Tier 3 still follow baseline correctness, boundary-validation, and deterministic-lifetime invariants.
+After `npm run build`, run `node scripts/browser-lab.mjs` with Google Chrome installed. The lab drives task creation from the keyboard through validation, saving, and reload at desktop and narrow widths. It measures interaction duration and layout shifts separately from the axe WCAG 2.2 A/AA scans. These are controlled lab results, not field percentiles. See [AGENTS.md](../AGENTS.md) for the remaining local and CI checks.

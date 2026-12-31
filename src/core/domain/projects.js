@@ -1,6 +1,6 @@
 import { PCOLORS, PICONS, PSTAT } from '../constants.js';
 import { dOff, todayDate, uid } from '../dates.js';
-import { DomainError, isPlainObject, hasText, nonEmpty, rowsOf, optionalString, optionalArray } from './base.js';
+import { requireArray, DomainError, isPlainObject, hasText, nonEmpty, rowsOf, optionalString, optionalBoolean, validateNewRecordId } from './base.js';
 import { tasksOfProject, requireProject, resolveMember, scrubViewFilters, validMemberId } from './lookups.js';
 import { validateOptionalDate, validateMilestone, clearClaim } from './validation.js';
 import { logActivity } from './activity.js';
@@ -11,6 +11,7 @@ import { createTask, duplicateTask, deleteTasks } from './tasks.js';
 /* ---------- projects ---------- */
 /** @param {WorkspaceData} data @param {string} name @param {string} [preferredKey] */
 export function makeProjectKey(data, name, preferredKey) {
+  const projects = rowsOf(data.projects);
   const rawKey = optionalString(preferredKey, 'Project key must be a string');
   if (hasText(rawKey)) {
     const clean = rawKey
@@ -20,7 +21,7 @@ export function makeProjectKey(data, name, preferredKey) {
     if (clean.length < 2 || clean.length > 8) {
       throw new DomainError('Project key must be 2–8 alphanumeric characters');
     }
-    if (data.projects.some(p => p.key.toUpperCase() === clean)) {
+    if (projects.some(p => nonEmpty(p.key)?.toUpperCase() === clean)) {
       throw new DomainError(`Project key "${clean}" already exists`, 409);
     }
     return clean;
@@ -41,7 +42,7 @@ export function makeProjectKey(data, name, preferredKey) {
           .toUpperCase(),
       ) ?? 'PRJ';
   }
-  while (data.projects.some(p => p.key === k)) {
+  while (projects.some(p => p.key === k)) {
     k += 'X';
   }
   return k;
@@ -56,6 +57,7 @@ export function createProject(data, fields = {}, opts = {}) {
   const { lead, start, due, milestones } = projectDefaults();
   const starterTaskTitles = validateStarterTasks();
   const p = buildProject();
+  data.projects = rowsOf(data.projects);
   data.projects.push(p);
   data.projOrder = [p.id, ...rowsOf(data.projOrder).filter(id => id !== p.id)];
   logActivity(data, 'created project', null, '', { by, projectId: p.id, now });
@@ -79,12 +81,9 @@ export function createProject(data, fields = {}, opts = {}) {
     if (opts.starterTasks === undefined) {
       return [];
     }
-    if (!Array.isArray(opts.starterTasks)) {
-      throw new DomainError('starterTasks must be an array');
-    }
     /** @type {string[]} */
     const titles = [];
-    for (const rawTitle of opts.starterTasks) {
+    for (const rawTitle of requireArray(opts.starterTasks, 'starterTasks')) {
       if (typeof rawTitle !== 'string' || rawTitle.trim() === '') {
         throw new DomainError('Task title is required');
       }
@@ -94,16 +93,16 @@ export function createProject(data, fields = {}, opts = {}) {
   }
 
   function buildProject() {
-    const rawMembers = optionalArray(fields.members, 'Project members must be an array');
+    const rawMembers = requireArray(fields.members ?? [], 'Project members');
     const rawDesc = optionalString(fields.desc, 'Project description must be a string') ?? '';
     const nextP = {
-      id: nonEmpty(fields.id) ?? uid('p'),
+      id: validateNewRecordId(nonEmpty(fields.id), data.projects, 'Project') ?? uid('p'),
       key: makeProjectKey(data, name, fields.key),
       name,
       icon,
       color,
       status,
-      team: fields.team ?? '',
+      team: optionalString(fields.team, 'Project team must be a string') ?? '',
       lead,
       due,
       start,
@@ -123,7 +122,7 @@ export function createProject(data, fields = {}, opts = {}) {
     const nextLead = fields.lead !== undefined ? (nonEmpty(resolveMember(data, fields.lead)) ?? by) : by;
     const nextStart = fields.start !== undefined ? validateOptionalDate(fields.start, 'start') : dOff(0, today);
     const nextDue = fields.due !== undefined ? validateOptionalDate(fields.due, 'due') : null;
-    const nextMilestones = optionalArray(fields.milestones, 'milestones must be an array').map(validateMilestone);
+    const nextMilestones = requireArray(fields.milestones ?? [], 'milestones').map(validateMilestone);
 
     return { lead: nextLead, start: nextStart, due: nextDue, milestones: nextMilestones };
   }
@@ -159,8 +158,9 @@ export function updateProject(data, projectOrRef, patch = {}, opts = {}) {
   updateProjectDetails();
   updateProjectSettings();
   updateMilestones();
-  if (patch.archived !== undefined && patch.archived !== Boolean(p.archived)) {
-    p.archived = patch.archived;
+  const archived = optionalBoolean(patch.archived, 'archived');
+  if (archived !== undefined && archived !== Boolean(p.archived)) {
+    p.archived = archived;
     p.archivedAt = p.archived ? now : null;
     if (p.archived) {
       for (const t of data.tasks) {
@@ -178,21 +178,10 @@ export function updateProject(data, projectOrRef, patch = {}, opts = {}) {
   return project;
   function updateMilestones() {
     if (patch.milestones !== undefined || patch.addMilestones !== undefined || patch.removeMilestones !== undefined) {
-      let next =
-        patch.milestones !== undefined
-          ? (() => {
-              if (!Array.isArray(patch.milestones)) {
-                throw new DomainError('milestones must be an array');
-              }
-              return patch.milestones.map(validateMilestone);
-            })()
-          : [...(p.milestones || [])];
+      let next = patch.milestones !== undefined ? requireArray(patch.milestones, 'milestones').map(validateMilestone) : [...(p.milestones || [])];
       if (patch.removeMilestones !== undefined) {
-        if (!Array.isArray(patch.removeMilestones)) {
-          throw new DomainError('removeMilestones must be an array');
-        }
         const rm = new Set(
-          patch.removeMilestones.map(s => {
+          requireArray(patch.removeMilestones, 'removeMilestones').map(s => {
             if (typeof s !== 'string') {
               throw new DomainError('removeMilestones entries must be strings');
             }
@@ -202,10 +191,7 @@ export function updateProject(data, projectOrRef, patch = {}, opts = {}) {
         next = next.filter(m => !rm.has(m.name.toLowerCase()));
       }
       if (patch.addMilestones !== undefined) {
-        if (!Array.isArray(patch.addMilestones)) {
-          throw new DomainError('addMilestones must be an array');
-        }
-        for (const raw of patch.addMilestones) {
+        for (const raw of requireArray(patch.addMilestones, 'addMilestones')) {
           const m = validateMilestone(raw);
           const idx = next.findIndex(x => x.name.toLowerCase() === m.name.toLowerCase());
           if (idx >= 0) {
@@ -221,7 +207,7 @@ export function updateProject(data, projectOrRef, patch = {}, opts = {}) {
 
   function updateProjectSettings() {
     if (patch.team !== undefined) {
-      p.team = patch.team ?? '';
+      p.team = optionalString(patch.team, 'Project team must be a string') ?? '';
     }
     if (patch.lead !== undefined) {
       const lead = resolveMember(data, patch.lead);
@@ -286,12 +272,18 @@ export function deleteProject(data, projectOrRef, opts = {}) {
   deleteTasks(data, taskIds);
   data.projects = data.projects.filter(x => x.id !== p.id);
   data.projOrder = rowsOf(data.projOrder).filter(id => id !== p.id);
-  data.files = rowsOf(data.files).filter(f => isPlainObject(f) && f.project !== p.id);
-  data.docs = rowsOf(data.docs).filter(doc => isPlainObject(doc) && doc.project !== p.id);
-  data.notifs = rowsOf(data.notifs).filter(n => isPlainObject(n) && n.project !== p.id);
+  data.files = rowsOf(data.files)
+    .filter(isPlainObject)
+    .filter(f => f.project !== p.id);
+  data.docs = rowsOf(data.docs)
+    .filter(isPlainObject)
+    .filter(doc => doc.project !== p.id);
+  data.notifs = rowsOf(data.notifs)
+    .filter(isPlainObject)
+    .filter(n => n.project !== p.id);
   data.events = rowsOf(data.events).filter(e => e.project !== p.id);
-  if (Array.isArray(data.savedViews)) {
-    data.savedViews = data.savedViews.filter(v => isPlainObject(v) && v.project !== p.id);
+  if (rowsOf(data.savedViews).length > 0) {
+    data.savedViews = data.savedViews.filter(isPlainObject).filter(v => v.project !== p.id);
   }
   scrubViewFilters(data.savedViews, opts.views, 'project', new Set(data.projects.map(x => x.id)));
   return p;
@@ -366,7 +358,7 @@ export function duplicateProject(data, projectOrRef, opts = {}) {
   const files = rowsOf(data.files);
   const projOnlyFiles = files.filter(f => f !== null && f !== undefined).filter(f => f.project === p.id && !hasText(f.task));
   if (projOnlyFiles.length > 0) {
-    data.files = Array.isArray(data.files) ? data.files : [];
+    data.files = rowsOf(data.files);
     for (const original of projOnlyFiles.reverse()) {
       data.files.unshift({
         ...structuredClone(original),

@@ -1,7 +1,18 @@
 import { PR, ST, isClosedStatus } from '../constants.js';
 import { isIsoDate } from '../dates.js';
 import { htmlToMarkdown, normalizeDescriptionMarkdown } from '../markdown/to-markdown.js';
-import { DomainError, RECUR_DAYS, DEFAULT_CLAIM_TTL_MS, MAX_SUMMARY_CHARS, isPlainObject, nonEmpty, hasText, rowsOf, optionalString } from './base.js';
+import {
+  requireArray,
+  DomainError,
+  RECUR_DAYS,
+  DEFAULT_CLAIM_TTL_MS,
+  MAX_SUMMARY_CHARS,
+  isPlainObject,
+  nonEmpty,
+  hasText,
+  rowsOf,
+  optionalString,
+} from './base.js';
 import { isArchived, findTask, ensureLabels, resolveLabel, requireTask } from './lookups.js';
 /** @import { WorkspaceProject, WorkspaceTask, WorkspaceData, TaskRef, TaskInput } from '../../../types/fork-domain.js' */
 
@@ -22,13 +33,10 @@ export function validatePriority(priority) {
 }
 /** @param {WorkspaceData} data @param {string[]} labels */
 export function validateLabels(data, labels) {
-  if (!Array.isArray(labels)) {
-    throw new DomainError('labels must be an array');
-  }
   const list = ensureLabels(data);
   /** @type {string[]} */
   const out = [];
-  for (const raw of labels) {
+  for (const raw of requireArray(labels, 'labels')) {
     const found = resolveLabel(data, raw);
     if (!found) {
       throw new DomainError(`Invalid label "${raw}". Expected one of: ${list.map(l => l.id).join(', ')}`);
@@ -75,12 +83,9 @@ export function validateRecur(val) {
 }
 /** @param {WorkspaceData} data @param {string} projectId @param {(TaskRef|null)[]} deps @param {Pick<WorkspaceTask,"id"|"project"|"key">} [creating] */
 export function resolveDepIds(data, projectId, deps, creating) {
-  if (!Array.isArray(deps)) {
-    throw new DomainError('deps must be an array');
-  }
   /** @type {string[]} */
   const out = [];
-  for (const ref of deps) {
+  for (const ref of requireArray(deps, 'deps')) {
     const key = String(typeof ref === 'object' && ref !== null ? ref.id : ref).trim();
     const dep =
       creating && (key === creating.id || key.toUpperCase() === creating.key.toUpperCase()) ? creating : requireTask(data, ref, { includeArchived: false });

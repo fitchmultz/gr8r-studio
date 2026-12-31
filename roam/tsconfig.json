@@ -4,7 +4,7 @@
     "allowJs": true,
     "checkJs": true,
     "lib": ["ES2025", "ESNext.Disposable", "DOM", "DOM.Iterable"],
-    "exactOptionalPropertyTypes": false
+    "skipLibCheck": true
   },
-  "include": ["*.ts", "*.tsx", "../server/test/roam-*.test.tsx", "../server/test/roam-*.node.ts"]
+  "include": ["*.ts", "*.tsx", "../server/test/roam-*.js", "../server/test/roam-*.test.tsx", "../server/test/roam-*.node.ts"]
 }

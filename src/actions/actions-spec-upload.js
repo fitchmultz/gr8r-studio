@@ -12,7 +12,7 @@ import { autosize, render } from '../shell/render.js';
 import { openModal } from '../overlays/modals.js';
 import { confirmDlg, element, errorMessage, isId, renderUndo } from './actions-utils.js';
 /** @import { ActionTarget } from './actions-state.js' */
-/** @import { PendingUpload, SpecDraft, UploadTarget } from '../../types/fork-domain.js' */
+/** @import { PendingUpload, SpecDraft, UploadTarget } from '../../types/workspace-ui.js' */
 /** @import { FileInput } from '../../types/fork-domain.js' */
 
 // History navigation can clear the active editor without closing it explicitly.

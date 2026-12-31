@@ -581,7 +581,7 @@ for (const outcome of ['denied', 'ignored']) {
     t.mock.method(fs, 'lstatSync', (/** @type {fs.PathLike} */ name, /** @type {{bigint?: false, throwIfNoEntry?: boolean}} */ opts) => {
       const stat = lstat(name, opts);
       if (name === file) {
-        stat.gid = gid;
+        required(stat).gid = gid;
       }
       return stat;
     });

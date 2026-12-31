@@ -74,7 +74,7 @@ export function modalHtml(m) {
   return '';
 }
 export function formChip(pop, html, label) {
-  return `<button class="pillbtn bordered" data-a="pop" data-pop="${pop}" data-id="__form" ${pop === 'date' ? `data-field="${label}"` : ''} aria-label="${esc(label)}">${html}</button>`;
+  return `<button class="pillbtn bordered" data-a="pop" data-pop="${pop}" data-id="__form" ${pop === 'date' ? `data-field="${label}"` : ''}><span class="sr">${esc(label)}: </span>${html}</button>`;
 }
 export function taskModal(m, H) {
   const f = S.ui.form;

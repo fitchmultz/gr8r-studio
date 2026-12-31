@@ -38,7 +38,7 @@ function workMetaHtml(t, lane, agent) {
   const shippedAtHtml = shipped ? `<time>${ago(completedTime(t))}</time>` : '';
   const readyHtml =
     lane === 'ready'
-      ? `<span class="work-status">${prPill(t.priority)}</span>${typeof t.assignee === 'string' && t.assignee.length > 0 ? av(t.assignee, 'sm') : ''}${dueHtml(t)}<button class="btn btn-secondary btn-sm" data-a="copyClaim" data-id="${esc(t.id)}" title="Copy claim command" aria-label="Copy claim command for ${esc(t.key)}">${ic('copy', 12)}Copy command</button>`
+      ? `<span class="work-status">${prPill(t.priority)}</span>${typeof t.assignee === 'string' && t.assignee.length > 0 ? av(t.assignee, 'sm') : ''}${dueHtml(t)}<button class="btn btn-secondary btn-sm" data-a="copyClaim" data-id="${esc(t.id)}" title="Copy claim command" aria-label="Copy command to claim ${esc(t.key)}">${ic('copy', 12)}Copy command</button>`
       : '';
   return `<div class="work-meta">${agentBadge(agent)}${claimedAtHtml}${statusHtml}${prsHtml}${subtasksHtml}${shippedAtHtml}${readyHtml}</div>`;
 }

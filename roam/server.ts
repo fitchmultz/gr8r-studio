@@ -16,6 +16,7 @@ import {
   nul,
   obj,
   opt,
+  PluginError,
   reportWarning,
   str,
   ThingId,
@@ -347,7 +348,7 @@ export default defineFacet((host, facet) => {
             if (checkValue(ThingId, key) !== undefined) {
               continue;
             }
-            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- checkValue(ThingId, key) === undefined establishes the ThingId brand.
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Only ThingId keys are written; keys() erases that brand, checked above with the host schema.
             const thing = key as ThingId;
             const saved = await configurations.get(thing, ctx);
             if (saved !== undefined) {
@@ -480,8 +481,7 @@ export default defineFacet((host, facet) => {
             if (isChordError(error, 'forbidden') || isChordError(error, 'invalid') || isChordError(error, 'unavailable')) {
               throw error;
             }
-            // oxlint-disable-next-line eslint/preserve-caught-error -- The original vault error may include credentials.
-            throw new Error('Could not save the Gr8r API token.');
+            throw new PluginError('internal', 'Could not save the Gr8r API token.');
           } finally {
             value.fill(0);
           }
@@ -664,8 +664,7 @@ export default defineFacet((host, facet) => {
             if (error instanceof ProxyResponseTooLargeError) {
               throw error;
             }
-            // oxlint-disable-next-line eslint/preserve-caught-error -- The original error may include credentials.
-            throw new Error('Could not reach the Gr8r server.');
+            throw new PluginError('internal', 'Could not reach the Gr8r server.');
           }
           throw forbidden('The Gr8r server URL or token changed. Start a new request.');
         },

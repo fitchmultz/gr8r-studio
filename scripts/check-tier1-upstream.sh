@@ -37,6 +37,10 @@ fi
 
 missing=0
 for file in "${tier1_paths[@]}"; do
+  if [[ "$(git cat-file -t "${UPSTREAM_SHA}:${file}" 2>/dev/null || true)" != "blob" ]]; then
+    printf 'Tier 1 path does not exist as a file at pinned upstream commit %s: %s\n' "$UPSTREAM_SHA" "$file" >&2
+    missing=1
+  fi
   if [[ ! -f "$file" ]] || ! git ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then
     printf 'Missing tracked Tier 1 upstream file: %s\n' "$file" >&2
     missing=1

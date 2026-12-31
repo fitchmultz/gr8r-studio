@@ -130,8 +130,7 @@ const toggleDone = el => {
   const wasClosed = isClosedStatus(t.status);
   ui.pop = null;
   const prior = hasText(t.prevStatus) && !isClosedStatus(t.prevStatus) ? t.prevStatus : 'todo';
-  updateTask(t.id, { status: wasClosed ? prior : 'done' });
-  if (!wasClosed) {
+  if (updateTask(t.id, { status: wasClosed ? prior : 'done' }) === true && !wasClosed) {
     toast(`Completed “${t.title}”`, { action: 'Undo', onAction: () => updateTask(t.id, { status: nonEmpty(t.prevStatus) ?? 'todo' }) });
   }
 };
@@ -143,8 +142,9 @@ const cancelTask = el => {
   }
   const prev = t.status;
   ui.pop = null;
-  updateTask(t.id, { status: 'canceled' });
-  toast(`Canceled “${t.title}”`, { action: 'Undo', onAction: () => updateTask(t.id, { status: prev }) });
+  if (updateTask(t.id, { status: 'canceled' }) === true) {
+    toast(`Canceled “${t.title}”`, { action: 'Undo', onAction: () => updateTask(t.id, { status: prev }) });
+  }
 };
 /** @param {ActionTarget} el */
 const releaseTaskClaim = el => {

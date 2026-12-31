@@ -10,8 +10,9 @@ import { logActivity } from './domain/activity.js';
 import { createFeedBackfill, mergeDeltas, mergeFeedRows, rebaseFeedWindows } from './store-deltas.js';
 import { FEED_COUNT_KEYS, isCount, isFeedRow, isWireRecord, isWorkspacePrefs, isWorkspaceViews } from './sync/wire.js';
 
-/** @import { AppStoreState, SavedView, WorkspaceComment, WorkspaceData, WorkspaceDelta, WorkspaceLabel,
+/** @import { SavedView, WorkspaceComment, WorkspaceData, WorkspaceDelta, WorkspaceLabel,
  * WorkspaceMember, WorkspacePrefs, WorkspaceProject, WorkspaceState, WorkspaceTask } from '../../types/fork-domain.js' */
+/** @import { AppStoreState } from '../../types/workspace-ui.js' */
 /** @import { CacheRecord } from './idb.js' */
 /** @import { FeedKind } from './store-deltas.js' */
 /**

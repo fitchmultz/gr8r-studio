@@ -148,7 +148,7 @@ export function failure(call: ToolCall): MessageData {
 }
 
 function failed(call: ToolCall | NestedCall): boolean {
-  return call.status === 'error' || call.status === 'interrupted' || ('error' in call && call.error !== undefined);
+  return call.status === 'error' || call.status === 'interrupted' || ('error' in call && typeof call.error === 'string');
 }
 
 export function description(call: ToolCall): MessageData | string | undefined {
@@ -201,7 +201,7 @@ function payload(args: JsonRecord, action: Action, output: string, preview: bool
 }
 
 function outputOf(call: ToolCall | NestedCall): string {
-  if ('error' in call && call.error !== undefined) {
+  if ('error' in call && typeof call.error === 'string') {
     return call.error;
   }
   if (call.output === '' && 'diagnostics' in call && failed(call)) {

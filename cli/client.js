@@ -31,6 +31,7 @@ import { Gr8rTransports } from './transports.js';
  * @typedef {import('./client-helpers.js').ReceiptInput} ReceiptInput
  * @typedef {import('./client-helpers.js').RequestWriteOptions} RequestWriteOptions
  * @typedef {import('./json.js').JsonRecord} JsonRecord
+ * @typedef {import('./transports.js').ProxyRoute} ProxyRoute
  * @typedef {import('./transports.js').TransportAuthState} TransportAuthState
  * @typedef {import('./transports.js').TransportRoute} TransportRoute
  * @typedef {Record<string, string | undefined>} EnvMap
@@ -144,14 +145,14 @@ function probeTcpPort(host, port, signal) {
   signal?.throwIfAborted();
   return new Promise(resolve => {
     const sock = net.connect({ host, port, ...(signal ? { signal } : {}) });
-    /** @param {boolean} ok */
-    const done = ok => {
+    let connected = false;
+    sock.once('close', () => resolve(connected));
+    sock.setTimeout(250, () => sock.destroy());
+    sock.once('error', () => sock.destroy());
+    sock.once('connect', () => {
+      connected = true;
       sock.destroy();
-      resolve(ok);
-    };
-    sock.setTimeout(250, () => done(false));
-    sock.once('connect', () => done(true));
-    sock.once('error', () => done(false));
+    });
   });
 }
 
@@ -388,12 +389,29 @@ function firstNonEmpty(...values) {
   return values.find(value => value !== undefined && value !== '');
 }
 
-/** @param {string} apiBase @param {string | undefined} explicit @param {EnvMap} env */
+/** @param {string} apiBase @param {string | undefined} explicit @param {EnvMap} env @returns {ProxyRoute} */
 function resolveProxy(apiBase, explicit, env) {
-  const ambient = apiBase.startsWith('https:') ? firstNonEmpty(env['https_proxy'], env['HTTPS_PROXY']) : firstNonEmpty(env['http_proxy'], env['HTTP_PROXY']);
-  const proxy = normalizeProxyUrl(explicit ?? ambient ?? firstNonEmpty(env['all_proxy'], env['ALL_PROXY']));
-  const noProxy = env['no_proxy'] ?? env['NO_PROXY'] ?? (explicit !== undefined ? '' : 'localhost,127.0.0.1,::1');
-  return { proxy, noProxy: proxy === '' ? '' : noProxy };
+  const httpsTarget = apiBase.startsWith('https:');
+  const lower = httpsTarget ? 'https_proxy' : 'http_proxy';
+  const upper = httpsTarget ? 'HTTPS_PROXY' : 'HTTP_PROXY';
+  const lowerProxy = firstNonEmpty(env[lower]);
+  const proxy = normalizeProxyUrl(explicit ?? lowerProxy ?? firstNonEmpty(env[upper], env['all_proxy'], env['ALL_PROXY']));
+  if (proxy === '') {
+    return { proxy, noProxy: '' };
+  }
+
+  // Explicit bypass variables (including empty ones) replace Gr8r's ambient loopback default.
+  const defaultBypass = explicit === undefined && env['no_proxy'] === undefined && env['NO_PROXY'] === undefined ? 'localhost,127.0.0.1,::1' : '';
+  const noProxy = firstNonEmpty(env['no_proxy'], env['NO_PROXY']) ?? defaultBypass;
+  const proxyEnv = {
+    ...(explicit === undefined
+      ? { http_proxy: env['http_proxy'], HTTP_PROXY: env['HTTP_PROXY'], https_proxy: env['https_proxy'], HTTPS_PROXY: env['HTTPS_PROXY'] }
+      : {}),
+    [explicit === undefined && lowerProxy !== undefined ? lower : upper]: proxy,
+    no_proxy: env['no_proxy'],
+    NO_PROXY: env['NO_PROXY'] ?? defaultBypass,
+  };
+  return { proxy, noProxy, proxyEnv };
 }
 
 /**
@@ -407,6 +425,8 @@ function hasActiveToken(auth) {
 export class Gr8rClient {
   /** @readonly @type {boolean} */
   #ownsTransports;
+  /** @readonly */
+  #lifetime = new AbortController();
   /** @readonly @type {SharedRequest<boolean>} */
   #proxyProbe = new SharedRequest();
 
@@ -438,7 +458,7 @@ export class Gr8rClient {
     this.transports = transports ?? new Gr8rTransports();
     const route = resolveProxy(this.apiBase, proxy ?? env['GR8R_PROXY'] ?? optStr(cfg, 'proxy'), env);
     this.proxy = route.proxy;
-    this.transport = this.transports.get(this.apiBase, route.proxy, route.noProxy);
+    this.transport = this.transports.get(this.apiBase, route);
     /** @type {TransportAuthState | undefined} */
     this.auth = this.#initAuth(this.transport);
   }
@@ -460,6 +480,7 @@ export class Gr8rClient {
 
   /** @returns {void} */
   destroy() {
+    this.#lifetime.abort(new Error('Gr8r client has been destroyed'));
     if (this.#ownsTransports) {
       this.transports.destroy();
     }
@@ -472,15 +493,9 @@ export class Gr8rClient {
     this.destroy();
   }
 
-  /**
-   * @param {string} proxy
-   * @param {string} [noProxy]
-   * @returns {void}
-   */
-  selectTransport(proxy, noProxy = '') {
-    this.proxy = proxy;
-    this.transport = this.transports.get(this.apiBase, proxy, noProxy);
-    this.auth = this.#initAuth(this.transport);
+  /** @param {AbortSignal | undefined} signal */
+  #requestSignal(signal) {
+    return signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
   }
 
   /** @returns {string | undefined} */
@@ -501,7 +516,8 @@ export class Gr8rClient {
    */
   async tryProxy(failure, signal = this.signal, usedProxy = this.proxy) {
     const code = errorCode(failure);
-    if (signal?.aborted === true || isOutcomeUnknown(failure) || usedProxy !== '' || code === undefined || !PROXY_RETRY_CODES.has(code)) {
+    const requestSignal = this.#requestSignal(signal);
+    if (requestSignal.aborted || isOutcomeUnknown(failure) || usedProxy !== '' || code === undefined || !PROXY_RETRY_CODES.has(code)) {
       return false;
     }
     // A sibling may already have switched while this direct request was in flight.
@@ -513,8 +529,8 @@ export class Gr8rClient {
     }
     const direct = this.transport;
     const p = new URL(TAILSCALE_PROXY);
-    const reachable = await this.#proxyProbe.run(probeSignal => probeTcpPort(p.hostname, Number(p.port), probeSignal), signal);
-    signal?.throwIfAborted();
+    const reachable = await this.#proxyProbe.run(probeSignal => probeTcpPort(p.hostname, Number(p.port), probeSignal), requestSignal);
+    requestSignal.throwIfAborted();
     if (this.#hasProxy()) {
       return true;
     }
@@ -522,7 +538,10 @@ export class Gr8rClient {
       return false;
     }
     direct.tokens.delete(this.explicitToken);
-    this.selectTransport(TAILSCALE_PROXY);
+    const route = resolveProxy(this.apiBase, TAILSCALE_PROXY, {});
+    this.proxy = route.proxy;
+    this.transport = this.transports.get(this.apiBase, route);
+    this.auth = this.#initAuth(this.transport);
     return true;
   }
 
@@ -533,16 +552,18 @@ export class Gr8rClient {
    * @returns {Promise<RawHttpResponse>}
    */
   async sendRaw(apiPath, opts = {}, signal = this.signal) {
-    signal?.throwIfAborted();
-    return rawHttpRequest(this.apiBase + apiPath, { ...opts, agent: this.transport.agent, signal });
+    const requestSignal = this.#requestSignal(signal);
+    requestSignal.throwIfAborted();
+    return rawHttpRequest(this.apiBase + apiPath, { ...opts, agent: this.transport.agent, signal: requestSignal });
   }
 
   /**
    * @param {AbortSignal} signal
    * @returns {Promise<string>}
    */
-  async fetchToken(signal) {
-    const res = await this.sendRaw('/config', {}, signal);
+  async #fetchToken(signal) {
+    // Bootstrap belongs to the transport's waiters, even if its first client is disposed.
+    const res = await rawHttpRequest(`${this.apiBase}/config`, { agent: this.transport.agent, signal });
     if (res.status !== 200) {
       throw new Error(`Failed to obtain token from ${this.apiBase}/config: ${httpErrorDetail(res)}`);
     }
@@ -568,7 +589,8 @@ export class Gr8rClient {
    */
   async ensureToken(signal = this.signal) {
     const { auth, proxy } = this;
-    signal?.throwIfAborted();
+    const requestSignal = this.#requestSignal(signal);
+    requestSignal.throwIfAborted();
     if (!auth) {
       throw new Error('Gr8r client has been destroyed');
     }
@@ -579,7 +601,7 @@ export class Gr8rClient {
     // The bootstrap belongs to all waiters, not the first Pi call's signal.
     if (!auth.pending) {
       const controller = new AbortController();
-      const promise = this.fetchToken(controller.signal).then(token => {
+      const promise = this.#fetchToken(controller.signal).then(token => {
         if (auth.pending?.controller === controller) {
           auth.token = token;
           auth.generation += 1;
@@ -594,10 +616,10 @@ export class Gr8rClient {
     const cancelled = Promise.withResolvers();
     const abort = () => {
       /** @type {unknown} */
-      const reason = signal?.reason;
+      const reason = requestSignal.reason;
       cancelled.reject(reason);
     };
-    signal?.addEventListener('abort', abort, { once: true });
+    requestSignal.addEventListener('abort', abort, { once: true });
     try {
       return await Promise.race([pending.promise, cancelled.promise]);
     } catch (failure) {
@@ -607,7 +629,7 @@ export class Gr8rClient {
       }
       throw failure;
     } finally {
-      signal?.removeEventListener('abort', abort);
+      requestSignal.removeEventListener('abort', abort);
       pending.waiters -= 1;
       if (pending.waiters === 0) {
         auth.pending = undefined;

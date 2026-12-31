@@ -1,7 +1,7 @@
 import { S, appendFeedPage, getRev, getSyncedBase } from '../store.js';
 import { hasActiveFeedFilter } from '../../features/needs-inbox.js';
 import { getSyncSession } from './engine.js';
-import { isCount, isWireRecord, readJson, sanitizeFeedRows } from './wire.js';
+import { discardResponse, isCount, isWireRecord, readJson, sanitizeFeedRows } from './wire.js';
 
 /** @import { FeedKind } from './engine.js' */
 /** @typedef {NonNullable<ReturnType<typeof getSyncSession>>} Session */
@@ -17,14 +17,17 @@ async function announce(session, message, kind) {
   ui?.toast(message, { kind, ...(kind === 'info' ? { ms: 3200 } : {}), ...(signIn ? { action: 'Sign in', onAction: session.auth.openTokenModal } : {}) });
 }
 
-/** @param {Session} session @param {FeedKind} kind @returns {Promise<Response | null>} */
-async function requestFeedPage(session, kind) {
-  const offset = (getSyncedBase()?.data[kind] ?? S.data[kind]).length;
+/** @param {FeedKind} kind @returns {number} */
+const feedOffset = kind => (getSyncedBase()?.data[kind] ?? S.data[kind]).length;
+
+/** @param {Session} session @param {FeedKind} kind @param {number} offset @returns {Promise<Response | null>} */
+async function requestFeedPage(session, kind, offset) {
   const route = kind === 'notifs' ? 'inbox' : 'activity';
   const response = await session.request(`/${route}?offset=${offset}&limit=200`);
   if (response?.ok === true) {
     return response;
   }
+  await discardResponse(response);
   if (!response) {
     await announce(
       session,
@@ -68,14 +71,17 @@ async function announceLoadedFeed(session, kind, added) {
 
 /** @param {Session} session @param {FeedKind} kind @returns {Promise<'loaded' | 'retry' | 'unavailable'>} */
 async function loadPage(session, kind) {
-  const response = await requestFeedPage(session, kind);
+  const offset = feedOffset(kind);
+  const response = await requestFeedPage(session, kind, offset);
   if (!response || session.signal.aborted) {
+    await discardResponse(response);
     return 'unavailable';
   }
   const page = parseFeedPage(kind, await readJson(response, 'Invalid feed response.'));
   session.signal.throwIfAborted();
   const before = S.data[kind].length;
-  if (!appendFeedPage(kind, page.rows, page.counts, page.rev)) {
+  // Even a current response can start at the wrong offset after a concurrent pull.
+  if (offset !== feedOffset(kind) || !appendFeedPage(kind, page.rows, page.counts, page.rev)) {
     if (page.rev > getRev()) {
       await session.pull();
     }

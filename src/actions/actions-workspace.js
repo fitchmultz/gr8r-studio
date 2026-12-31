@@ -7,7 +7,7 @@ import { effectiveDark } from '../core/theme.js';
 import { mutate, toast } from '../ui/toast.js';
 import { go, render, renderSync } from '../shell/render.js';
 import { closeModal as dismissModal, openModal } from '../overlays/modals.js';
-import { acceptModal, confirmDlg, element, errorMessage, input, isKey, loadingBtn } from './actions-utils.js';
+import { acceptModal, confirmDlg, element, errorMessage, input, isKey } from './actions-utils.js';
 import { resetWorkspaceFilesAndDrafts } from './actions-spec-upload.js';
 /** @import { ActionTarget } from './actions-state.js' */
 
@@ -319,25 +319,20 @@ const saveWorkspace = () => {
     return;
   }
   const ws = D().ws;
-  loadingBtn('ws-save', 600, () => {
-    if (D().ws !== ws) {
-      return;
-    }
-    if (
-      mutate(() => {
-        const w = D().workspaces.find(x => (hasText(ws.id) ? x.id === ws.id : x.name === ws.name));
-        const url = nonEmpty(workspaceSlug(n)) ?? nonEmpty(ws.url) ?? '';
-        ws.name = n;
-        ws.url = url;
-        if (w) {
-          w.name = n;
-          w.url = url;
-        }
-      })
-    ) {
-      toast('Workspace settings saved');
-    }
-  });
+  if (
+    mutate(() => {
+      const w = D().workspaces.find(x => (hasText(ws.id) ? x.id === ws.id : x.name === ws.name));
+      const url = nonEmpty(workspaceSlug(n)) ?? nonEmpty(ws.url) ?? '';
+      ws.name = n;
+      ws.url = url;
+      if (w) {
+        w.name = n;
+        w.url = url;
+      }
+    })
+  ) {
+    toast('Workspace settings saved');
+  }
 };
 const delWorkspace = () =>
   confirmDlg({
@@ -380,18 +375,16 @@ const saveProfile = () => {
   }
   delete ui.errors.pname2;
   const tt = input('#pf-title')?.value.trim() ?? '';
-  loadingBtn('pf-save', 600, () => {
-    if (
-      mutate(() => {
-        S.prefs.name = n;
-        S.prefs.title = tt;
-        member.name = n;
-        member.title = tt;
-      })
-    ) {
-      toast('Profile updated');
-    }
-  });
+  if (
+    mutate(() => {
+      S.prefs.name = n;
+      S.prefs.title = tt;
+      member.name = n;
+      member.title = tt;
+    })
+  ) {
+    toast('Profile updated');
+  }
 };
 
 export const workspaceActions = {

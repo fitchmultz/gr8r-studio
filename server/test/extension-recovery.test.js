@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Gr8rClient } from '../../cli/client.js';
 import { runCli } from '../../cli/gr8r.js';
+import { Gr8rTransports } from '../../cli/transports.js';
 import { startServer } from '../server.js';
 import { isRecord, expectRecord, expectString, expectTask, flushImmediate, originalGr8rRequest, register, startWorkspace } from './extension-harness.js';
 
@@ -23,7 +24,7 @@ async function recoverySession(t) {
   const appendEntry = (customType, data) => {
     branch.push({ type: 'custom', id: `custom-${++sequence}`, customType, data });
   };
-  const { api, client, ctx: baseCtx, invoke, emit, events } = await startWorkspace(t, appendEntry);
+  const { api, client, ctx: baseCtx, invoke, emit, events, server } = await startWorkspace(t, appendEntry);
   const sessionManager = Object.assign(baseCtx.sessionManager, {
     getBranch: () => /** @type {unknown} */ (branch.slice()),
     getLeafId: () => branch.at(-1)?.id,
@@ -125,7 +126,7 @@ async function recoverySession(t) {
     const output = lines.join('\n');
     return bash(command, output, nested ? { content: [], structuredContent: { output, truncated: false, exit_code: 0 } } : {}, nested);
   };
-  return { api, client, ctx, create, lifecycle, evidence, expect, direct, bash, cli, branch, emit, record };
+  return { api, client, ctx, create, lifecycle, evidence, expect, direct, bash, cli, branch, emit, record, server };
 }
 
 await test('recovery hooks ignore malformed workspace URLs and negative receipt counters', async t => {
@@ -516,6 +517,39 @@ await test('recovery coalesces background checks, retains last verification on n
   read4.resolve({ task: { key: 'AA-201', title: 'Stale', status: 'todo' }, rev: 12 });
   await flushImmediate();
   assert.equal(evidence(), '');
+});
+
+await test('session shutdown aborts and drains live recovery requests before destroying shared transports', { timeout: 2000 }, async t => {
+  const { direct, expect, lifecycle, server } = await recoverySession(t);
+  await direct({ action: 'task_create', project: 'AA', title: 'Active recovery' });
+  await expect(/Active recovery/);
+  /** @type {PromiseWithResolvers<string | undefined>} */
+  const received = Promise.withResolvers();
+  /** @type {PromiseWithResolvers<void>} */
+  const closed = Promise.withResolvers();
+  server.removeAllListeners('request');
+  server.once('request', (/** @type {import('node:http').IncomingMessage} */ request, /** @type {import('node:http').ServerResponse} */ response) => {
+    response.once('close', () => closed.resolve());
+    received.resolve(request.url);
+  });
+  const destroy = t.mock.method(Gr8rTransports.prototype, 'destroy');
+  /** @type {PromiseWithResolvers<{ aborted: boolean; destroyCalls: number }>} */
+  const drained = Promise.withResolvers();
+  /** @this {Gr8rClient} @param {string} method @param {string} path */
+  async function trackRequest(method, path) {
+    try {
+      return await originalGr8rRequest.call(this, method, path);
+    } finally {
+      drained.resolve({ aborted: this.signal?.aborted === true, destroyCalls: destroy.mock.callCount() });
+    }
+  }
+  t.mock.method(Gr8rClient.prototype, 'request', trackRequest);
+  await lifecycle('agent_settled');
+  assert.equal(await received.promise, '/api/tasks/AA-201');
+  await lifecycle('session_shutdown');
+  await closed.promise;
+  assert.deepEqual(await drained.promise, { aborted: true, destroyCalls: 0 });
+  assert.equal(destroy.mock.callCount(), 1);
 });
 
 await test('a completion invalidates the cached unchecked item and any pre-completion read still in flight', async t => {

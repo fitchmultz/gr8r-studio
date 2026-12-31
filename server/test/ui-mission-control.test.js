@@ -597,6 +597,34 @@ await test('closing a desktop task drawer keeps the document selected while it w
   assert.equal(ui.drawer, 'old');
 });
 
+await test('custom defaultTab avoids extra drawer history and detects switches away from the default tab', t => {
+  const { data, ui, history, entries } = taskHistory(t, '#/project/gs');
+  assert.equal(buildRouteHash('project', { id: 'ENG' }, null, data, null, 'list'), '#/project/gs');
+  assert.equal(buildRouteHash('project', { id: 'ENG', tab: 'board' }, null, data, null, 'list'), '#/project/gs/board');
+
+  history.replaceState(buildHistoryState('project', { id: 'ENG' }, 0), '', '#/project/gs');
+  history.pushState(buildHistoryState('project', { id: 'ENG' }, 1), '', '#/task/GS-103');
+  ui.route = 'project';
+  ui.params = { id: 'ENG', tab: 'list' };
+  ui.drawer = 'old';
+  ui.drawerHistoryDepth = 1;
+
+  syncRouteHistory(ui, data, { replace: true, defaultTab: 'list' });
+  assert.deepEqual(
+    entries.map(e => e.hash),
+    ['#/project/gs', '#/task/GS-103'],
+  );
+  assert.equal(ui.drawerHistoryDepth, 1);
+
+  ui.params = { id: 'ENG', tab: 'board' };
+  syncRouteHistory(ui, data, { replace: true, defaultTab: 'list' });
+  assert.deepEqual(
+    entries.map(e => e.hash),
+    ['#/project/gs', '#/task/GS-103', '#/project/gs/board', '#/task/GS-103'],
+  );
+  assert.equal(ui.drawerHistoryDepth, 1);
+});
+
 await test('explicit unknown project doc slug resolves to unresolved 404 instead of falling back', () => {
   const data = workspace();
   assert.ok(data.projects[0]);

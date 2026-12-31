@@ -14,7 +14,7 @@ import { applyPatch, updateTask } from './actions-tasks.js';
 import { errorMessage } from './actions-utils.js';
 /** @import { TaskInput } from '../../types/fork-domain.js' */
 /** @import { ActionTarget } from './actions-state.js' */
-/** @import { ActionPopover } from '../../types/fork-domain.js' */
+/** @import { ActionPopover } from '../../types/workspace-ui.js' */
 
 /* ---------- popovers ---------- */
 /** @param {HTMLElement} el @param {MouseEvent} [e] */
