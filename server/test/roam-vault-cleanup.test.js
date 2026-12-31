@@ -21,7 +21,14 @@ function failVaultPruning(dataDir) {
   }
 }
 
-await test('committed rotation, URL change, and clear succeed when vault cleanup fails without leaking details', async t => {
+/** @param {ReturnType<import('node:test').TestContext['mock']['method']>} warnings @param {number} expectedCount */
+function assertCleanupWarnings(warnings, expectedCount) {
+  const warning = warnings.mock.calls.map(call => call.arguments.join(' ')).join('\n');
+  assert.equal(warning.match(/could not remove superseded vault tokens/gu)?.length, expectedCount);
+  assert.doesNotMatch(warning, /private vault failure details/u);
+}
+
+await test('committed Gr8r settings saves stay successful when vault cleanup fails without leaking details', async t => {
   const roam = await startRoamServer(t);
   const warnings = t.mock.method(console, 'warn', () => {});
   await roam.edit(async (edit, ctx) => {
@@ -35,17 +42,24 @@ await test('committed rotation, URL change, and clear succeed when vault cleanup
     await edit.configure({ url: 'http://worker.gr8r.test' }, ctx);
     await until(edit.url, url => url === 'http://worker.gr8r.test', within('Gr8r URL-only change saved', ctx));
     assert.equal(edit.tokenConfigured.value, false);
+  });
+  assertCleanupWarnings(warnings, 2);
+});
 
-    const clearUrl = 'https://clear.gr8r.test';
+await test('clearing a Gr8r token detaches its binding when vault cleanup fails without leaking details', async t => {
+  const roam = await startRoamServer(t);
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const clearUrl = 'https://clear.gr8r.test';
+  await roam.edit(async (edit, ctx) => {
     await edit.setToken({ token: 'clear-cleanup-test-token', url: clearUrl, expectedOrigin: clearUrl }, ctx);
     await until(edit.tokenSaved, Boolean, within('Gr8r token saved before removal', ctx));
+
+    failVaultPruning(roam.server.dataDir);
     await edit.clearToken(ctx);
     await until(edit.tokenSaved, saved => !saved, within('Gr8r token unbound despite vault cleanup failure', ctx));
     assert.equal(edit.tokenConfigured.value, false);
   });
-  const warning = warnings.mock.calls.map(call => call.arguments.join(' ')).join('\n');
-  assert.equal(warning.match(/could not remove superseded vault tokens/gu)?.length, 4);
-  assert.doesNotMatch(warning, /private vault failure details/u);
+  assertCleanupWarnings(warnings, 1);
 });
 
 await test('Roam startup prunes superseded vault entries and keeps the selected Gr8r token', async t => {
