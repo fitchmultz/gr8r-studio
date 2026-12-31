@@ -32,7 +32,7 @@ await test('an invalid fallback file does not block clearing a Gr8r URL and deta
 });
 
 await test('a worker uses its own auth after the fallback origin changes and commit-time races are rejected', async t => {
-  const roam = await startRoamServer(t, { withModelProvider: true });
+  const roam = await startRoamServer(t);
   const configFile = join(roam.server.home, '.config', 'gr8r', 'config.json');
   process.env['GR8R_CONFIG'] = configFile;
   const before = 'https://old-fallback.gr8r.test';

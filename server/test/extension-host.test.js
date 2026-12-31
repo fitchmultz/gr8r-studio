@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { EventEmitter, once } from 'node:events';
+import { once } from 'node:events';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { parseToolArgs } from '../../extensions/gr8r-action-args.js';
 import gr8rExtension from '../../extensions/gr8r.js';
-import { expectArray, expectRecord, expectString, expectToolResult, firstText, isRecord, register, startWorkspace } from './extension-harness.js';
+import { expectArray, expectRecord, expectString, expectToolResult, firstText, register, startWorkspace } from './extension-harness.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -141,24 +141,23 @@ await test('gr8r extension defers its action executor and never loads the CLI en
 });
 
 await test('session shutdown closes Pi keep-alive connections without closing other clients', { timeout: 2000 }, async t => {
-  const { client, api, server, call, emit } = await startWorkspace(t);
-  const connected = once(server, 'connection');
+  const { api, server, call, emit } = await startWorkspace(t);
+  /** @type {import('node:net').Socket[]} */
+  const sockets = [];
+  server.on('request', (/** @type {import('node:http').IncomingMessage} */ req) => {
+    sockets.push(req.socket);
+  });
   await call({ action: 'status' });
-  const connectedArgs = await connected;
-  /** @type {unknown} */
-  const socket = connectedArgs[0];
-  assert.ok(socket instanceof EventEmitter);
-  const closed = once(socket, 'close');
+  const session = sockets.at(-1);
+  assert.ok(session);
+  const closed = once(session, 'close');
   await api('GET', '/workspace');
-  const transport = expectRecord(client.transport);
-  const agent = expectRecord(transport['agent']);
-  const freeSockets = expectRecord(agent['freeSockets']);
-  /** @type {unknown} */
-  const other = Object.values(freeSockets).flat()[0];
-  assert.ok(isRecord(other));
+  const other = sockets.at(-1);
+  assert.ok(other && other !== session);
   await emit('session_shutdown');
   await closed;
-  assert.equal(other['destroyed'], false);
+  await api('GET', '/workspace');
+  assert.equal(sockets.at(-1), other);
 });
 
 await test('minimal tool-only host without pi.events, pi.appendEntry, or hasUI loads and executes cleanly', async t => {

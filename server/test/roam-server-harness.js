@@ -45,15 +45,14 @@ function getProxy(ctx, session, thing) {
   return ctx.get(Gr8rProxy, { session, thing });
 }
 
-/** @param {TestContext} t @param {{ withModelProvider?: boolean }} [options] */
-export async function startRoamServer(t, options = {}) {
+/** @param {TestContext} t */
+export async function startRoamServer(t) {
   const { directory: plugin, close } = await stageRoamPlugin();
   const cleanup = new AsyncDisposableStack();
   cleanup.defer(close);
   t.after(() => cleanup.disposeAsync());
   t.mock.property(process, 'env', { ...process.env, ...EMPTY_GR8R_ENV });
-  const plugins = options.withModelProvider === true ? [plugin, TEST_MODEL_PROVIDER] : [plugin];
-  let active = await testServer({ plugins }, context);
+  let active = await testServer({ plugins: [plugin, TEST_MODEL_PROVIDER] }, context);
   cleanup.defer(() => active.close(context));
   const seed = await settingsSeed(active);
   const principal = await owner(active, context);

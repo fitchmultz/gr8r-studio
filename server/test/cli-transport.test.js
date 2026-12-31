@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import http from 'node:http';
 import net from 'node:net';
 import test from 'node:test';
@@ -34,7 +35,7 @@ await test('ambient proxy selection follows API protocol, lowercase bypass prece
   await assert.rejects(get({ url: 'https://workspace.invalid', env: ambient }), { code: 'ERR_PROXY_TUNNEL', statusCode: 403 });
 });
 
-await test('clients share keep-alive connections and bootstrap per route while isolating agent, explicit tokens, and default disposal', async t => {
+await test('clients share keep-alive connections and bootstrap per route while isolating agent and explicit tokens', async t => {
   /** @type {unknown[][]} */
   const seen = [];
   /** @type {Set<net.Socket>} */
@@ -76,8 +77,13 @@ await test('clients share keep-alive connections and bootstrap per route while i
     ['Bearer auto-2', undefined],
     ['Bearer auto-3', undefined],
   ]);
+});
 
-  // Default clients without shared Gr8rTransports own and dispose sockets/tokens independently.
+await test('independent clients dispose only their own sockets and bootstrap separately', { timeout: 5000 }, async t => {
+  /** @type {net.Socket[]} */
+  const sockets = [];
+  /** @type {(string | undefined)[]} */
+  const auth = [];
   let privateBootstraps = 0;
   const isolated = await startEndpoint(t, (req, res) => {
     if (required(req.url).endsWith('/config')) {
@@ -85,25 +91,32 @@ await test('clients share keep-alive connections and bootstrap per route while i
       res.end(JSON.stringify({ token: `token-${String(privateBootstraps)}` }));
       return;
     }
+    sockets.push(req.socket);
+    auth.push(req.headers.authorization);
     res.end('{}');
   });
-  const first = new Gr8rClient({ url: isolated.url, env });
-  const second = new Gr8rClient({ url: isolated.url, env });
-  await first.request('GET', '/workspace');
-  await second.request('GET', '/workspace');
-  assert.equal(first.token, 'token-1');
-  assert.equal(second.token, 'token-2');
-  const [firstSocket] = Object.values(first.transport.agent.freeSockets).flat();
-  const [secondSocket] = Object.values(second.transport.agent.freeSockets).flat();
-  assert.ok(firstSocket && secondSocket);
-  first.destroy();
-  assert.equal(firstSocket.destroyed, true);
-  assert.equal(first.transport.tokens.size, 0);
-  assert.equal(secondSocket.destroyed, false);
-  await second.request('GET', '/workspace');
-  assert.equal(privateBootstraps, 2);
-  second[Symbol.dispose]();
-  assert.equal(secondSocket.destroyed, true);
+  /** @type {Promise<unknown[]>} */
+  let disposed;
+  {
+    using second = new Gr8rClient({ url: isolated.url, env });
+    /** @type {Promise<unknown[]>} */
+    let closed;
+    {
+      using first = new Gr8rClient({ url: isolated.url, env });
+      await first.request('GET', '/workspace');
+      await second.request('GET', '/workspace');
+      const [a, b] = sockets;
+      assert.ok(a && b && a !== b);
+      closed = once(a, 'close');
+      disposed = once(b, 'close');
+    }
+    await closed;
+    await second.request('GET', '/workspace');
+    assert.equal(sockets[2], sockets[1]);
+    assert.deepEqual(auth, ['Bearer token-1', 'Bearer token-2', 'Bearer token-2']);
+    assert.equal(privateBootstraps, 2);
+  }
+  await disposed;
 });
 
 await test('disposing a client closes its active request without disturbing a shared transport', { timeout: 5000 }, async () => {
@@ -231,44 +244,42 @@ await test('concurrent Tailscale callers switch routes together, cache bootstrap
   const requests = [];
   const proxy = await startEndpoint(t, (req, res) => {
     requests.push([req.url, req.headers.authorization]);
-    res.end(required(req.url).endsWith('/config') ? '{"token":"proxy-only"}' : '{"ok":true}');
+    const target = required(req.url);
+    res.end(target.endsWith('/config') ? JSON.stringify({ token: target.startsWith('/') ? 'direct-only' : 'proxy-only' }) : '{"ok":true}');
   });
   const url = 'http://workspace.test.ts.net';
   const options = { url, env: proxy.env, transports: proxy.transports };
   const client = () => new Gr8rClient(options);
-  const first = client();
-  const second = client();
+  using first = client();
+  using second = client();
   const direct = first.transport;
-  const proxied = new Gr8rClient({ ...options, proxy: 'http://127.0.0.1:1055' }).transport;
+  using proxied = new Gr8rClient({ ...options, proxy: 'http://127.0.0.1:1055' });
   const connect = net.connect;
   const port = Number(new URL(proxy.url).port);
-  const directAttempts = t.mock.method(direct.agent, 'createConnection', (/** @type {unknown} */ _, /** @type {(err: Error) => void} */ callback) => {
+  t.mock.method(direct.agent, 'createConnection', (/** @type {unknown} */ _, /** @type {(err: Error) => void} */ callback) => {
     queueMicrotask(() => callback(Object.assign(new Error('no direct route'), { code: 'ENOTFOUND' })));
   });
   t.mock.method(net, 'connect', (/** @type {net.TcpNetConnectOpts} */ opts) => {
     assert.equal(opts.port, 1055);
     return connect({ ...opts, port });
   });
-  t.mock.method(proxied.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
+  t.mock.method(proxied.transport.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
 
   /** @param {Gr8rClient} c */
   const get = c => c.request('GET', '/workspace');
   await Promise.all([get(first), get(second)]);
-  const later = client();
+  using later = client();
   await get(later);
-  assert.equal(directAttempts.mock.callCount(), 2);
-  assert.equal(direct.tokens.size, 0);
-  assert.equal(first.transport, proxied);
-  assert.equal(first.transport, second.transport);
-  assert.equal(later.transport, first.transport);
-  assert.equal(required(first.transport.tokens.get('')).token, 'proxy-only');
   assert.deepEqual(requests, [[`${url}/api/config`, undefined], ...Array.from({ length: 3 }, () => [`${url}/api/workspace`, 'Bearer proxy-only'])]);
 
   t.mock.method(direct.agent, 'createConnection', () => connect({ host: '127.0.0.1', port }));
-  const recovered = client();
-  assert.equal(recovered.transport, direct);
+  using recovered = client();
+  requests.length = 0;
   await get(recovered);
-  assert.equal(required(direct.tokens.get('')).token, 'proxy-only');
+  assert.deepEqual(requests, [
+    ['/api/config', undefined],
+    ['/api/workspace', 'Bearer direct-only'],
+  ]);
 });
 
 await test('Tailscale proxy probe deduplicates across callers, survives single-caller abort, and retries late direct failures', { timeout: 5000 }, async t => {

@@ -125,6 +125,7 @@ await it('renders desktop layout, running status, cut-arg preview labels, and mi
       )}
     />,
   );
+  await screen.findByText('Compact preview from subject');
   assert.equal(screen.queryByText('Running…'), null);
   const preview = document.querySelector('[data-gr8r-section="body"]');
   assert.ok(preview instanceof HTMLElement);
@@ -132,7 +133,6 @@ await it('renders desktop layout, running status, cut-arg preview labels, and mi
   assert.equal(preview.getAttribute('aria-label'), 'Document body (preview)');
   const copy = await screen.findByRole('button', { name: 'Copy Document body (preview)' });
   assert.equal(copy.getBoundingClientRect().right, preview.getBoundingClientRect().right);
-  await screen.findByText('Compact preview from subject');
   assert.ok(document.documentElement.scrollWidth <= DESKTOP.width);
 
   const Nested = gr8rToolCard.callDetail;

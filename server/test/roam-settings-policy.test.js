@@ -15,7 +15,7 @@ const { HarnessPlugins } = await import('@earendil-works/pi-roam/v1/worker/harne
 const drainAuth = calls => calls.splice(0).map(({ url, token }) => ({ url, token }));
 
 await test('vault follows a pi.json URL change before native push, and a policy lock disables the tool', async t => {
-  const roam = await startRoamServer(t, { withModelProvider: true });
+  const roam = await startRoamServer(t);
   const harness = await roam.openHarness();
   const before = 'https://stored.gr8r.test';
   const after = 'https://policy.gr8r.test';

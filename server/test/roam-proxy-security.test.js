@@ -7,7 +7,7 @@ const { checkValue, until, withTicks } = await import('@earendil-works/pi-roam/v
 const { within } = await import('@earendil-works/pi-roam/v1/testing');
 
 await test('vaulted settings enforce HTTPS, bind origin, isolate worker ticks, redact proxy responses, and rotate cleanly', async t => {
-  const roam = await startRoamServer(t, { withModelProvider: true });
+  const roam = await startRoamServer(t);
   const harness = await roam.openHarness();
   const { session } = harness;
   const token = 'roam-vault-test-credential';
