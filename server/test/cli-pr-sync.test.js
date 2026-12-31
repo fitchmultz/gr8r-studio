@@ -1,27 +1,52 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
-import { runCli } from '../../cli/gr8r.js';
-import { startServer } from '../server.js';
+import { invoke, startCliWorkspace, startEndpoint } from './cli-fixture.js';
 import { parse, record, required, rows } from './json-helpers.js';
 
-await test('gr8r sends only GitHub credentials to GitHub and refreshes task PRs without unlinking them', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-pr-sync-'));
-  const server = await startServer({ dataFile: path.join(dir, 'state.sqlite'), distDir: dir, token: 'gr8r-secret', trustBootstrap: 'none' });
-  t.after(async () => {
-    await server.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+await test('pr-sync rejects invalid --pr numbers before contacting the server', async t => {
+  /** @type {unknown[]} */
+  const requests = [];
+  const { url, env } = await startEndpoint(t, (req, res) => {
+    let body = '';
+    req.setEncoding('utf8').on('data', (/** @type {string} */ chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      requests.push([req.url, required(rows(parse(body)['pullRequests'])[0])['number']]);
+      res.end('{}');
+    });
   });
-  const env = { GR8R_URL: `http://127.0.0.1:${String(server.port)}`, GR8R_TOKEN: 'gr8r-secret', GR8R_CONFIG: path.join(dir, 'config.json') };
-  /** @param {string[]} argv @param {import('../../cli/client.js').EnvMap} [override] */
-  const json = async (argv, override = env) => {
-    /** @type {string[]} */
-    const lines = [];
-    await runCli([...argv, '--json'], { env: override, stdout: output => lines.push(output.toString()) });
-    return parse(lines.join('\n'));
-  };
+  /** @param {string} number */
+  const sync = number => invoke(['--url', url, '--token', 'test', 'pr-sync', '--repo', 'owner/repo', `--pr=${number}`], { env });
+  for (const number of ['0', '000', '-1', '1.5', 'NaN', '1e3', '9007199254740993']) {
+    await assert.rejects(sync(number), /--pr.*positive integer/);
+  }
+  assert.deepEqual(requests, []);
+  await sync('0042');
+  assert.deepEqual(requests, [['/api/github/pull-requests', 42]]);
+});
+
+await test('pr-sync links piped/flag metadata, preserves omitted fields, and fetches GitHub without leaking GR8R_TOKEN', async t => {
+  const { env, json, run } = await startCliWorkspace(t);
+  await json(['project', 'create', 'Alpha', '--key', 'AA']);
+  await json(['task', 'create', 'GitHub refresh target', '-p', 'AA']);
+  await json(['task', 'create', 'Metadata sync target', '-p', 'AA']);
+
+  // Piped JSON default + partial flag updates preserve omitted fields and render status changes.
+  const pr = { repo: 'owner/repo', number: 42, title: 'AA-202 fix', headRef: 'topic', draft: true };
+  await json(['pr-sync'], { stdin: JSON.stringify(pr) });
+  await json(['pr-sync', '--repo', pr.repo, '--pr', '42', '--state', 'open']);
+  const linked = required(rows(record((await json(['task', 'view', 'AA-202']))['task'])['prs'])[0]);
+  assert.deepEqual([linked['title'], linked['headRef'], linked['draft'], linked['state']], [pr.title, pr.headRef, true, 'open']);
+  await json(['pr-sync', '--repo', pr.repo, '--pr', '42', '--state', 'closed']);
+  await json(['pr-sync', '--repo', pr.repo, '--pr', '42', '--title', 'AA-202 done']);
+  assert.equal(required(rows(record((await json(['task', 'view', 'AA-202']))['task'])['prs'])[0])['state'], 'closed');
+
+  const syncOut = await run(['pr-sync', '--repo', 'fitchmultz/pi-durable', '--pr', '447', '--title', 'feat: autofix (AA-202)', '--state', 'open']);
+  assert.match(syncOut.stdout, /Synced AA-202 -> review/);
+  assert.match((await run(['task', 'view', 'AA-202'])).stdout, /Pull requests:\n[\s\S]*\[open\] fitchmultz\/pi-durable#447/);
+
+  // GitHub API refresh sends only distinct GITHUB_TOKEN, disambiguates --url, and preserves links across updates.
   /** @type {unknown[]} */
   const requests = [];
   let includeTask = true;
@@ -49,29 +74,27 @@ await test('gr8r sends only GitHub credentials to GitHub and refreshes task PRs 
     );
   });
 
-  await json(['project', 'create', 'Alpha', '--key', 'AA']);
-  await json(['task', 'create', 'Work item', '-p', 'AA']);
   await json(['--url', env.GR8R_URL, 'pr-sync', '--url', 'https://github.com/owner/repo/pull/11', '--url=https://github.com/owner/repo/pull/12'], {
-    ...env,
-    GITHUB_TOKEN: env.GR8R_TOKEN,
+    env: { ...env, GITHUB_TOKEN: env.GR8R_TOKEN },
   });
   assert.deepEqual(requests.splice(0), [
     { path: '/repos/owner/repo/pulls/11', authorization: undefined },
     { path: '/repos/owner/repo/pulls/12', authorization: undefined },
   ]);
   assert.deepEqual(
-    rows(record((await json(['task', 'view', 'AA-201']))['task'])['prs']).map(pr => pr['number']),
+    rows(record((await json(['task', 'view', 'AA-201']))['task'])['prs']).map(item => item['number']),
     [11, 12],
   );
+
   includeTask = false;
-  await json(['pr-sync', '--task', 'AA-201'], { ...env, GITHUB_TOKEN: 'github-only' });
+  await json(['pr-sync', '--task', 'AA-201'], { env: { ...env, GITHUB_TOKEN: 'github-only' } });
   assert.deepEqual(requests.splice(0), [
     { path: '/repos/owner/repo/pulls/11', authorization: 'Bearer github-only' },
     { path: '/repos/owner/repo/pulls/12', authorization: 'Bearer github-only' },
   ]);
   const task = record((await json(['task', 'view', 'AA-201']))['task']);
   assert.deepEqual(
-    rows(task['prs']).map(pr => [pr['number'], pr['title'], pr['state']]),
+    rows(task['prs']).map(item => [item['number'], item['title'], item['state']]),
     [
       [11, 'Updated title for #11', 'merged'],
       [12, 'Updated title for #12', 'open'],
@@ -79,10 +102,12 @@ await test('gr8r sends only GitHub credentials to GitHub and refreshes task PRs 
   );
   assert.equal(required(rows(task['prs'])[0])['mergedAt'], Date.parse(mergedAt));
   assert.equal(required(rows(task['prs'])[0])['mergedAtExact'], true);
+
   await json(['pr-sync', 'https://github.com/owner/repo/pull/12']);
   assert.deepEqual(requests.splice(0), [{ path: '/repos/owner/repo/pulls/12', authorization: undefined }]);
   await assert.rejects(json(['pr-sync', '--url', 'https://example.org/owner/repo/pull/11']), /Expected a GitHub pull request URL/);
   assert.deepEqual(requests, []);
+
   invalidJson = true;
   await assert.rejects(json(['pr-sync', 'https://github.com/owner/repo/pull/12']), /GitHub returned invalid JSON for owner\/repo#12/);
 });

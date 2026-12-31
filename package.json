@@ -53,7 +53,7 @@
     "format:check": "prettier --ignore-path .prettierignore.fork --check . && oxfmt --check .",
     "typecheck": "tsc -b",
     "test": "node --test 'server/test/*.test.js' 'scripts/*.test.mjs'",
-    "test:roam": "node --import @earendil-works/pi-roam/v1/testing/register --test server/test/roam-*.test.tsx"
+    "test:roam": "node --import @earendil-works/pi-roam/v1/testing/register --test 'server/test/roam-*.test.tsx'"
   },
   "engines": {
     "node": ">=24.5.0"

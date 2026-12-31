@@ -1,15 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { applyTaskPatch } from '../../src/core/domain/edit-task.js';
 import { applyWorkspacePatch } from '../../src/core/domain/merge.js';
 import { createDefaultState } from '../../src/core/domain/base.js';
 import { createProject } from '../../src/core/domain/projects.js';
 import { createTask, deleteTasks } from '../../src/core/domain/tasks.js';
 import { diffWorkspacePatch } from '../../src/core/domain/diff.js';
-import { isMetaField, isMetaKey } from '../../src/core/sync/wire.js';
 import {
   S,
   adoptDeltas,
@@ -27,12 +23,14 @@ import {
   unreadNotifCount,
 } from '../../src/core/store.js';
 import { liteState } from '../sqlite-deltas.js';
-import { SqliteWorkspaceStore } from '../store-sqlite.js';
 import { parse, record, required, rows } from './json-helpers.js';
-import { deltasSince } from './server-harness.js';
+import { deltasSince, openStore } from './server-harness.js';
+
+/** @import { WorkspaceState } from '../../types/fork-domain.js' */
 
 /** @param {import('node:test').TestContext} t */
 function stubViewStorage(t) {
+  t.after(() => hydrate(null));
   t.mock.getter(globalThis, 'localStorage', () => ({
     length: 0,
     clear() {},
@@ -84,7 +82,7 @@ await test('rebasing a rejected save preserves local edits, later clicks, and th
   assert.deepEqual(getSyncedBase(), remote);
 });
 
-await test('cold-boot offline edits rebase against editBase without deleting server seed or remote records, and paged feeds backfill cleanly', ctx => {
+await test('cold-boot offline edits rebase without deleting seeded or remote records', ctx => {
   stubViewStorage(ctx);
   hydrate(null);
   setColdWorkspace();
@@ -99,129 +97,92 @@ await test('cold-boot offline edits rebase against editBase without deleting ser
   assert.ok(retry.data.projects.some(p => p.id === localProj.id));
   assert.ok(retry.data.tasks.some(t => t.id === remoteTask.id));
   assert.ok(retry.data.tasks.some(t => t.id === localTask.id));
+});
 
-  adoptSyncedState(9, {
-    ...remote,
-    data: {
-      ...remote.data,
-      notifs: [{ id: 'n1', at: 20, read: false, text: 'recent', snippet: '' }],
-      notifTotal: 2,
-      unreadInboxCount: 350,
-    },
-  });
-  assert.equal(unreadNotifCount(), 350);
-  appendFeedPage('notifs', [{ id: 'n0', at: 10, read: true, text: 'older', snippet: '' }], { notifTotal: 2, unreadInboxCount: 350 });
+/** @param {import('node:test').TestContext} t */
+function openFeed(t) {
+  stubViewStorage(t);
+  const cleanup = new DisposableStack();
+  t.after(() => cleanup.dispose());
+  const store = openStore(cleanup, ':memory:');
+  const state = createDefaultState();
+  state.data.notifs = Array.from({ length: 1000 }, (_, i) => ({ id: 'm' + String(i), at: 1000 - i, read: i >= 500, text: 't', snippet: '' }));
+  const initial = store.commit(state, store.read(), { isFullSync: true });
+  adoptSyncedState(initial.rev, liteState(initial.state));
+  assert.equal(S.data.notifs.length, 400);
+  return { store, initial };
+}
+
+/** @param {WorkspaceState} state @param {number} rev */
+function finishPaging(state, rev) {
+  const ordered = state.data.notifs.toSorted((a, b) => (b.at ?? 0) - (a.at ?? 0));
+  const counts = { notifTotal: ordered.length, unreadInboxCount: ordered.filter(n => n.read !== true).length };
+  assert.equal(S.data.notifTotal, ordered.length);
+  for (let offset = required(getSyncedBase()).data.notifs.length; offset < ordered.length; offset += 200) {
+    assert.equal(appendFeedPage('notifs', ordered.slice(offset, offset + 200), counts, rev), true);
+    assert.equal(required(getSyncedBase()).data.notifs.length, Math.min(offset + 200, ordered.length));
+  }
   assert.deepEqual(
     S.data.notifs.map(n => n.id),
-    ['n1', 'n0'],
+    ordered.map(n => n.id),
   );
+}
 
-  // Backfilling a page while an unsynced pendingSave is queued must also update pendingSave so push() never emits `notifs.deleted`.
-  required(S.data.tasks[0]).title = 'Pending local edit during feed load-more';
+await test('backfilling a feed keeps server unread counts and does not queue deletions with local edits', t => {
+  const { initial } = openFeed(t);
+  assert.equal(unreadNotifCount(), 500);
+  required(S.data.tasks[0]).title = 'Pending local edit';
   save();
-  appendFeedPage('notifs', [{ id: 'n_older', at: 5, read: true, text: 'archive', snippet: '' }], { notifTotal: 3, unreadInboxCount: 350 });
-  const pendingPatch = diffWorkspacePatch(required(getSyncedBase()), required(getPendingSave()));
-  assert.equal(pendingPatch.notifs, undefined);
+  finishPaging(initial.state, initial.rev);
+  assert.equal(diffWorkspacePatch(required(getSyncedBase()), required(getPendingSave())).notifs, undefined);
+});
 
-  // Driving offset paging from a 1,000-row liteState across an intervening SqliteWorkspaceStore delta preserves m399 and terminates cleanly.
-  const thousand = createDefaultState();
-  thousand.data.notifs = Array.from({ length: 1000 }, (_, i) => ({ id: 'm' + String(i), at: 1000 - i, read: i >= 500, text: 't', snippet: '' }));
-  const feedDbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gr8r-feed-delta-'));
-  const loadedCount = () => S.data.notifs.length;
-  const feedStore = new SqliteWorkspaceStore(path.join(feedDbDir, 'state.sqlite'));
-  try {
-    const rev1 = feedStore.commit(thousand, { rev: 0, state: null }, { isFullSync: true });
-    adoptSyncedState(rev1.rev, liteState(rev1.state));
-    assert.equal(loadedCount(), 400);
-    appendFeedPage('notifs', rev1.state.data.notifs.slice(400, 600), { notifTotal: 1000, unreadInboxCount: 500 });
-    assert.equal(loadedCount(), 600);
-    const nextState = structuredClone(rev1.state);
-    nextState.data.notifs.unshift({ id: 'm_new', at: 2000, read: false, text: 'live', snippet: '' });
-    const rev2 = feedStore.commit(nextState, rev1);
-    adoptDeltas(rev2.rev, deltasSince(feedStore, 1, 2));
-    assert.equal(loadedCount(), 601);
-    assert.ok(S.data.notifs.some(n => n.id === 'm399'));
-    while (loadedCount() < required(S.data.notifTotal)) {
-      const offset = loadedCount();
-      const page = rev2.state.data.notifs.slice(offset, offset + 200);
-      assert.ok(page.length > 0);
-      appendFeedPage('notifs', page, { notifTotal: 1001, unreadInboxCount: 501 });
+for (const source of ['live update', 'workspace patch']) {
+  await test(`paging across a ${source} retains the entire feed in order`, t => {
+    const { store, initial } = openFeed(t);
+    appendFeedPage('notifs', initial.state.data.notifs.slice(400, 600), { notifTotal: 1000, unreadInboxCount: 500 }, initial.rev);
+    const draft = structuredClone(initial.state);
+    const notification = { id: 'new', at: 2000, read: false, text: 'assigned you', snippet: '' };
+    if (source === 'workspace patch') {
+      applyWorkspacePatch(draft, { notifs: { created: [notification] } });
+    } else {
+      draft.data.notifs.unshift(notification);
     }
-    assert.equal(loadedCount(), 1001);
-    assert.ok(S.data.notifs.some(n => n.id === 'm350'));
-    assert.ok(S.data.notifs.some(n => n.id === 'm399'));
-    assert.ok(S.data.notifs.some(n => n.id === 'm499'));
+    const updated = store.commit(draft, initial);
+    adoptDeltas(updated.rev, deltasSince(store, initial.rev, updated.rev));
+    assert.equal(S.data.notifs.length, 601);
+    assert.equal(required(S.data.notifs[0]).id, 'new');
+    finishPaging(updated.state, updated.rev);
+  });
+}
 
-    // Interleaved fetch: a page fetched at rev 2 before rev 3 evicts the 400th row is rejected as stale, so refetching at rev 3 preserves m398.
-    adoptSyncedState(rev2.rev, liteState(rev2.state));
-    const staleRev2Page = rev2.state.data.notifs.slice(400, 600);
-    const nextState3 = structuredClone(rev2.state);
-    nextState3.data.notifs.unshift({ id: 'm_newer', at: 3000, read: false, text: 'live2', snippet: '' });
-    const rev3 = feedStore.commit(nextState3, rev2);
-    adoptDeltas(rev3.rev, deltasSince(feedStore, 2, 3));
-    assert.equal(appendFeedPage('notifs', staleRev2Page, { notifTotal: 1001, unreadInboxCount: 501 }, rev2.rev), false);
-    assert.equal(S.data.notifTotal, 1002);
-    while (required(getSyncedBase()).data.notifs.length < required(S.data.notifTotal)) {
-      const offset = required(getSyncedBase()).data.notifs.length;
-      const page = rev3.state.data.notifs.slice(offset, offset + 200);
-      assert.equal(appendFeedPage('notifs', page, { notifTotal: 1002, unreadInboxCount: 502 }, rev3.rev), true);
-    }
-    assert.equal(loadedCount(), 1002);
-    assert.ok(S.data.notifs.some(n => n.id === 'm398'));
-    assert.ok(S.data.notifs.some(n => n.id === 'm399'));
+await test('a live delta invalidates an in-flight page without losing the displaced last row', t => {
+  const { store, initial } = openFeed(t);
+  const stale = initial.state.data.notifs.slice(400, 600);
+  const draft = structuredClone(initial.state);
+  draft.data.notifs.unshift({ id: 'new', at: 2000, read: false, text: 'live', snippet: '' });
+  const updated = store.commit(draft, initial);
+  adoptDeltas(updated.rev, deltasSince(store, initial.rev, updated.rev));
+  assert.equal(appendFeedPage('notifs', stale, { notifTotal: 1000, unreadInboxCount: 500 }, initial.rev), false);
+  finishPaging(updated.state, updated.rev);
+});
 
-    // Rebasing a backfilled client with two queued saves onto a truncated liteState leaves no hole and terminates cleanly.
-    adoptSyncedState(rev1.rev, liteState(rev1.state));
-    appendFeedPage('notifs', rev1.state.data.notifs.slice(400, 600), { notifTotal: 1000, unreadInboxCount: 500 }, rev1.rev);
-    S.data.tasks = [createTask(S.data, { project: createProject(S.data, { name: 'P', key: 'PP' }).id, title: 'Save 1' })];
-    save();
-    const p1 = required(getPendingSave());
-    required(S.data.tasks[0]).title = 'Save 2';
-    save();
-    appendFeedPage('notifs', rev1.state.data.notifs.slice(600, 800), { notifTotal: 1000, unreadInboxCount: 500 }, rev1.rev);
-    const serverMerged = structuredClone(rev1.state);
-    serverMerged.data.projects = structuredClone(S.data.projects);
-    serverMerged.data.tasks = structuredClone(p1.data.tasks);
-    rebasePendingSave(2, liteState(serverMerged), p1);
-    assert.equal(required(S.data.tasks[0]).title, 'Save 2');
-    assert.equal(loadedCount(), 400);
-    assert.deepEqual(S.data.notifs, liteState(serverMerged).data.notifs);
-    while (required(getSyncedBase()).data.notifs.length < required(S.data.notifTotal)) {
-      const offset = required(getSyncedBase()).data.notifs.length;
-      const page = serverMerged.data.notifs.slice(offset, offset + 200);
-      assert.ok(page.length > 0);
-      appendFeedPage('notifs', page, { notifTotal: 1000, unreadInboxCount: 500 }, 2);
-    }
-    assert.equal(loadedCount(), 1000);
-    assert.ok(S.data.notifs.some(n => n.id === 'm400'));
-    assert.ok(S.data.notifs.some(n => n.id === 'm599'));
-
-    // PATCH-created notification (`applyWorkspacePatch` `notifs.created`) arrives on a backfilled lite client and paging terminates cleanly.
-    adoptSyncedState(rev1.rev, liteState(rev1.state));
-    appendFeedPage('notifs', rev1.state.data.notifs.slice(400, 600), { notifTotal: 1000, unreadInboxCount: 500 }, rev1.rev);
-    const patchDraft = structuredClone(rev1.state);
-    applyWorkspacePatch(patchDraft, { notifs: { created: [{ id: 'n_patch_new', at: 4000, read: false, text: 'assigned you', snippet: '' }] } });
-    const patchStore = new SqliteWorkspaceStore(':memory:');
-    ctx.after(() => patchStore.close());
-    const seed = patchStore.commit(rev1.state, patchStore.read(), { isFullSync: true });
-    const revPatch = patchStore.commit(patchDraft, seed);
-    adoptDeltas(revPatch.rev, deltasSince(patchStore, seed.rev, revPatch.rev));
-    assert.equal(required(S.data.notifs[0]).id, 'n_patch_new');
-    assert.equal(loadedCount(), 601);
-    const sortedPatchServer = [...revPatch.state.data.notifs].sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
-    while (required(getSyncedBase()).data.notifs.length < required(S.data.notifTotal)) {
-      const offset = required(getSyncedBase()).data.notifs.length;
-      const page = sortedPatchServer.slice(offset, offset + 200);
-      assert.ok(page.length > 0);
-      appendFeedPage('notifs', page, { notifTotal: 1001, unreadInboxCount: 501 }, revPatch.rev);
-    }
-    assert.equal(loadedCount(), 1001);
-    assert.ok(S.data.notifs.some(n => n.id === 'n_patch_new'));
-    assert.ok(S.data.notifs.some(n => n.id === 'm399'));
-  } finally {
-    feedStore.close();
-    fs.rmSync(feedDbDir, { recursive: true, force: true });
-  }
+await test('rebasing two queued edits onto a truncated feed preserves the later edit and all pages', t => {
+  const { initial } = openFeed(t);
+  const counts = { notifTotal: 1000, unreadInboxCount: 500 };
+  appendFeedPage('notifs', initial.state.data.notifs.slice(400, 600), counts, initial.rev);
+  required(S.data.tasks[0]).title = 'Save 1';
+  save();
+  const first = required(getPendingSave());
+  required(S.data.tasks[0]).title = 'Save 2';
+  save();
+  appendFeedPage('notifs', initial.state.data.notifs.slice(600, 800), counts, initial.rev);
+  const merged = structuredClone(initial.state);
+  merged.data.tasks = structuredClone(first.data.tasks);
+  rebasePendingSave(2, liteState(merged), first);
+  assert.equal(required(S.data.tasks[0]).title, 'Save 2');
+  assert.deepEqual(S.data.notifs, liteState(merged).data.notifs);
+  finishPaging(merged, 2);
 });
 
 await test('applyDeltas validates delta arrays, skips malformed upserts, and guards unsafe top-level keys', () => {
@@ -268,13 +229,8 @@ await test('structured metadata deltas require a full refresh instead of replaci
   }
 });
 
-await test('isMetaField rejects dotless data/state prefixes and applyDeltas never creates an empty key', () => {
+await test('malformed metadata paths cannot add fields to a workspace', () => {
   const baseState = createDefaultState();
-  assert.equal(isMetaField('dataX'), false);
-  assert.equal(isMetaKey('dataX'), false);
-  assert.equal(isMetaField('stateY'), false);
-  assert.equal(isMetaField('.foo'), false);
-  const dotlessNext = applyDeltas(baseState, [{ metaChanged: { dataX: 'bad', stateY: 'bad2' } }]);
-  assert.ok(dotlessNext);
-  assert.equal(Object.hasOwn(dotlessNext, ''), false);
+  const before = structuredClone(baseState);
+  assert.deepEqual(applyDeltas(baseState, [{ metaChanged: { dataX: 'bad', stateY: 'bad2', '.foo': 'bad3' } }]), before);
 });

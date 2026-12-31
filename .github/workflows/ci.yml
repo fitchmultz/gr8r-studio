@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
 jobs:
-  test:
+  checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -31,7 +31,35 @@ jobs:
       - run: npm run build
       - name: Run browser visual and accessibility lab
         run: node scripts/browser-lab.mjs
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/2', '2/2']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --ignore-scripts
       - run: npm test
+        env:
+          NODE_OPTIONS: --test-shard=${{ matrix.shard }}
+
+  test-roam:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --ignore-scripts
       - run: npm run test:roam
 
   policy:
@@ -135,14 +163,16 @@ jobs:
           fi
 
   build:
-    needs: [test, policy, supply-chain, package, docker]
+    needs: [checks, test, test-roam, policy, supply-chain, package, docker]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require all CI jobs to pass
         run: |
-          test "${{ needs.test.result }}" = success \
+          test "${{ needs.checks.result }}" = success \
+            && test "${{ needs.test.result }}" = success \
+            && test "${{ needs.test-roam.result }}" = success \
             && test "${{ needs.policy.result }}" = success \
             && test "${{ needs.supply-chain.result }}" = success \
             && test "${{ needs.package.result }}" = success \
