@@ -1,81 +1,14 @@
 import assert from 'node:assert/strict';
-import { registerHooks } from 'node:module';
-import { after, test as nodeTest } from 'node:test';
+import { test } from 'node:test';
 import { createDefaultState } from '../../src/core/domain/base.js';
 import { adoptSyncedState } from '../../src/core/store.js';
 import { createNeedsInboxController } from '../../src/features/mission-control.js';
+import { requestUrl, setupBrowserEnv } from './sync-harness.js';
 
-/** @returns {string} */
-function requestUrl(/** @type {string | URL | Request} */ input) {
-  if (typeof input === 'string') {
-    return input;
-  }
-  if (input instanceof URL) {
-    return input.href;
-  }
-  return input.url;
-}
-
-// Supply Vite's build-time inputs and skip DOM rendering so Mission Control's
-// inbox loader runs against the real store and needs-inbox modules.
-const globalKeys = ['document', 'location', 'localStorage'];
-const originalGlobals = globalKeys.map(key => Object.getOwnPropertyDescriptor(globalThis, key));
-after(() => {
-  globalKeys.forEach((key, i) => {
-    const previous = originalGlobals[i];
-    if (previous) {
-      Object.defineProperty(globalThis, key, previous);
-    } else {
-      Reflect.deleteProperty(globalThis, key);
-    }
-  });
-});
-Object.defineProperty(globalThis, 'document', {
-  configurable: true,
-  writable: true,
-  value: {
-    querySelectorAll: () => [],
-    querySelector: () => ({ appendChild() {} }),
-    createElement: () => ({ setAttribute() {}, querySelector: () => ({}) }),
-  },
-});
-Object.defineProperty(globalThis, 'location', {
-  configurable: true,
-  writable: true,
-  value: { hash: '' },
-});
-/** @type {Storage} */
-const fakeStorage = {
-  length: 0,
-  clear() {},
-  getItem: () => 'test-token',
-  key: () => null,
-  removeItem() {},
-  setItem() {},
-};
-globalThis.localStorage = fakeStorage;
-const hooks = registerHooks({
-  load(url, ctx, next) {
-    /** @param {string} source */
-    const stub = source => ({ format: 'module', shortCircuit: true, source });
-    if (url === 'virtual:icons') {
-      return stub('export const ICONS = {};');
-    }
-    if (url.endsWith('/shell/render.js')) {
-      return stub('export function render() {}');
-    }
-    const loaded = next(url, ctx);
-    if (url.endsWith('/core/sync/auth.js')) {
-      const source = typeof loaded.source === 'string' ? loaded.source : new TextDecoder().decode(loaded.source);
-      return stub(`import.meta.env = { VITE_SYNC_URL: '/api' };\n${source}`);
-    }
-    return loaded;
-  },
-});
 const { inboxCoverage, loadNeedsInbox, needsInboxData } = await import('../../src/features/needs-inbox.js');
-hooks.deregister();
 
-nodeTest('Mission Control pages through older unread blockers', async t => {
+await test('Mission Control pages through older unread blockers', async t => {
+  setupBrowserEnv(t);
   const state = createDefaultState();
   state.data.notifs = [];
   state.data.unreadInboxCount = 201;
@@ -105,23 +38,14 @@ nodeTest('Mission Control pages through older unread blockers', async t => {
   });
   await loadNeedsInbox();
   assert.deepEqual(offsets, [0, 1, 0, 200]);
-  /** @type {unknown} */
-  const inbox = needsInboxData();
-  assert.ok(inbox !== null && typeof inbox === 'object' && 'notifs' in inbox && Array.isArray(inbox.notifs));
-  const ids = inbox.notifs.map(
-    /** @param {unknown} n */ n => {
-      assert.ok(n !== null && typeof n === 'object' && 'id' in n && typeof n.id === 'string');
-      return n.id;
-    },
-  );
   assert.deepEqual(
-    ids,
+    needsInboxData().notifs.map(n => n.id),
     notifications.map(n => n.id),
   );
   assert.equal(needsInboxData().notifs.at(-1)?.at, undefined);
 });
 
-nodeTest('dismissing an older inbox item invalidates a page already loading', async () => {
+await test('dismissing an older inbox item invalidates a page already loading', async () => {
   const { data } = createDefaultState();
   data.notifs = [];
   data.unreadInboxCount = 2;
@@ -148,8 +72,8 @@ nodeTest('dismissing an older inbox item invalidates a page already loading', as
   );
 });
 
-nodeTest('Mission Control rejects invalid inbox revision and total before adopting rows', async t => {
-  assert.equal(globalThis.localStorage, fakeStorage);
+await test('Mission Control rejects invalid inbox revision and total before adopting rows', async t => {
+  setupBrowserEnv(t);
   const state = createDefaultState();
   state.data.notifs = [];
   state.data.unreadInboxCount = 1;
@@ -158,13 +82,13 @@ nodeTest('Mission Control rejects invalid inbox revision and total before adopti
     [7, 1.5],
   ])) {
     adoptSyncedState(rev + 8, state);
-    t.mock.method(globalThis, 'fetch', () => Promise.resolve(Response.json({ rev, total, notifications: [{ id: 'invalid' }] })));
+    const fetchMock = t.mock.method(globalThis, 'fetch', () => Promise.resolve(Response.json({ rev, total, notifications: [{ id: 'invalid' }] })));
     await loadNeedsInbox();
     assert.equal(
       needsInboxData().notifs.some(notif => notif.id === 'invalid'),
       false,
     );
     assert.equal(inboxCoverage(), 'Showing recent inbox items');
-    t.mock.restoreAll();
+    fetchMock.mock.restore();
   }
 });

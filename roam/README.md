@@ -14,4 +14,4 @@ Set or replace an API token in Roam to use its secret vault. You can save a new 
 
 Start with `gr8r({ action: "status" })` to check the workspace. Recent tasks in the prompt are reminders, not live state. If an interrupted write reports an uncertain outcome, inspect the task or document before retrying.
 
-From the repository root, run `node --test server/test/roam-ui.test.js server/test/roam-settings.test.js` for the plugin bundle, rendering, and native settings checks. Run `npm run test:roam` for desktop and phone interactions in headless Chrome or Chromium. Set `CHROMIUM_BIN` if Roam cannot find your browser.
+From the repository root, run `node --test 'server/test/roam-*.test.js'` for the plugin bundle, rendering, and native settings checks. Run `npm run test:roam` for desktop and phone interactions in headless Chrome or Chromium. Set `CHROMIUM_BIN` if Roam cannot find your browser.

@@ -25,13 +25,13 @@
     "node_modules",
     "scripts/browser-lab.mjs",
     "scripts/compat-matrix/**/*.mjs",
-    "server/test/durable-compat.test.js",
+    "server/test/durable-*.js",
     "server/test/extension-*.js",
     "server/test/inbox-pages.test.js",
     "server/test/roam-*.js",
-    "server/test/server-sqlite-sync.test.js",
+    "server/test/server-sqlite-*.js",
     "server/test/store-deltas.test.js",
-    "server/test/sync.test.js",
-    "server/test/ui-mission-control.test.js"
+    "server/test/sync-*.js",
+    "server/test/ui-*.js"
   ]
 }

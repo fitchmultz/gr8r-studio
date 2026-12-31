@@ -421,21 +421,6 @@
       }
     },
     {
-      "files": ["server/test/inbox-pages.test.js", "server/test/sync.test.js"],
-      "rules": {
-        "typescript/no-floating-promises": [
-          "error",
-          {
-            "checkThenables": true,
-            "ignoreIIFE": false,
-            "ignoreVoid": false,
-            "allowForKnownSafeCalls": [{ "from": "package", "package": "node:test", "name": ["nodeTest"] }],
-            "allowForKnownSafePromises": []
-          }
-        ]
-      }
-    },
-    {
       "files": ["**/*.{js,mjs,cjs}"],
       "rules": {
         "typescript/consistent-type-imports": [

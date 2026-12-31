@@ -3,6 +3,6 @@
   "compilerOptions": {
     "skipLibCheck": true
   },
-  "include": ["eslint.config.js", "extensions/**/*.js", "scripts/compat-matrix/**/*.mjs", "server/test/durable-compat.test.js", "server/test/extension-*.js"],
+  "include": ["eslint.config.js", "extensions/**/*.js", "scripts/compat-matrix/**/*.mjs", "server/test/durable-*.js", "server/test/extension-*.js"],
   "exclude": ["dist", "node_modules"]
 }
