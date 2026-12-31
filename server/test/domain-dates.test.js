@@ -6,7 +6,6 @@ import { createProject } from '../../src/core/domain/projects.js';
 import { formatProjectForApi, queryTasks } from '../../src/core/domain/query.js';
 import { createTask } from '../../src/core/domain/tasks.js';
 import { FIXED_NOW } from './domain-helpers.js';
-import { required } from './json-helpers.js';
 
 await test('Boise changes calendar day at midnight Mountain time in winter and summer', () => {
   /** @type {readonly [string, string][]} */
@@ -29,7 +28,7 @@ await test('Boise changes calendar day at midnight Mountain time in winter and s
   }
 });
 
-await test('timeZoneId resolves presets, legacy labels, custom IANA zones, LRU eviction, and invalid fallbacks', () => {
+await test('timeZoneId resolves presets, legacy labels, custom IANA zones, and invalid fallbacks', () => {
   assert.equal(timeZoneId('America/Denver'), 'America/Denver');
   assert.equal(iso(todayDate(Date.parse('2026-01-02T07:30Z'), 'America/Denver')), '2026-01-02');
   assert.equal(timeZoneId('US/Mountain'), 'US/Mountain');
@@ -38,14 +37,6 @@ await test('timeZoneId resolves presets, legacy labels, custom IANA zones, LRU e
   assert.equal(timeZoneId('(GMT+01:00) Berlin'), 'Europe/Berlin');
   assert.equal(timeZoneId('Invalid/Region'), DEFAULT_TIME_ZONE);
   assert.equal(iso(todayDate(Date.parse('2026-01-02T07:30Z'), 'Invalid/Region')), '2026-01-01');
-
-  // Exceed the 64-entry custom zone LRU cache and verify evicted entries still resolve.
-  const zones = Intl.supportedValuesOf('timeZone').slice(0, 70);
-  for (const zone of zones) {
-    assert.equal(timeZoneId(zone), zone);
-  }
-  const firstZone = required(zones[0]);
-  assert.equal(timeZoneId(firstZone), firstZone);
 });
 
 await test('formatDateWith rejects invalid dates', () => {

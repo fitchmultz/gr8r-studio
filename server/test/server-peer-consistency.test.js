@@ -28,7 +28,7 @@ async function openPeerFixture(stack) {
   };
   const receipt = await writePeer('peer', peerTask);
   assert.equal(record(receipt.json['task'])['key'], 'AA-201');
-  return { ...local, receipt, writePeer };
+  return { ...local, receipt, writePeer, peer };
 }
 
 /** @param {string} base @param {number} expectedRev @param {string[]} expectedKeys */
@@ -191,7 +191,7 @@ await test('a peer winning the commit race, save race, or race conflict refreshe
 
 await test('reads, unkeyed claim-next, and empty unkeyed workspace patches see peer commits', async () => {
   await using stack = new AsyncDisposableStack();
-  const { base, writePeer } = await openPeerFixture(stack);
+  const { base, writePeer, peer } = await openPeerFixture(stack);
 
   // Reads see peer commits without a local write or replay.
   const changes = (await apiJson(base, 'GET', 'changes?since=1')).json;
@@ -207,6 +207,7 @@ await test('reads, unkeyed claim-next, and empty unkeyed workspace patches see p
 
   // Unkeyed claim-next sees a peer-added task in an empty project instead of returning empty.
   assert.equal((await keyedWrite(base, 'projects', { key: 'BB', name: 'Beta' }, 'beta')).status, 201);
+  assert.equal((await apiJson(peer.base, 'GET', 'status')).json['rev'], 4);
   await writePeer('peer-3', { ...peerTask, project: 'BB', title: 'Peer beta task' });
   const claim = (await apiJson(base, 'POST', 'tasks/claim-next', { project: 'BB', agent: 'pi:claimer' })).json;
   assert.equal(record(claim['task'])['key'], 'BB-201');

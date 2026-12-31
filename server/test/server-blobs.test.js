@@ -384,6 +384,9 @@ await test('deleting a blob hides reads immediately, restores on Undo across PAT
   assert.deepEqual(Buffer.from(await restored.arrayBuffer()), undoBytes);
 
   assert.equal((await apiJson(undoSrv.base, 'DELETE', `files/${undoFileId}`)).status, 200);
-  t.mock.timers.tick(130);
-  assert.equal(fs.existsSync(path.join(path.dirname(undoSrv.dataFile), 'blobs', undoBlobId)), false);
+  const blobPath = path.join(undoSrv.tmp, 'blobs', undoBlobId);
+  t.mock.timers.tick(79);
+  assert.ok(fs.existsSync(blobPath));
+  t.mock.timers.tick(1000);
+  assert.equal(fs.existsSync(blobPath), false);
 });

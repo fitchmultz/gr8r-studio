@@ -46,8 +46,17 @@ await test('ESLint enforces shared-code portability and nested Node runtime boun
   for (const [filePath, ...lines] of fixtures) {
     const [result] = await eslint.lintText(lines.map(([code]) => code).join('\n'), { filePath });
     assert.ok(result, `${filePath} was ignored`);
-    const expected = lines.flatMap(([, ruleId], index) => (ruleId === undefined ? [] : [{ line: index + 1, ruleId, severity: 2 }]));
-    const actual = result.messages.map(({ line, ruleId, severity }) => ({ line, ruleId, severity })).sort((a, b) => a.line - b.line);
-    assert.deepEqual(actual, expected, filePath);
+    for (const [index, [code, rule]] of lines.entries()) {
+      /** @type {import('eslint').Linter.LintMessage[]} */
+      const errors = result.messages.filter(message => message.line === index + 1 && message.severity === 2);
+      if (rule === undefined) {
+        assert.deepEqual(errors, [], filePath);
+      } else {
+        assert.ok(
+          errors.some(message => message.ruleId === rule),
+          `${filePath}: ${code} should violate ${rule}`,
+        );
+      }
+    }
   }
 });

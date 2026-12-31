@@ -8,7 +8,7 @@ import { invoke, NULL_CONFIG_ENV, startCliWorkspace, startEndpoint, startHttpPro
 import { numeric, parse, record } from './json-helpers.js';
 
 await test('config set/show validates proxy, scopes saved tokens per server, and reaches server via HTTP proxy', async t => {
-  const { dir, url, env } = await startCliWorkspace(t, { trustBootstrap: 'loopback' });
+  const { dir, url, env } = await startCliWorkspace(t, { trustBootstrap: 'tailnet' });
   const proxy = await startHttpProxy(t);
   const configEnv = { HOME: dir, GR8R_CONFIG: env.GR8R_CONFIG };
 
@@ -41,15 +41,19 @@ await test('config set/show validates proxy, scopes saved tokens per server, and
   assert.equal(saved()['proxy'], 'http://localhost:8080');
   await save('--url', url, '--token', 'replacement');
   assert.equal(saved()['token'], 'replacement');
+});
 
-  // Saved token is not forwarded to a different server reached through ambient proxy overrides.
+await test('a different server reached through an ambient proxy never receives the saved token', async t => {
+  using dir = fs.mkdtempDisposableSync(path.join(os.tmpdir(), 'gr8r-proxy-'));
+  const configEnv = { GR8R_CONFIG: path.join(dir.path, 'config.json') };
+  writeUserConfig({ url: 'https://saved.invalid', token: 'saved-token' }, configEnv);
   /** @type {unknown[]} */
   const requests = [];
   const ambientProxy = await startEndpoint(t, (req, res) => {
     requests.push([req.url, req.headers.authorization]);
     res.end('{"authRequired":true}');
   });
-  const overrides = { ...configEnv, GR8R_URL: 'http://workspace.invalid', http_proxy: ambientProxy.url, HTTP_PROXY: url, HTTPS_PROXY: url };
+  const overrides = { ...configEnv, GR8R_URL: 'http://workspace.invalid', http_proxy: ambientProxy.url, HTTP_PROXY: 'http://127.0.0.1:1' };
   await assert.rejects(invoke(['status'], { env: overrides }), /requires an explicit token/);
   assert.deepEqual(requests, [[`${overrides.GR8R_URL}/api/config`, undefined]]);
 });
@@ -112,25 +116,20 @@ await test('session identity enforces precedence, distinguishes UUIDv7 IDs, and 
     ].join('\n') + '\n',
   );
 
-  // Precedence: --agent > GR8R_AGENT > PI_SESSION_NAME > PI_SESSION_FILE > PI_SESSION_ID.
-  assert.equal(new Gr8rClient({ agent: 'custom-cli', env: { ...env, GR8R_AGENT: 'env-agent', PI_SESSION_NAME: 'named' } }).agent, 'custom-cli');
-  assert.equal(new Gr8rClient({ env: { ...env, GR8R_AGENT: 'env-agent', PI_SESSION_NAME: 'named' } }).agent, 'env-agent');
-  assert.equal(new Gr8rClient({ env: { ...env, PI_SESSION_NAME: 'named', PI_SESSION_FILE: sessionFile } }).agent, 'pi:named');
-  assert.equal(
-    new Gr8rClient({ env: { ...env, PI_SESSION_FILE: sessionFile, PI_SESSION_ID: '12345678-aaaa-4bbb-8ccc-1234567890ab' } }).agent,
-    'pi:latest-dogfood-session',
-  );
-  assert.equal(
-    new Gr8rClient({ env: { ...env, PI_SESSION_FILE: path.join(dir, 'missing.jsonl'), PI_SESSION_ID: '12345678-aaaa-4bbb-8ccc-1234567890ab' } }).agent,
-    'pi:12345678',
-  );
-  assert.equal(new Gr8rClient({ env: { ...env, PI_SESSION_ID: 'custom-non-uuid' } }).agent, 'pi:custom-non-uuid');
-
-  // UUIDv7 sessions sharing a timestamp prefix still produce distinct agent IDs.
-  const sessionA = '0195a1b2-c3d4-7e5f-8a9b-111122223333';
-  const sessionB = '0195a1b2-c3d4-7e5f-9c0d-444455556666';
-  assert.equal(new Gr8rClient({ env: { ...env, PI_SESSION_ID: sessionA } }).agent, 'pi:0195a1b2-22223333');
-  assert.equal(new Gr8rClient({ env: { ...env, PI_SESSION_ID: sessionB } }).agent, 'pi:0195a1b2-55556666');
+  const uuid = '12345678-aaaa-4bbb-8ccc-1234567890ab';
+  /** @type {[Record<string,string>, string, string?][]} */
+  const identities = [
+    [{ GR8R_AGENT: 'env-agent', PI_SESSION_NAME: 'named' }, 'custom-cli', 'custom-cli'],
+    [{ GR8R_AGENT: 'env-agent', PI_SESSION_NAME: 'named' }, 'env-agent'],
+    [{ PI_SESSION_NAME: 'named', PI_SESSION_FILE: sessionFile }, 'pi:named'],
+    [{ PI_SESSION_FILE: sessionFile, PI_SESSION_ID: uuid }, 'pi:latest-dogfood-session'],
+    [{ PI_SESSION_FILE: path.join(dir, 'missing.jsonl'), PI_SESSION_ID: uuid }, 'pi:12345678'],
+    [{ PI_SESSION_ID: 'custom-non-uuid' }, 'pi:custom-non-uuid'],
+  ];
+  for (const [values, expected, agent] of identities) {
+    using client = new Gr8rClient({ env: { ...env, ...values }, ...(agent === undefined ? {} : { agent }) });
+    assert.equal(client.agent, expected);
+  }
 
   // Large JSONL (>2 MiB): preserves startup session_info, ignores partial record in tail, prefers later rename, handles split UTF-8.
   const largeFile = path.join(dir, 'large.jsonl');
@@ -197,6 +196,8 @@ await test('strict bootstrap guides to GR8R_TOKEN and enforces session claim TTL
   const sessionB = '0195a1b2-c3d4-7e5f-9c0d-444455556666';
   using clientA = new Gr8rClient({ env: { ...env, PI_SESSION_ID: sessionA } });
   using clientB = new Gr8rClient({ env: { ...env, PI_SESSION_ID: sessionB } });
+  assert.equal(clientA.agent, 'pi:0195a1b2-22223333');
+  assert.equal(clientB.agent, 'pi:0195a1b2-55556666');
   const claimed = await clientA.request('POST', '/tasks/AA-203/claim', { sessionId: sessionA });
   assert.equal(record(claimed['task'])['claimedBy'], 'pi:0195a1b2-22223333');
   await assert.rejects(clientB.request('POST', '/tasks/AA-203/claim', { sessionId: sessionB }), err => {

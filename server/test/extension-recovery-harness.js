@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { Gr8rClient } from '../../cli/client.js';
 import { runCli } from '../../cli/gr8r.js';
-import { startServer } from '../server.js';
+import { withServer } from './server-harness.js';
 import { startWorkspace } from './extension-harness.js';
 
 /** @typedef {{ type: string; id: string; customType?: string; data?: unknown; message?: { role: string; content?: unknown; toolName?: string; toolCallId?: string } }} BranchEntry */
@@ -137,15 +134,8 @@ export async function recoverySession(t) {
 
 /** @param {import('node:test').TestContext} t */
 export async function betaWorkspace(t) {
-  const betaDir = await mkdtemp(join(tmpdir(), 'gr8r-ext-beta-'));
-  const betaSrv = await startServer({ dataFile: join(betaDir, 'state.sqlite'), distDir: betaDir, token: 'beta-token' });
-  t.after(async () => {
-    await betaSrv.close();
-    await rm(betaDir, { recursive: true, force: true });
-  });
-  const betaUrl = `http://127.0.0.1:${String(betaSrv.port)}`;
-  const betaClient = new Gr8rClient({ url: betaUrl, token: 'beta-token', env: { GR8R_CONFIG: '/dev/null' } });
-  t.after(() => betaClient.destroy());
+  const { base: betaUrl } = await withServer(t, { token: 'beta-token' });
+  using betaClient = new Gr8rClient({ url: betaUrl, token: 'beta-token', env: { GR8R_CONFIG: '/dev/null' } });
   await betaClient.request('POST', '/projects', { key: 'AA', name: 'Beta' });
   await betaClient.request('POST', '/tasks', { project: 'AA', title: 'Beta same-key task' });
   return betaUrl;

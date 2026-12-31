@@ -1,13 +1,10 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
-import http from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Gr8rClient } from '../../cli/client.js';
 import { isRecord } from '../../cli/json.js';
 import gr8rExtension from '../../extensions/gr8r.js';
-import { startServer } from '../server.js';
+import { openServer } from './server-harness.js';
 
 export { isRecord };
 
@@ -193,24 +190,7 @@ export function flushImmediate() {
  * @returns {void}
  */
 export function withEnv(t, overrides) {
-  /** @type {Record<string, string | undefined>} */
-  const previous = Object.fromEntries(Object.keys(overrides).map(key => [key, process.env[key]]));
-  for (const [key, value] of Object.entries(overrides)) {
-    if (value === undefined) {
-      delete process.env[key];
-    } else {
-      process.env[key] = value;
-    }
-  }
-  t.after(() => {
-    for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
-  });
+  t.mock.property(process, 'env', { ...process.env, ...overrides });
 }
 
 /**
@@ -319,20 +299,14 @@ export function register(search = {}, appendEntry) {
  * @param {{ appendEntry?: ((customType: string, data: unknown) => void) | undefined; projects?: readonly string[] | undefined }} [options]
  */
 export async function startWorkspace(t, options = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'gr8r-extension-test-'));
+  const cleanup = new AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
   const token = 'extension-test-token';
-  /** @type {unknown} */
-  const started = await startServer({ dataFile: join(dir, 'state.sqlite'), distDir: dir, token, trustBootstrap: 'none' });
-  const serverRec = expectRecord(started);
-  const port = expectNumber(serverRec['port']);
-  const closeServer = serverRec['close'];
-  assert.ok(typeof closeServer === 'function');
-  const httpServer = serverRec['server'];
-  assert.ok(httpServer instanceof http.Server);
+  const { tmp: dir, server: httpServer, base } = await openServer(cleanup, { token, trustBootstrap: 'none' });
   /** @type {Record<string, string>} */
   const env = {
     GR8R_CONFIG: join(dir, 'config.json'),
-    GR8R_URL: `http://127.0.0.1:${port}`,
+    GR8R_URL: base,
     GR8R_TOKEN: token,
     GR8R_PROXY: 'direct',
     GR8R_AGENT: 'env-agent',
@@ -340,19 +314,8 @@ export async function startWorkspace(t, options = {}) {
   };
   withEnv(t, env);
   const { tool, command, events, emit } = register({}, options.appendEntry);
-  const client = new Gr8rClient({ env });
-  t.after(async () => {
-    client.destroy();
-    try {
-      await emit('session_shutdown');
-    } finally {
-      try {
-        await Promise.resolve(closeServer.call(serverRec));
-      } finally {
-        await rm(dir, { recursive: true, force: true });
-      }
-    }
-  });
+  const client = cleanup.use(new Gr8rClient({ env }));
+  cleanup.defer(() => emit('session_shutdown'));
   /**
    * @type {{
    *   sessionManager: {
