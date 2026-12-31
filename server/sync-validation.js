@@ -23,7 +23,7 @@ const isStrictObj = value =>
 const isSafeStr = value => typeof value === 'string' && value.trim() !== '' && !UNSAFE_OBJECT_IDS.has(value);
 /** @param {unknown} value @returns {value is string} */
 export const isValidTaskKey = value => typeof value === 'string' && SAFE_KEY_RE.test(value);
-/** @param {unknown} value @returns {boolean} */
+/** @param {unknown} value @returns {value is string[]} */
 const isStrArr = value => Array.isArray(value) && value.every(item => typeof item === 'string');
 /** @param {unknown} value @param {Record<string, unknown>} table @returns {boolean} */
 const isOptEnum = (value, table) => value === undefined || (typeof value === 'string' && Object.hasOwn(table, value));
@@ -191,14 +191,20 @@ function isValidKeyedRows(rows, validate) {
   return true;
 }
 
-/** @param {unknown} patch @param {(set: PlainRecord) => boolean} validate @returns {boolean} */
-function isValidFieldPatch(patch, validate) {
-  return (
-    patch === undefined ||
-    (isStrictObj(patch) &&
-      (patch['set'] === undefined || (isStrictObj(patch['set']) && validate(patch['set']))) &&
-      (patch['deleted'] === undefined || isStrArr(patch['deleted'])))
-  );
+/** @param {unknown} patch @param {(set: PlainRecord) => boolean} validate @param {string} [required] @returns {boolean} */
+function isValidFieldPatch(patch, validate, required) {
+  if (!isStrictObj(patch)) {
+    return patch === undefined;
+  }
+  const set = patch['set'];
+  const deleted = patch['deleted'];
+  if (set !== undefined && (!isStrictObj(set) || !validate(set))) {
+    return false;
+  }
+  if (deleted !== undefined && !isStrArr(deleted)) {
+    return false;
+  }
+  return required === undefined || deleted?.includes(required) !== true || (set !== undefined && Object.hasOwn(set, required));
 }
 
 /** @param {unknown} patch @param {(row: PlainRecord) => boolean} validate @param {(update: unknown) => boolean} [updated] @returns {boolean} */
@@ -217,7 +223,7 @@ function isValidListPatch(patch, validate, updated = item => isValidFieldPatch(i
 function isValidTaskUpdate(update) {
   return (
     isStrictObj(update) &&
-    isValidFieldPatch(update['fields'], isValidTaskFields) &&
+    isValidFieldPatch(update['fields'], isValidTaskFields, 'title') &&
     isValidListPatch(update['subtasks'], isValidSubtaskFields) &&
     isValidListPatch(update['attachments'], isValidAttachmentFields) &&
     (update['base'] === undefined || (isStrictObj(update['base']) && matchesSchema(update['base'], { sa: ['labels', 'deps'] })))
@@ -231,6 +237,16 @@ function isValidCommentUpdate(update, validate) {
 
 /** @param {PlainRecord} patch @returns {boolean} */
 export function isValidWorkspacePatch(patch) {
+  if (
+    !isValidFieldPatch(patch['prefs'], isValidSyncPrefs) ||
+    !isValidFieldPatch(patch['views'], isValidSyncViews) ||
+    !isValidFieldPatch(patch['ws'], set => matchesSchema(set, WS_SCHEMA)) ||
+    !isValidFieldPatch(patch['notifPrefs'], set => Object.values(set).every(value => typeof value === 'boolean')) ||
+    !matchesSchema(patch, { b: ['collapsed', 'activityCleared'] }) ||
+    !isValidSyncObjectsAndScalars({ me: patch['me'], projOrder: patch['projOrder'], recentSearches: patch['recentSearches'] })
+  ) {
+    return false;
+  }
   return Object.entries(ROW_VALIDATORS).every(([table, validate]) => {
     if (table === 'activity') {
       return patch['activityAdded'] === undefined || isValidKeyedRows(patch['activityAdded'], validate);

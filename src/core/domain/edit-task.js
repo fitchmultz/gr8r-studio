@@ -27,7 +27,7 @@ import {
 } from './validation.js';
 import { mentionsWorkspaceOwner, pushNotif, touchTask, logActivity } from './activity.js';
 import { normalizeTaskPrLinks, attachMentionedPullRequests } from './links.js';
-import { nextTaskKey, normalizeSubtaskInput, createTask } from './tasks.js';
+import { nextTaskKey, normalizeSubtasks, createTask } from './tasks.js';
 /** @import { WorkspaceTask, WorkspaceData, TaskRef, MutationOptions, TaskInput } from '../../../types/fork-domain.js' */
 
 /** @param {WorkspaceData} data @param {TaskRef} taskOrRef @param {TaskInput} rawPatch @param {MutationOptions} opts @returns {{task: WorkspaceTask,changed:boolean,completed:boolean,spawned:WorkspaceTask|null,messages:string[]}} */
@@ -397,7 +397,7 @@ export function applyTaskPatch(data, taskOrRef, rawPatch = {}, opts = {}) {
 
   function prepareLists() {
     if (rawPatch.subtasks !== undefined) {
-      patch.subtasks = requireArray(rawPatch.subtasks, 'subtasks').map(s => normalizeSubtaskInput(data, s));
+      patch.subtasks = normalizeSubtasks(data, requireArray(rawPatch.subtasks, 'subtasks'));
     }
     if (rawPatch.prs !== undefined) {
       patch.prs = normalizeTaskPrLinks(requireArray(rawPatch.prs, 'prs'));

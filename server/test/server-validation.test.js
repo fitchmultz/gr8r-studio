@@ -25,6 +25,10 @@ await test('resource writes reject malformed fields and conflicting IDs without 
   assert.equal(subtask.status, 201);
   const subtaskId = string(record(subtask.json['subtask'])['id']);
   const before = await request(base, 'GET', 'state');
+  const duplicates = [
+    { id: 's', title: 'First' },
+    { id: 's', title: 'Second' },
+  ];
 
   /** @type {[string, string, Record<string, unknown>, number][]} */
   const cases = [
@@ -41,6 +45,10 @@ await test('resource writes reject malformed fields and conflicting IDs without 
     ['POST', 'projects', { id: 'p_validation', name: 'Duplicate' }, 409],
     ['POST', 'tasks', { project: 'VALID', title: 'Missing blob', attachments: [{ id: 'f_missing', blobId: 'a'.repeat(64) }] }, 409],
     ['POST', 'tasks/t_validation/subtasks', { title: 'Malformed subtask', done: 1 }, 400],
+    ['POST', 'tasks', { project: 'VALID', title: 'Duplicate siblings', subtasks: duplicates }, 409],
+    ['PATCH', 'tasks/t_validation', { subtasks: duplicates }, 409],
+    ['POST', 'tasks/t_validation/subtasks', { id: subtaskId, title: 'Conflict' }, 409],
+    ['POST', 'tasks/t_validation/subtasks', { id: 'constructor', title: 'Reserved' }, 400],
     ['PATCH', `tasks/t_validation/subtasks/${subtaskId}`, { done: 1 }, 400],
   ];
   for (const [method, route, body, status] of cases) {
@@ -71,7 +79,14 @@ await test('workspace patch validates incoming rows and field deltas before appl
   assert.equal((await request(base, 'POST', 'sync', { baseRev: 0, state })).status, 200);
   const before = await request(base, 'GET', 'state');
   const cases = {
+    'invalid start of week': { prefs: { set: { weekStart: 99 } } },
+    'invalid view': { views: { set: { sidebar: { idleOpen: 1 } } } },
+    'invalid workspace': { ws: { set: { name: 42 } } },
+    'invalid notification preferences': { notifPrefs: { set: { update: 'true' } } },
+    'invalid sidebar state': { collapsed: 1 },
+    'invalid search': { recentSearches: [null] },
     'invalid task order': { tasks: { updated: { t: { fields: { set: { order: 'abc' } } } } } },
+    'deleted task title': { tasks: { updated: { t: { fields: { deleted: ['title'] } } } } },
     'invalid task key': { tasks: { updated: { t: { fields: { set: { key: 'VAL bad key' } } } } } },
     'invalid doc row': { docs: { created: [{ id: 'doc', project: 'p', title: 'Doc', pinned: 'yes' }] } },
     'duplicate incoming IDs': {

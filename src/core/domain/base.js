@@ -103,7 +103,7 @@ export function optionalBoolean(value, name) {
   return value;
 }
 
-/** @param {string | undefined} id @param {{id: string}[]} rows @param {string} kind @returns {string | undefined} */
+/** @param {string | undefined} id @param {{id: string}[] | Set<string>} rows @param {string} kind @returns {string | undefined} */
 export function validateNewRecordId(id, rows, kind) {
   if (id === undefined) {
     return;
@@ -111,7 +111,7 @@ export function validateNewRecordId(id, rows, kind) {
   if (id.trim() === '' || UNSAFE_OBJECT_IDS.has(id)) {
     throw new DomainError(`Invalid ${kind} id "${id}"`);
   }
-  if (rowsOf(rows).some(row => row.id === id)) {
+  if (rows instanceof Set ? rows.has(id) : rowsOf(rows).some(row => row.id === id)) {
     throw new DomainError(`${kind} id "${id}" already exists`, 409);
   }
   return id;

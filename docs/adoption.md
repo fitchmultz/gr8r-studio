@@ -19,6 +19,8 @@ Only these host programs use the declaration accommodation in §4.2. On SDK chan
 
 These hosts do not replace strict declaration checks. `scripts/check-packed-consumer.mjs` installs the tarball and real host peers outside the checkout, exercises both JavaScript exports and the CLI, and compiles the installed declaration inventory with strict Node resolution. The application and host tests exercise the runtime contracts.
 
+The root npm override updates only `ws@8.23.2`, pinned by the official Roam host, to `8.23.4` for [GHSA-8862-65x6-997w](https://github.com/advisories/GHSA-8862-65x6-997w) and [GHSA-25qv-j4h4-x525](https://github.com/advisories/GHSA-25qv-j4h4-x525). Remove it when the official host resolves a fixed version and `npm audit` and the Roam tests pass without it.
+
 ## Browser verification
 
 After `npm run build`, run `node scripts/browser-lab.mjs` with Google Chrome installed. The lab drives task creation from the keyboard through validation, saving, and reload at desktop and narrow widths. It measures interaction duration and layout shifts separately from the axe WCAG 2.2 A/AA scans. These are controlled lab results, not field percentiles. See [AGENTS.md](../AGENTS.md) for the remaining local and CI checks.

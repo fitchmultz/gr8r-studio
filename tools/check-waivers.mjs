@@ -94,7 +94,7 @@ function isValidDateString(value) {
  * @returns {boolean}
  */
 function isValidHttpsUrl(value) {
-  if (typeof value !== 'string' || /\s/u.test(value)) {
+  if (typeof value !== 'string' || !value.startsWith('https://') || /\s/u.test(value)) {
     return false;
   }
   try {

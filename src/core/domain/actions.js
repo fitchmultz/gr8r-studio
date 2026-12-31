@@ -10,6 +10,7 @@ import {
   nonEmpty,
   optionalString,
   optionalBoolean,
+  validateNewRecordId,
   rowsOf,
 } from './base.js';
 import { findMember, findProject, openDepsOfTask, isClaimActive, requireTask, resolveMember, validMemberId, requireSubtask } from './lookups.js';
@@ -139,7 +140,8 @@ export function addSubtask(data, taskOrRef, fields, opts = {}) {
   const by = opts.by ?? data.me;
   const agent = normalizeAgentName(opts.agent);
   const t = requireTask(data, taskOrRef);
-  const sub = normalizeSubtaskInput(data, typeof fields === 'string' ? { title: fields } : fields);
+  const sub = normalizeSubtaskInput(data, fields);
+  validateNewRecordId(sub.id, t.subtasks, 'Subtask');
   t.subtasks = rowsOf(t.subtasks);
   t.subtasks.push(sub);
   logActivity(data, 'added subtask to', t, `“${sub.title}”`, { by, agent, now });

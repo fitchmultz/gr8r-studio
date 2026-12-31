@@ -2,7 +2,18 @@ import { isClosedStatus } from '../constants.js';
 import { uid } from '../dates.js';
 import { stripHtml } from '../markdown/plain-text.js';
 import { markdownToHtml } from '../markdown/to-html.js';
-import { DomainError, isPlainObject, notificationPreferences, nonZero, nonEmpty, hasText, rowsOf, optionalBoolean, validateNewRecordId } from './base.js';
+import {
+  DomainError,
+  isPlainObject,
+  notificationPreferences,
+  nonZero,
+  nonEmpty,
+  hasText,
+  rowsOf,
+  optionalBoolean,
+  optionalString,
+  validateNewRecordId,
+} from './base.js';
 import { visibleProjectsOf, requireProject, resolveTask, requireTask, resolveMember, validMemberId } from './lookups.js';
 import {
   validateStatus,
@@ -72,9 +83,21 @@ export function normalizeSubtaskInput(data, raw) {
     out.due = validateOptionalDate(raw.due, 'subtask.due');
   }
   if (raw.note !== undefined) {
-    out.note = raw.note ?? '';
+    out.note = optionalString(raw.note, 'Subtask note must be a string') ?? '';
   }
   return out;
+}
+
+/** @param {WorkspaceData} data @param {SubtaskInput[]} inputs */
+export function normalizeSubtasks(data, inputs) {
+  /** @type {Set<string>} */
+  const ids = new Set();
+  return inputs.map(input => {
+    const sub = normalizeSubtaskInput(data, input);
+    validateNewRecordId(sub.id, ids, 'Subtask');
+    ids.add(sub.id);
+    return sub;
+  });
 }
 
 /** @param {WorkspaceData} data @param {TaskInput} fields @param {MutationOptions} opts @returns {WorkspaceTask & {prs: TaskPrLink[]}} */
@@ -201,7 +224,7 @@ export function createTask(data, fields = {}, opts = {}) {
     }
     const nextLabels = fields.labels ? validateLabels(data, fields.labels) : [];
     const nextRecur = validateRecur(fields.recur);
-    const nextSubtasks = Array.isArray(fields.subtasks) ? fields.subtasks.map(s => normalizeSubtaskInput(data, s)) : [];
+    const nextSubtasks = normalizeSubtasks(data, rowsOf(fields.subtasks));
     const nextPrs = normalizeTaskPrLinks(fields.prs);
 
     return { due: nextDue, start: nextStart, labels: nextLabels, recur: nextRecur, subtasks: nextSubtasks, prs: nextPrs };
